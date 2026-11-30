@@ -77,7 +77,13 @@ impl Maintenance for MaintenanceService {
         self.metrics
             .observe("etcdserverpb.Maintenance", "Status", async {
                 let rev = self.backend.current_revision().await;
-                let size = self.backend.db_size().await;
+                // etcdctl's table printer divides by db_size with integer
+                // division, so reporting 0 panics the client. Upstream never
+                // reports 0 (the bbolt file always has allocated pages);
+                // clamp to 1 for the same guarantee. Fresh Oracle tables use
+                // deferred segment creation and genuinely occupy 0 bytes
+                // until the first write lands.
+                let size = self.backend.db_size().await.max(1);
                 Ok(tonic::Response::new(StatusResponse {
                     header: Some(header(rev)),
                     version: VERSION.into(),
@@ -168,6 +174,23 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    #[tokio::test]
+    async fn status_reports_nonzero_db_size_on_empty_backend() {
+        // etcdctl -w table divides by db_size (integer division); a zero
+        // size panics the client, so Status must never report 0.
+        let svc = MaintenanceService::new(
+            Arc::new(MemoryBackend::new()),
+            Arc::new(crate::http::Metrics::new()),
+        );
+        let resp = svc
+            .status(tonic::Request::new(StatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.db_size > 0);
+        assert!(resp.db_size_in_use > 0);
     }
 
     #[tokio::test]
