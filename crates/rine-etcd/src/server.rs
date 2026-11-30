@@ -33,7 +33,7 @@ pub struct EtcdServer {
 /// Loaded TLS identity for one `https://` listener: PEM-encoded server
 /// certificate chain, private key, and the optional client CA root (mTLS).
 /// Bytes only — no file paths: loading them is the binary's job.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsIdentity {
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
@@ -58,6 +58,10 @@ impl EtcdServer {
         if listeners.is_empty() {
             anyhow::bail!("no listen addresses");
         }
+        let listeners = normalize_listeners(listeners);
+        if listeners.is_empty() {
+            anyhow::bail!("no listen addresses");
+        }
         // rustls 0.23 leaves process-wide provider selection to the
         // application; without this every TLS handshake panics.
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -68,8 +72,24 @@ impl EtcdServer {
         let http = HttpState::with_metrics(self.backend.clone(), metrics.clone());
         let leases = LeaseManager::new(self.backend.clone(), writes.clone(), metrics);
         leases.spawn_expiry_loop();
+        // An IPv6 wildcard (`[::]:port`) is dual-stack by default and
+        // already covers IPv4: binding `0.0.0.0:port` next to it fails with
+        // EADDRINUSE. `normalize_listeners` merges such pairs when their TLS
+        // settings match; whatever IPv4/IPv6 overlap remains (different TLS,
+        // or a specific IPv4 next to a wildcard IPv6) needs `IPV6_V6ONLY` so
+        // both sockets can coexist.
+        let v6_isolated: Vec<bool> = listeners
+            .iter()
+            .map(|l| {
+                l.addr.ip().is_unspecified()
+                    && l.addr.is_ipv6()
+                    && listeners
+                        .iter()
+                        .any(|o| o.addr.is_ipv4() && o.addr.port() == l.addr.port())
+            })
+            .collect();
         let mut set = tokio::task::JoinSet::new();
-        for l in listeners {
+        for (l, ipv6_only) in listeners.into_iter().zip(v6_isolated) {
             let (backend, leases, writes, http) = (
                 self.backend.clone(),
                 leases.clone(),
@@ -78,7 +98,7 @@ impl EtcdServer {
             );
             let addr = l.addr;
             set.spawn(async move {
-                Self::serve_on(l.addr, l.tls, backend, leases, writes, http)
+                Self::serve_on(l.addr, l.tls, ipv6_only, backend, leases, writes, http)
                     .await
                     .map_err(|e| anyhow::anyhow!("listener {addr}: {e:#}"))
             });
@@ -92,6 +112,7 @@ impl EtcdServer {
     async fn serve_on(
         addr: SocketAddr,
         tls: Option<TlsIdentity>,
+        ipv6_only: bool,
         backend: Arc<dyn Backend>,
         leases: LeaseManager,
         writes: crate::backend::CommitLock,
@@ -142,7 +163,7 @@ impl EtcdServer {
             .add_service(health_service);
         let (grpc_tx, grpc_rx) =
             tokio::sync::mpsc::unbounded_channel::<Result<Conn, std::io::Error>>();
-        let listener = TcpListener::bind(addr).await?;
+        let listener = bind_listener(addr, ipv6_only)?;
         tokio::spawn(accept_loop(listener, tls, grpc_tx, http));
         router
             .serve_with_incoming(tokio_stream::wrappers::UnboundedReceiverStream::new(
@@ -151,6 +172,82 @@ impl EtcdServer {
             .await?;
         Ok(())
     }
+}
+
+/// Deduplicate exact duplicates and merge `0.0.0.0:port` + `[::]:port`
+/// pairs with identical TLS settings into a single dual-stack `[::]:port`
+/// listener. On Linux a dual-stack `[::]` socket already covers IPv4, so
+/// binding both wildcards on one port always fails with EADDRINUSE; one
+/// socket serves both families instead.
+fn normalize_listeners(listeners: Vec<ListenAddr>) -> Vec<ListenAddr> {
+    // Exact duplicates (same address, same TLS identity) bind the same
+    // socket twice: keep the first.
+    let mut deduped: Vec<ListenAddr> = Vec::with_capacity(listeners.len());
+    for l in listeners {
+        if !deduped.iter().any(|e| e.addr == l.addr && e.tls == l.tls) {
+            deduped.push(l);
+        }
+    }
+    // Merge wildcard pairs with matching TLS into one dual-stack socket.
+    let mut merged: Vec<ListenAddr> = Vec::with_capacity(deduped.len());
+    for l in deduped {
+        let is_v4_wildcard = l.addr.is_ipv4() && l.addr.ip().is_unspecified();
+        let is_v6_wildcard = l.addr.is_ipv6() && l.addr.ip().is_unspecified();
+        if is_v4_wildcard
+            && merged.iter().any(|e| {
+                e.addr.is_ipv6()
+                    && e.addr.ip().is_unspecified()
+                    && e.addr.port() == l.addr.port()
+                    && e.tls == l.tls
+            })
+        {
+            // The `[::]:port` entry is already queued: it covers this
+            // `0.0.0.0:port` via IPv4-mapped addresses, so drop the latter.
+            tracing::info!(
+                port = l.addr.port(),
+                "merging 0.0.0.0 and [::] listeners into dual-stack [::]"
+            );
+            continue;
+        }
+        if is_v6_wildcard
+            && let Some(v4) = merged.iter().position(|e| {
+                e.addr.is_ipv4()
+                    && e.addr.ip().is_unspecified()
+                    && e.addr.port() == l.addr.port()
+                    && e.tls == l.tls
+            })
+        {
+            // The `0.0.0.0:port` entry came first: replace it with this
+            // `[::]:port` dual-stack socket.
+            tracing::info!(
+                port = l.addr.port(),
+                "merging 0.0.0.0 and [::] listeners into dual-stack [::]"
+            );
+            merged.remove(v4);
+        }
+        merged.push(l);
+    }
+    merged
+}
+
+/// Bind with explicit `IPV6_V6ONLY` control. `TcpListener::bind` leaves the
+/// flag at the OS default (dual-stack on Linux), which makes a wildcard
+/// `[::]:port` collide with any IPv4 socket on the same port. Callers pass
+/// `ipv6_only = true` for wildcard IPv6 sockets that must coexist with an
+/// IPv4 listener on the same port, `false` otherwise (single `[::]`
+/// keeps serving IPv4 via mapped addresses).
+fn bind_listener(addr: SocketAddr, ipv6_only: bool) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(ipv6_only)?;
+    }
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(std::net::TcpListener::from(socket))
 }
 
 /// Serve `backend` on an OS-assigned plaintext port and wait until a real
@@ -376,5 +473,132 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no listen addresses"));
+    }
+
+    fn plain(addr: &str) -> ListenAddr {
+        ListenAddr {
+            addr: addr.parse().unwrap(),
+            tls: None,
+        }
+    }
+
+    fn tls_identity(tag: &[u8]) -> TlsIdentity {
+        TlsIdentity {
+            cert: tag.to_vec(),
+            key: tag.to_vec(),
+            client_ca: None,
+        }
+    }
+
+    #[test]
+    fn wildcard_pair_merges_regardless_of_order() {
+        for pair in [
+            vec![plain("0.0.0.0:2379"), plain("[::]:2379")],
+            vec![plain("[::]:2379"), plain("0.0.0.0:2379")],
+        ] {
+            let merged = normalize_listeners(pair);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].addr, "[::]:2379".parse().unwrap());
+        }
+    }
+
+    #[test]
+    fn wildcard_pair_with_different_tls_stays_split() {
+        let pair = vec![
+            plain("0.0.0.0:2379"),
+            ListenAddr {
+                addr: "[::]:2379".parse().unwrap(),
+                tls: Some(tls_identity(b"id")),
+            },
+        ];
+        assert_eq!(normalize_listeners(pair).len(), 2);
+    }
+
+    #[test]
+    fn exact_duplicates_deduped_but_tls_split_kept() {
+        // Same address and same TLS: one socket is enough.
+        let dupes = vec![plain("127.0.0.1:2379"), plain("127.0.0.1:2379")];
+        assert_eq!(normalize_listeners(dupes).len(), 1);
+        // Same address with different TLS cannot share a socket.
+        let split = vec![
+            plain("127.0.0.1:2379"),
+            ListenAddr {
+                addr: "127.0.0.1:2379".parse().unwrap(),
+                tls: Some(tls_identity(b"id")),
+            },
+        ];
+        assert_eq!(normalize_listeners(split).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wildcard_sockets_coexist_with_v6_only() {
+        // Hold an IPv4 wildcard socket on an OS-assigned port, then check
+        // the IPv6 wildcard on the same port: dual-stack collides
+        // (the reported EADDRINUSE), v6-only coexists.
+        let v4 = bind_listener("0.0.0.0:0".parse().unwrap(), false).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6: SocketAddr = format!("[::]:{port}").parse().unwrap();
+        match bind_listener(v6, false) {
+            Ok(_) => panic!("dual-stack [::] should collide with 0.0.0.0 on {port}"),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("expected EADDRINUSE, got {e:?}"),
+        }
+        let _isolated = bind_listener(v6, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_wildcards_serve_both_families() {
+        use crate::etcdserverpb::{RangeRequest, kv_client::KvClient};
+
+        // Reproduces the reported failure: requesting both wildcards on one
+        // port must not fail with EADDRINUSE.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let listeners = normalize_listeners(vec![
+            plain(&format!("0.0.0.0:{port}")),
+            plain(&format!("[::]:{port}")),
+        ]);
+        assert_eq!(listeners.len(), 1);
+        let bound_port = listeners[0].addr.port();
+
+        let server = tokio::spawn(async move {
+            EtcdServer::new(Arc::new(MemoryBackend::new()))
+                .serve_many(listeners)
+                .await
+                .unwrap();
+        });
+        let v4_endpoint = format!("http://127.0.0.1:{bound_port}");
+        for _ in 0..50 {
+            if let Ok(mut c) = KvClient::connect(v4_endpoint.clone()).await
+                && c.range(RangeRequest {
+                    key: b"x".to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // IPv4 path works.
+        let mut kv = KvClient::connect(v4_endpoint).await.unwrap();
+        kv.range(RangeRequest {
+            key: b"x".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // IPv6 path works on hosts with loopback v6.
+        if let Ok(mut kv6) = KvClient::connect(format!("http://[::1]:{bound_port}")).await {
+            kv6.range(RangeRequest {
+                key: b"x".to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        server.abort();
     }
 }

@@ -69,7 +69,7 @@ impl ListenConfig {
             Some(urls) => {
                 let mut parsed = Vec::new();
                 for s in urls.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    parsed.push(parse_listen_url(s).await?);
+                    parsed.extend(parse_listen_url(s).await?);
                 }
                 parsed
             }
@@ -101,9 +101,11 @@ impl ListenConfig {
     }
 }
 
-/// Split `http(s)://host:port` (bare `host:port` means http) into an address
-/// plus whether it serves TLS.
-async fn parse_listen_url(s: &str) -> anyhow::Result<(SocketAddr, bool)> {
+/// Split `http(s)://host:port` (bare `host:port` means http) into addresses
+/// plus whether they serve TLS. Hostnames may resolve to several addresses
+/// (e.g. `localhost` to both `127.0.0.1` and `[::1]` for dual-stack); every
+/// resolved address becomes a listener so one URL can serve both families.
+async fn parse_listen_url(s: &str) -> anyhow::Result<Vec<(SocketAddr, bool)>> {
     let s = s.trim_end_matches('/');
     let (scheme, rest) = match s.split_once("://") {
         Some((scheme, rest)) => (scheme, rest),
@@ -117,15 +119,16 @@ async fn parse_listen_url(s: &str) -> anyhow::Result<(SocketAddr, bool)> {
         ),
     };
     if let Ok(addr) = rest.parse::<SocketAddr>() {
-        return Ok((addr, https));
+        return Ok(vec![(addr, https)]);
     }
-    let mut addrs = tokio::net::lookup_host(rest)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(rest)
         .await
-        .map_err(|e| anyhow::anyhow!("could not resolve listen address: {rest} ({e:#})"))?;
-    addrs
-        .next()
-        .map(|addr| (addr, https))
-        .ok_or_else(|| anyhow::anyhow!("could not resolve listen address: {rest}"))
+        .map_err(|e| anyhow::anyhow!("could not resolve listen address: {rest} ({e:#})"))?
+        .collect();
+    if addrs.is_empty() {
+        anyhow::bail!("could not resolve listen address: {rest}");
+    }
+    Ok(addrs.into_iter().map(|addr| (addr, https)).collect())
 }
 
 #[cfg(test)]
@@ -215,14 +218,17 @@ mod tests {
         cfg.cert_file = Some(cert.clone());
         cfg.key_file = Some(key.clone());
         let listeners = cfg.into_listeners().await.unwrap();
-        assert_eq!(listeners.len(), 1);
-        assert!(listeners[0].tls.is_some());
-        // Hostnames resolve via DNS instead of direct parsing.
+        assert!(!listeners.is_empty());
+        assert!(listeners.iter().all(|l| l.tls.is_some()));
+        assert!(listeners.iter().all(|l| l.addr.port() == 2380));
+        // Hostnames resolve via DNS instead of direct parsing, possibly to
+        // several addresses (e.g. localhost to 127.0.0.1 and ::1).
         let listeners = plain(Some("http://localhost:2381"))
             .into_listeners()
             .await
             .unwrap();
-        assert_eq!(listeners[0].addr.port(), 2381);
+        assert!(!listeners.is_empty());
+        assert!(listeners.iter().all(|l| l.addr.port() == 2381));
         // mTLS without a CA file is rejected; with one it loads.
         let mut cfg = plain(None);
         cfg.cert_file = Some(cert.clone());
