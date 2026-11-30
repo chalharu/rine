@@ -140,4 +140,35 @@ mod tests {
         let defaults = Args::try_parse_from(["rine"]).unwrap();
         assert_eq!(defaults.backend, "memory");
     }
+
+    #[test]
+    #[cfg(feature = "oracle")]
+    fn args_parse_oracle_wallet_options() {
+        let args = Args::try_parse_from([
+            "rine",
+            "--backend",
+            "oracle",
+            "--oracle-connect",
+            "adb_high",
+            "--wallet-dir",
+            "/tmp/wallet",
+            "--wallet-password",
+            "wallet-pass",
+            "--user",
+            "admin",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        assert_eq!(args.backend, "oracle");
+        let oracle = args.oracle;
+        assert_eq!(oracle.connect.as_deref(), Some("adb_high"));
+        assert_eq!(
+            oracle.wallet_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/wallet"))
+        );
+        assert_eq!(oracle.wallet_password, "wallet-pass");
+        assert_eq!(oracle.user, "admin");
+        assert_eq!(oracle.password, "secret");
+    }
 }

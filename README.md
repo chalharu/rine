@@ -60,6 +60,15 @@ RINE_ORACLE_PASSWORD=secret \
 cargo run -p rine
 ```
 
+When the private key in `ewallet.pem` is encrypted (the usual wallet
+download), also pass the wallet password it was encrypted with:
+
+```sh
+RINE_WALLET_PASSWORD=wallet-pass \
+RINE_BACKEND=oracle \
+...
+```
+
 ## TLS / mTLS
 
 Give `--cert-file` and `--key-file` (PEM) to serve gRPC over TLS.
