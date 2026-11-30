@@ -395,6 +395,15 @@ pub struct OracleConfig {
     /// Net configuration directory and wallet location.
     #[arg(long = "wallet-dir", env = "RINE_WALLET_DIR")]
     pub wallet_dir: Option<PathBuf>,
+    /// Wallet password for decrypting the private key in `ewallet.pem`
+    /// (the password set when the wallet was downloaded).
+    /// Leave empty when the key is unencrypted.
+    #[arg(
+        long = "wallet-password",
+        default_value = "",
+        env = "RINE_WALLET_PASSWORD"
+    )]
+    pub wallet_password: String,
     #[arg(long = "user", default_value = "", env = "RINE_ORACLE_USER")]
     pub user: String,
     #[arg(long = "password", default_value = "", env = "RINE_ORACLE_PASSWORD")]
@@ -421,8 +430,9 @@ impl BackendFactory for OracleFactory {
         let connect = self.config.connect.clone().ok_or_else(|| {
             anyhow::anyhow!("oracle backend needs --oracle-connect (or RINE_ORACLE_CONNECT)")
         })?;
-        let mut config =
-            oracledb::Config::default().set_credentials(&self.config.user, &self.config.password);
+        let mut config = oracledb::Config::default()
+            .set_credentials(&self.config.user, &self.config.password)
+            .set_wallet_password(&self.config.wallet_password);
         if let Some(dir) = &self.config.wallet_dir {
             let dir = dir
                 .to_str()
