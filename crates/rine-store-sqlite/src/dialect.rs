@@ -29,13 +29,20 @@ impl Dialect for SqliteDialect {
             "CREATE INDEX rine_name_index ON rine(name)",
             "CREATE INDEX rine_name_id_index ON rine(name, id)",
             "CREATE INDEX rine_id_deleted_index ON rine(id, deleted)",
-            "CREATE INDEX rine_prev_revision_index ON rine(prev_revision)",
             "CREATE UNIQUE INDEX rine_name_prev_revision_uindex ON rine(name, prev_revision)",
             // Partial live index: pre-existing tables converge here since a
             // concurrent creator's `AlreadyExists` is tolerated.
             "CREATE INDEX rine_live_name_index ON rine(name) \
-            WHERE deleted = 0 AND name <> 'compact_rev_key'",
+            WHERE deleted = 0",
         ]
+    }
+
+    fn create_meta_table_sql() -> &'static str {
+        "CREATE TABLE rine_meta (name VARCHAR(64) PRIMARY KEY, val INTEGER)"
+    }
+
+    fn meta_probe_sql() -> &'static str {
+        "SELECT 1 FROM rine_meta LIMIT 1"
     }
 
     fn probe_sql() -> &'static str {
@@ -56,7 +63,7 @@ impl Dialect for SqliteDialect {
 
     fn events_sql() -> String {
         format!(
-            "SELECT {COLS} FROM rine WHERE created >= ? AND created <= ? AND name <> 'compact_rev_key' ORDER BY id",
+            "SELECT {COLS} FROM rine WHERE created >= ? AND created <= ? ORDER BY id",
             COLS = Self::cols(),
         )
     }
@@ -85,17 +92,16 @@ impl Dialect for SqliteDialect {
     }
 
     fn compact_delete_sql() -> &'static str {
-        "DELETE FROM rine WHERE id IN (SELECT id FROM rine WHERE created < ? AND name <> 'compact_rev_key' \
+        "DELETE FROM rine WHERE id IN (SELECT id FROM rine WHERE created < ? \
          AND id NOT IN (SELECT MAX(id) FROM rine WHERE created <= ? GROUP BY name) LIMIT ?)"
     }
 
     fn set_compact_rev_sql() -> &'static str {
-        "UPDATE rine SET prev_revision = ? WHERE name = 'compact_rev_key'"
+        "UPDATE rine_meta SET val = ? WHERE name = 'compact_rev'"
     }
 
     fn set_compact_rev_insert_sql() -> &'static str {
-        "INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision, lease) \
-         VALUES (0, 'compact_rev_key', 0, 0, 0, ?, 0)"
+        "INSERT INTO rine_meta (name, val) VALUES ('compact_rev', ?)"
     }
 
     /// Database file size in bytes: page accounting is O(1) no matter how

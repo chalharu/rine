@@ -109,6 +109,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         // Durable leases live beside the event log; a pre-existing database
         // from before leases converges here the same way.
         self.ensure_table(D::leases_probe_sql(), D::create_leases_table_sql())
+            .await?;
+        // Compaction watermark lives in its own table (`rine_meta`), outside
+        // the user keyspace, so no user key is ever reserved.
+        self.ensure_table(D::meta_probe_sql(), D::create_meta_table_sql())
             .await
     }
 
@@ -275,9 +279,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let rows = self.exec.query_all(&sql, params).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            if r.get_str(1)? != "compact_rev_key" {
-                out.push(row_to_kv(r)?);
-            }
+            out.push(row_to_kv(r)?);
         }
         let count = out.len() as i64;
         if opts.count_only {
@@ -380,11 +382,6 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let mut statements = Vec::new();
         for event in &events {
             let name = key_str(&event.key);
-            if name == "compact_rev_key" {
-                return Err(Error::Backend(
-                    "key is reserved for compaction metadata".into(),
-                ));
-            }
             let previous = latest.get(&name).map_or(0, |(id, _)| *id);
             id += 1;
             if event.prev_kv.is_some() {
@@ -440,7 +437,6 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let guard = self.writes.clone().lock_owned().await;
         if let [event] = events.as_slice()
             && !event.deleted
-            && key_str(&event.key) != "compact_rev_key"
             && reads.ranges.is_empty()
             && reads.points.iter().all(|(key, revision)| {
                 *key == event.key && *revision == event.prev_kv.as_ref().map(|kv| kv.mod_revision)
@@ -930,6 +926,12 @@ mod tests {
         }
         fn leases_probe_sql() -> &'static str {
             "PROBE LEASES"
+        }
+        fn create_meta_table_sql() -> &'static str {
+            "CREATE TABLE rine_meta"
+        }
+        fn meta_probe_sql() -> &'static str {
+            "PROBE META"
         }
     }
 

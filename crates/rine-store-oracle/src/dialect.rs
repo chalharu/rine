@@ -27,7 +27,6 @@ const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX rine_name_index ON rine(name)",
     "CREATE INDEX rine_name_id_index ON rine(name, id)",
     "CREATE INDEX rine_id_deleted_index ON rine(id, deleted)",
-    "CREATE INDEX rine_prev_revision_index ON rine(prev_revision)",
     "CREATE UNIQUE INDEX rine_name_prev_revision_index ON rine(name, prev_revision)",
 ];
 
@@ -57,7 +56,7 @@ impl Dialect for OracleDialect {
 
     fn events_sql() -> String {
         format!(
-            "SELECT {COLS} FROM rine WHERE created >= :1 AND created <= :2 AND name <> 'compact_rev_key' ORDER BY id",
+            "SELECT {COLS} FROM rine WHERE created >= :1 AND created <= :2 ORDER BY id",
             COLS = Self::cols(),
         )
     }
@@ -67,17 +66,16 @@ impl Dialect for OracleDialect {
     }
 
     fn compact_delete_sql() -> &'static str {
-        "DELETE FROM rine WHERE id IN (SELECT id FROM rine WHERE created < :1 AND name <> 'compact_rev_key' \
+        "DELETE FROM rine WHERE id IN (SELECT id FROM rine WHERE created < :1 \
          AND id NOT IN (SELECT MAX(id) FROM rine WHERE created <= :2 GROUP BY name) FETCH FIRST :3 ROWS ONLY)"
     }
 
     fn set_compact_rev_sql() -> &'static str {
-        "UPDATE rine SET prev_revision = :1 WHERE name = 'compact_rev_key'"
+        "UPDATE rine_meta SET val = :1 WHERE name = 'compact_rev'"
     }
 
     fn set_compact_rev_insert_sql() -> &'static str {
-        "INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision, lease) \
-         VALUES (0, 'compact_rev_key', 0, 0, 0, :1, 0)"
+        "INSERT INTO rine_meta (name, val) VALUES ('compact_rev', :1)"
     }
 
     fn row_limit(bind: usize) -> String {
@@ -122,6 +120,14 @@ impl Dialect for OracleDialect {
 
     fn leases_probe_sql() -> &'static str {
         "SELECT 1 FROM rine_leases WHERE ROWNUM = 1"
+    }
+
+    fn create_meta_table_sql() -> &'static str {
+        "CREATE TABLE rine_meta (name VARCHAR2(64) PRIMARY KEY, val NUMBER)"
+    }
+
+    fn meta_probe_sql() -> &'static str {
+        "SELECT 1 FROM rine_meta WHERE ROWNUM = 1"
     }
 }
 

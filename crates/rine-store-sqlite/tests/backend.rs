@@ -289,8 +289,8 @@ async fn sqlite_historical_reads_cover_snapshot_paths() {
 }
 
 #[tokio::test]
-async fn sqlite_commit_guards_ranges_and_reserved_keys() {
-    use rine_etcd::backend::{Event, ObservedRange, ReadSet};
+async fn sqlite_commit_guards_ranges_and_allows_compact_rev_key() {
+    use rine_etcd::backend::{ObservedRange, ReadSet};
     use rine_etcd::error::Error;
 
     let b = backend().await;
@@ -350,21 +350,14 @@ async fn sqlite_commit_guards_ranges_and_reserved_keys() {
     )
     .await
     .unwrap();
-    // The compaction watermark key is reserved.
-    let err = b
-        .commit(
-            ReadSet::default(),
-            vec![Event {
-                revision: 1,
-                key: Bytes::from("compact_rev_key"),
-                deleted: false,
-                kv: None,
-                prev_kv: None,
-            }],
-        )
+    // `compact_rev_key` used to be a reserved sentinel row for the compaction
+    // watermark; it now lives in `rine_meta`, so the key is an ordinary
+    // user key (e.g. `etcdctl make-mirror` of a cluster containing it).
+    kv_create(&b, Bytes::from("compact_rev_key"), Bytes::from("v"), 0)
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Backend(_)));
+        .unwrap();
+    let (_, kv) = kv_get(&b, b"compact_rev_key", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
 }
 
 #[tokio::test]
