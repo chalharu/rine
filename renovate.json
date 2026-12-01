@@ -35,6 +35,12 @@
     "minimumReleaseAgeBehaviour": "timestamp-required",
     "packageRules": [
         {
+            "description": "Never rewrite the hyperium/h2#612 compatibility patch to plain master: it would drop the leniency old etcdctl needs. The merge ref is followed via weekly lockFileMaintenance instead. (Renovate currently ignores [patch] tables entirely; this rule is future-proofing in case that ever changes.)",
+            "matchPackageNames": ["h2"],
+            "matchUpdateTypes": ["digest", "pinDigest"],
+            "enabled": false
+        },
+        {
             "description": "Disable release-age checks for update types without upstream release timestamps.",
             "matchUpdateTypes": [
                 "digest",

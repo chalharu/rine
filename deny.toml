@@ -12,6 +12,12 @@ ignore = [
 [bans]
 multiple-versions = "warn"
 
+[sources]
+# Compatibility patch for legacy etcdctl (see [patch.crates-io] in the
+# workspace Cargo.toml): h2 tracks upstream hyperium/h2#612 via its PR
+# merge ref until the :authority leniency lands in a release.
+allow-git = ["https://github.com/hyperium/h2"]
+
 [licenses]
 allow = [
   "Apache-2.0 WITH LLVM-exception",

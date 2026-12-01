@@ -39,4 +39,5 @@ protoc-bin-vendored.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+hpack-patched.workspace = true
 rcgen.workspace = true

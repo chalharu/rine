@@ -20,6 +20,7 @@ async-trait = "=0.1.92"
 bytes = "=1.12.2"
 clap = { features = ["derive", "env"], version = "=4.6.10" }
 dotenvy = "=0.15.7"
+hpack-patched = "=0.3.0"
 http-body-util = "=0.1.5"
 hyper = { features = ["http1", "server"], version = "=1.13.0" }
 hyper-util = { features = ["tokio"], version = "=0.1.21" }
@@ -54,3 +55,18 @@ tracing-subscriber = { features = ["env-filter"], version = "=0.3.23" }
 # performance is what production runs.
 [profile.release]
 strip = true
+
+# Compatibility with legacy gRPC clients (notably etcdctl 3.3.x, the
+# Ubuntu 22.04 LTS etcdctl): they send a bare IPv6 literal as the gRPC
+# `:authority` pseudo-header, which upstream hyper/h2 rejects with
+# RST_STREAM(PROTOCOL_ERROR) while the real etcd (Go) accepts it. This
+# tracks upstream hyperium/h2#612 (approved, unmerged) via its PR merge
+# ref; Cargo.lock pins the exact commit for reproducibility, and the
+# weekly lockFileMaintenance `cargo update` follows the ref forward.
+# Renovate does not extract [patch] tables, so no per-dep updates are
+# proposed for this (the digest-suppression packageRule below is
+# future-proofing in case that ever changes). If upstream merges the
+# PR or ships the leniency in a release, drop this section and return
+# to the registry h2 (the watch workflow upstream-h2-612.yml will tell).
+[patch.crates-io]
+h2 = { git = "https://github.com/hyperium/h2", rev = "refs/pull/612/merge" }
