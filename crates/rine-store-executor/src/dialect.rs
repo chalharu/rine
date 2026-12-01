@@ -51,13 +51,20 @@ pub trait Dialect: Send + Sync + 'static {
         let cols = Self::cols();
         format!(
             "SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY name ORDER BY id DESC) AS snapshot_rank \
-             FROM rine WHERE {predicate} AND created <= {revision} AND name <> 'compact_rev_key') \
+             FROM rine WHERE {predicate} AND created <= {revision}) \
              WHERE snapshot_rank = 1 AND deleted <> 1 ORDER BY name"
         )
     }
     fn compacted_rev_sql() -> &'static str {
-        "SELECT prev_revision FROM rine WHERE name = 'compact_rev_key'"
+        "SELECT val FROM rine_meta WHERE name = 'compact_rev'"
     }
+
+    /// DDL/probe for the compaction-watermark table. The watermark used to
+    /// live as a sentinel row (`name = 'compact_rev_key'`) inside `rine`,
+    /// which reserved that user-visible key. It now lives in `rine_meta`
+    /// so `compact_rev_key` is an ordinary key like any other.
+    fn create_meta_table_sql() -> &'static str;
+    fn meta_probe_sql() -> &'static str;
 
     /// Event log slice for watch replay.
     fn events_sql() -> String;
@@ -86,7 +93,7 @@ pub trait Dialect: Send + Sync + 'static {
         opts: &ListOptions,
     ) -> (Option<String>, Option<String>) {
         let (predicate, binds) = Self::range_predicate(end);
-        let filter = format!("{predicate} AND deleted = 0 AND name <> 'compact_rev_key'");
+        let filter = format!("{predicate} AND deleted = 0");
         let rows = (!opts.count_only).then(|| {
             let cols = if opts.keys_only {
                 "id, name, created, deleted, create_revision, prev_revision, lease, version, NULL AS value"

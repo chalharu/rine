@@ -109,7 +109,79 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         // Durable leases live beside the event log; a pre-existing database
         // from before leases converges here the same way.
         self.ensure_table(D::leases_probe_sql(), D::create_leases_table_sql())
+            .await?;
+        self.ensure_table(D::meta_probe_sql(), D::create_meta_table_sql())
+            .await?;
+        self.migrate_compact_watermark().await
+    }
+
+    /// Move the pre-`rine_meta` compaction watermark (`rine` row with
+    /// `name = 'compact_rev_key'` and `created = 0`) into `rine_meta`.
+    /// User keys named `compact_rev_key` always have `created > 0`, so the
+    /// `created = 0` predicate never touches user data. Idempotent and
+    /// race-tolerant: concurrent migrators converge on `MAX(meta, old)`.
+    async fn migrate_compact_watermark(&self) -> Result<()> {
+        let old_rows = match self
+            .exec
+            .query_all(
+                "SELECT prev_revision FROM rine WHERE name = 'compact_rev_key' AND created = 0",
+                vec![],
+            )
             .await
+        {
+            Ok(rows) => rows,
+            Err(Error::TableMissing(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let Some(old_row) = old_rows.first() else {
+            return Ok(());
+        };
+        let old_rev: Revision = old_row.get_int(0).unwrap_or(0);
+        if old_rev <= 0 {
+            let _ = self
+                .exec
+                .execute(
+                    "DELETE FROM rine WHERE name = 'compact_rev_key' AND created = 0",
+                    vec![],
+                )
+                .await;
+            return Ok(());
+        }
+        let current_meta = self.compacted_inner().await.unwrap_or(0);
+        let target = old_rev.max(current_meta);
+        if current_meta <= 0 {
+            match self
+                .exec
+                .execute(
+                    D::set_compact_rev_insert_sql(),
+                    vec![SqlValue::Int(target)],
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(Error::AlreadyExists(_)) => {
+                    self.exec
+                        .execute(
+                            D::set_compact_rev_sql(),
+                            vec![SqlValue::Int(target)],
+                        )
+                        .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        } else if target > current_meta {
+            self.exec
+                .execute(D::set_compact_rev_sql(), vec![SqlValue::Int(target)])
+                .await?;
+        }
+        let _ = self
+            .exec
+            .execute(
+                "DELETE FROM rine WHERE name = 'compact_rev_key' AND created = 0",
+                vec![],
+            )
+            .await;
+        Ok(())
     }
 
     /// Run the DDL. Each statement tolerates a concurrent creator
@@ -275,9 +347,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let rows = self.exec.query_all(&sql, params).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            if r.get_str(1)? != "compact_rev_key" {
-                out.push(row_to_kv(r)?);
-            }
+            out.push(row_to_kv(r)?);
         }
         let count = out.len() as i64;
         if opts.count_only {
@@ -380,11 +450,6 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let mut statements = Vec::new();
         for event in &events {
             let name = key_str(&event.key);
-            if name == "compact_rev_key" {
-                return Err(Error::Backend(
-                    "key is reserved for compaction metadata".into(),
-                ));
-            }
             let previous = latest.get(&name).map_or(0, |(id, _)| *id);
             id += 1;
             if event.prev_kv.is_some() {
@@ -440,7 +505,6 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let guard = self.writes.clone().lock_owned().await;
         if let [event] = events.as_slice()
             && !event.deleted
-            && key_str(&event.key) != "compact_rev_key"
             && reads.ranges.is_empty()
             && reads.points.iter().all(|(key, revision)| {
                 *key == event.key && *revision == event.prev_kv.as_ref().map(|kv| kv.mod_revision)
@@ -930,6 +994,12 @@ mod tests {
         }
         fn leases_probe_sql() -> &'static str {
             "PROBE LEASES"
+        }
+        fn create_meta_table_sql() -> &'static str {
+            "CREATE TABLE rine_meta"
+        }
+        fn meta_probe_sql() -> &'static str {
+            "PROBE META"
         }
     }
 
