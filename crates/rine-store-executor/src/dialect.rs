@@ -59,10 +59,8 @@ pub trait Dialect: Send + Sync + 'static {
         "SELECT val FROM rine_meta WHERE name = 'compact_rev'"
     }
 
-    /// DDL/probe for the compaction-watermark table. The watermark used to
-    /// live as a sentinel row (`name = 'compact_rev_key'`) inside `rine`,
-    /// which reserved that user-visible key. It now lives in `rine_meta`
-    /// so `compact_rev_key` is an ordinary key like any other.
+    /// DDL/probe for the single-row compaction-watermark table (`rine_meta`),
+    /// kept outside the user keyspace so no user key is ever reserved.
     fn create_meta_table_sql() -> &'static str;
     fn meta_probe_sql() -> &'static str;
 

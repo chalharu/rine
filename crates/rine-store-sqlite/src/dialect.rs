@@ -29,7 +29,6 @@ impl Dialect for SqliteDialect {
             "CREATE INDEX rine_name_index ON rine(name)",
             "CREATE INDEX rine_name_id_index ON rine(name, id)",
             "CREATE INDEX rine_id_deleted_index ON rine(id, deleted)",
-            "CREATE INDEX rine_prev_revision_index ON rine(prev_revision)",
             "CREATE UNIQUE INDEX rine_name_prev_revision_uindex ON rine(name, prev_revision)",
             // Partial live index: pre-existing tables converge here since a
             // concurrent creator's `AlreadyExists` is tolerated.
