@@ -284,6 +284,46 @@ async fn live_stale_point_read_is_conflict() {
     assert_eq!(current.unwrap().value, Bytes::from_static(b"v2"));
 }
 
+/// Concurrent point reads run on concurrent pooled sessions: 16 parallel
+/// reads must all succeed with correct rows instead of serializing behind
+/// one shared connection.
+#[tokio::test]
+async fn live_parallel_point_reads() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-par{}-{}", std::process::id(), run_nanos());
+    const N: usize = 16;
+    for i in 0..N {
+        kv_create(
+            &backend,
+            Bytes::from(format!("{ns}/k{i:02}")),
+            Bytes::from(format!("v{i:02}")),
+            0,
+        )
+        .await
+        .expect("create");
+    }
+    let mut handles = Vec::with_capacity(N);
+    for i in 0..N {
+        let backend = backend.clone();
+        let key = format!("{ns}/k{i:02}");
+        handles.push(tokio::spawn(async move {
+            let (_, kv) = kv_get(&backend, key.as_bytes(), 0).await.expect("get");
+            assert_eq!(kv.unwrap().value, Bytes::from(format!("v{i:02}")));
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("read task");
+    }
+}
+
 /// Lease state is a backend row, not process memory: grant, attach,
 /// keepalive, expiry-take and revoke all run against Oracle (BLOB key set
 /// included), so a restarted or rival node sees the same leases.
