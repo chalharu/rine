@@ -706,9 +706,8 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+version = "0.4.21"
+source = "git+https://github.com/hyperium/h2?rev=refs%2Fpull%2F612%2Fmerge#9cf42527caa44702e59dcc1aa00565044e27e897"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -769,6 +768,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "hpack"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c68f61350ad23817dd207b035b5258d91ac5eaef69e96f906628aaed8854dda"
+dependencies = [
+ "log 0.3.9",
 ]
 
 [[package]]
@@ -891,7 +899,7 @@ dependencies = [
  "core-foundation-sys",
  "iana-time-zone-haiku",
  "js-sys",
- "log",
+ "log 0.4.35",
  "wasm-bindgen",
  "windows-core",
 ]
@@ -1018,6 +1026,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "log"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e19e8d5c34a3e0e2223db8e060f9e8264aeeb5c5fc64a4ee9965c062211c024b"
+dependencies = [
+ "log 0.4.35",
 ]
 
 [[package]]
@@ -1434,7 +1451,7 @@ checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
  "itertools",
- "log",
+ "log 0.4.35",
  "multimap",
  "petgraph",
  "prettyplease 0.3.0",
@@ -1679,6 +1696,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "hpack",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1829,7 +1847,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
- "log",
+ "log 0.4.35",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -2371,7 +2389,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
 dependencies = [
- "log",
+ "log 0.4.35",
  "once_cell",
  "tracing-core",
 ]

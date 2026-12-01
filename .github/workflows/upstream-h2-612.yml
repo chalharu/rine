@@ -1,0 +1,49 @@
+name: Upstream h2#612 watch
+
+on:
+  schedule:
+    # Monday 03:00 JST.
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: watch hyperium/h2#612
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Alert on merge/close
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PR=$(gh api repos/hyperium/h2/pulls/612)
+          if [ "$(jq -r .state <<<"$PR")" = open ]; then
+            echo "h2#612 is still open; nothing to do."
+            exit 0
+          fi
+          if gh issue list --state open --json title \
+              --jq '.[] | select(.title | contains("hyperium/h2#612"))' \
+              | grep -q .; then
+            echo "Alert issue already open; nothing to do."
+            exit 0
+          fi
+          LOCKED=$(grep -A3 '^name = "h2"$' Cargo.lock | grep -o '#[0-9a-f]*' | tr -d '#')
+          HEAD_SHA=$(jq -r .head.sha <<<"$PR")
+          if [ "$(jq -r .merged <<<"$PR")" = true ]; then
+            TITLE="hyperium/h2#612 merged: drop [patch.crates-io] h2"
+            BODY="Upstream merged the :authority leniency. Verify a released h2 contains it (the legacy_authority wire test must pass against the registry h2), then remove the [patch.crates-io] section, the h2 digest-suppression packageRule, and this workflow. Locked PR-merge commit was $LOCKED; PR head is now $HEAD_SHA."
+          else
+            TITLE="hyperium/h2#612 closed unmerged: decide h2 compat strategy"
+            BODY="Upstream closed the leniency PR without merging. refs/pull/612/merge may go stale: verify it still fetches (else every cargo operation fails loudly). Options: (a) freeze on locked $LOCKED while it fetches, (b) vendor third-party/h2 with the same one-hunk change, (c) drop legacy-etcdctl-on-IPv6 compat. The legacy_authority wire test guards behavior either way."
+          fi
+          gh issue create --title "$TITLE" --body "$BODY"
