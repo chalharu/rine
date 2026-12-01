@@ -254,7 +254,7 @@ struct RawConn {
     /// HPACK decoder state is connection-scoped (RFC 7541 §2.3): it must
     /// survive across streams, otherwise indexed references from later
     /// responses fail to resolve.
-    decoder: hpack::Decoder<'static>,
+    decoder: hpack_patched::Decoder<'static>,
 }
 
 impl RawConn {
@@ -269,7 +269,7 @@ impl RawConn {
             peer_init_window: 65535,
             stream_send_windows: HashMap::new(),
             max_frame: 16384,
-            decoder: hpack::Decoder::new(),
+            decoder: hpack_patched::Decoder::new(),
         };
         // Preface + SETTINGS advertising a 1 MiB stream window, like grpc-go.
         let mut st = Vec::new();
@@ -722,7 +722,7 @@ fn hpack_literal_roundtrip() {
         (&b"content-type"[..], &b"application/grpc"[..]),
     ];
     let enc = enc_headers(&headers);
-    let mut dec = hpack::Decoder::new();
+    let mut dec = hpack_patched::Decoder::new();
     let got = dec.decode(&enc).unwrap();
     let want: Vec<(Vec<u8>, Vec<u8>)> = headers
         .iter()

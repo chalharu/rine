@@ -1,14 +1,11 @@
 name: Upstream h2#612 watch
-
 on:
   schedule:
     # Monday 03:00 JST.
     - cron: "0 18 * * 0"
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   watch:
     name: watch hyperium/h2#612
