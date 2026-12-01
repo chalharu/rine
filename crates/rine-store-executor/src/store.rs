@@ -110,72 +110,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         // from before leases converges here the same way.
         self.ensure_table(D::leases_probe_sql(), D::create_leases_table_sql())
             .await?;
+        // Compaction watermark lives in its own table (`rine_meta`), outside
+        // the user keyspace, so no user key is ever reserved.
         self.ensure_table(D::meta_probe_sql(), D::create_meta_table_sql())
-            .await?;
-        self.migrate_compact_watermark().await
-    }
-
-    /// Move the pre-`rine_meta` compaction watermark (`rine` row with
-    /// `name = 'compact_rev_key'` and `created = 0`) into `rine_meta`.
-    /// User keys named `compact_rev_key` always have `created > 0`, so the
-    /// `created = 0` predicate never touches user data. Idempotent and
-    /// race-tolerant: concurrent migrators converge on `MAX(meta, old)`.
-    async fn migrate_compact_watermark(&self) -> Result<()> {
-        let old_rows = match self
-            .exec
-            .query_all(
-                "SELECT prev_revision FROM rine WHERE name = 'compact_rev_key' AND created = 0",
-                vec![],
-            )
             .await
-        {
-            Ok(rows) => rows,
-            Err(Error::TableMissing(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let Some(old_row) = old_rows.first() else {
-            return Ok(());
-        };
-        let old_rev: Revision = old_row.get_int(0).unwrap_or(0);
-        if old_rev <= 0 {
-            let _ = self
-                .exec
-                .execute(
-                    "DELETE FROM rine WHERE name = 'compact_rev_key' AND created = 0",
-                    vec![],
-                )
-                .await;
-            return Ok(());
-        }
-        let current_meta = self.compacted_inner().await.unwrap_or(0);
-        let target = old_rev.max(current_meta);
-        if current_meta <= 0 {
-            match self
-                .exec
-                .execute(D::set_compact_rev_insert_sql(), vec![SqlValue::Int(target)])
-                .await
-            {
-                Ok(_) => {}
-                Err(Error::AlreadyExists(_)) => {
-                    self.exec
-                        .execute(D::set_compact_rev_sql(), vec![SqlValue::Int(target)])
-                        .await?;
-                }
-                Err(e) => return Err(e),
-            }
-        } else if target > current_meta {
-            self.exec
-                .execute(D::set_compact_rev_sql(), vec![SqlValue::Int(target)])
-                .await?;
-        }
-        let _ = self
-            .exec
-            .execute(
-                "DELETE FROM rine WHERE name = 'compact_rev_key' AND created = 0",
-                vec![],
-            )
-            .await;
-        Ok(())
     }
 
     /// Run the DDL. Each statement tolerates a concurrent creator
@@ -957,7 +895,7 @@ mod tests {
             "?".into()
         }
         fn compacted_rev_sql() -> &'static str {
-            "COMPACTED REV"
+            ""
         }
         fn events_sql() -> String {
             String::new()
@@ -975,10 +913,10 @@ mod tests {
             ""
         }
         fn set_compact_rev_sql() -> &'static str {
-            "UPDATE META"
+            ""
         }
         fn set_compact_rev_insert_sql() -> &'static str {
-            "INSERT META"
+            ""
         }
         fn db_size_sql() -> &'static str {
             ""
@@ -1011,12 +949,6 @@ mod tests {
         short_results: Option<usize>,
         probe_err: bool,
         fast: bool,
-        /// Scripted watermark-migration inputs. `None` keeps the default
-        /// (no sentinel row, empty meta) used by all pre-existing tests.
-        migrate_old: std::sync::Mutex<Option<Result<Vec<Row>, String>>>,
-        migrate_meta: std::sync::Mutex<Option<Result<Option<Row>, String>>>,
-        migrate_insert: std::sync::Mutex<Option<Result<u64, String>>>,
-        migrate_calls: std::sync::Mutex<Vec<String>>,
     }
 
     impl RacyExec {
@@ -1030,15 +962,7 @@ mod tests {
                 short_results: None,
                 probe_err: false,
                 fast: false,
-                migrate_old: std::sync::Mutex::new(None),
-                migrate_meta: std::sync::Mutex::new(None),
-                migrate_insert: std::sync::Mutex::new(None),
-                migrate_calls: std::sync::Mutex::new(Vec::new()),
             }
-        }
-
-        fn migrated_calls(&self) -> Vec<String> {
-            self.migrate_calls.lock().unwrap().clone()
         }
     }
 
@@ -1047,7 +971,7 @@ mod tests {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
             Ok(self.fast.then_some(7))
         }
-        async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
+        async fn execute(&self, sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
             self.ddl_calls.fetch_add(1, Ordering::SeqCst);
             if self.deny_ddl {
                 return Err(Error::Backend("ORA-01031: insufficient privileges".into()));
@@ -1059,33 +983,6 @@ mod tests {
             if sql == "CREATE INDEX idx_test" && self.drops.load(Ordering::SeqCst) > 0 {
                 self.drops.fetch_sub(1, Ordering::SeqCst);
                 return Err(Error::TableMissing("table dropped mid-ensure".into()));
-            }
-            if sql == "INSERT META" {
-                if let Some(SqlValue::Int(v)) = params.first() {
-                    self.migrate_calls
-                        .lock()
-                        .unwrap()
-                        .push(format!("insert:{v}"));
-                }
-                return match &*self.migrate_insert.lock().unwrap() {
-                    Some(Ok(n)) => Ok(*n),
-                    Some(Err(e)) if e == "exists" => Err(Error::AlreadyExists("race".into())),
-                    Some(Err(e)) => Err(Error::Backend(e.clone().into())),
-                    None => Ok(1),
-                };
-            }
-            if sql == "UPDATE META" {
-                if let Some(SqlValue::Int(v)) = params.first() {
-                    self.migrate_calls
-                        .lock()
-                        .unwrap()
-                        .push(format!("update:{v}"));
-                }
-                return Ok(1);
-            }
-            if sql.contains("DELETE FROM rine WHERE name = 'compact_rev_key'") {
-                self.migrate_calls.lock().unwrap().push("delete".into());
-                return Ok(1);
             }
             Ok(1)
         }
@@ -1104,29 +1001,11 @@ mod tests {
                 "PROBE TABLE" => Ok(Some(Row {
                     values: vec![SqlValue::Int(1)],
                 })),
-                // The compaction watermark read: scripted by migration tests,
-                // otherwise an empty meta table.
-                "COMPACTED REV" => match &*self.migrate_meta.lock().unwrap() {
-                    Some(Ok(v)) => Ok(v.clone()),
-                    Some(Err(e)) if e == "missing" => Err(Error::TableMissing("gone".into())),
-                    Some(Err(e)) => Err(Error::Backend(e.clone().into())),
-                    None => Ok(None),
-                },
                 // Index never present: forces the CREATE INDEX path.
                 _ => Ok(None),
             }
         }
-        async fn query_all(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
-            // The legacy sentinel lookup: scripted by migration tests,
-            // otherwise no pre-`rine_meta` row.
-            if sql.contains("compact_rev_key") {
-                return match &*self.migrate_old.lock().unwrap() {
-                    Some(Ok(rows)) => Ok(rows.clone()),
-                    Some(Err(e)) if e == "missing" => Err(Error::TableMissing("gone".into())),
-                    Some(Err(e)) => Err(Error::Backend(e.clone().into())),
-                    None => Ok(Vec::new()),
-                };
-            }
+        async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
             Ok(Vec::new())
         }
         async fn query_batch(
@@ -1296,127 +1175,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev, 7);
-    }
-
-    fn int_row(v: i64) -> Row {
-        Row {
-            values: vec![SqlValue::Int(v)],
-        }
-    }
-
-    /// Build a backend whose watermark migration is scripted: the legacy
-    /// sentinel lookup, the `rine_meta` read, and the meta insert outcome.
-    /// `None` keeps the default (no sentinel row, empty meta, successful
-    /// insert) used by all pre-existing tests.
-    fn migrate_backend(
-        old: Option<Result<Vec<Row>, String>>,
-        meta: Option<Result<Option<Row>, String>>,
-        insert: Option<Result<u64, String>>,
-    ) -> (Arc<RacyExec>, SqlBackend<RacyExec, TestDialect>) {
-        let exec = Arc::new(RacyExec::new(0));
-        *exec.migrate_old.lock().unwrap() = old;
-        *exec.migrate_meta.lock().unwrap() = meta;
-        *exec.migrate_insert.lock().unwrap() = insert;
-        let backend = SqlBackend::<RacyExec, TestDialect>::new(exec.clone());
-        (exec, backend)
-    }
-
-    #[tokio::test]
-    async fn migrate_skips_when_no_sentinel_row() {
-        let (exec, backend) = migrate_backend(None, None, None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn migrate_tolerates_missing_table_mid_probe() {
-        let (exec, backend) = migrate_backend(Some(Err("missing".into())), None, None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn migrate_propagates_old_lookup_errors() {
-        let (_, backend) = migrate_backend(Some(Err("boom".into())), None, None);
-        let err = backend.migrate_compact_watermark().await.unwrap_err();
-        assert!(matches!(err, Error::Backend(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn migrate_drops_zero_sentinel_without_meta_write() {
-        let (exec, backend) = migrate_backend(Some(Ok(vec![int_row(0)])), None, None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert_eq!(exec.migrated_calls(), vec!["delete"]);
-    }
-
-    #[tokio::test]
-    async fn migrate_treats_unparsable_sentinel_as_empty() {
-        let bad = Row {
-            values: vec![SqlValue::Str("not-a-number".into())],
-        };
-        let (exec, backend) = migrate_backend(Some(Ok(vec![bad])), None, None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert_eq!(exec.migrated_calls(), vec!["delete"]);
-    }
-
-    #[tokio::test]
-    async fn migrate_inserts_when_meta_is_empty() {
-        let (exec, backend) = migrate_backend(Some(Ok(vec![int_row(5)])), None, None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().contains(&"insert:5".to_string()));
-        assert!(exec.migrated_calls().contains(&"delete".to_string()));
-        assert!(
-            exec.migrated_calls()
-                .iter()
-                .all(|c| !c.starts_with("update"))
-        );
-    }
-
-    #[tokio::test]
-    async fn migrate_tolerates_unreadable_meta_as_empty() {
-        let (exec, backend) =
-            migrate_backend(Some(Ok(vec![int_row(5)])), Some(Err("boom".into())), None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().contains(&"insert:5".to_string()));
-    }
-
-    #[tokio::test]
-    async fn migrate_converges_on_concurrent_insert_race() {
-        let (exec, backend) =
-            migrate_backend(Some(Ok(vec![int_row(5)])), None, Some(Err("exists".into())));
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().contains(&"update:5".to_string()));
-        assert!(exec.migrated_calls().contains(&"delete".to_string()));
-    }
-
-    #[tokio::test]
-    async fn migrate_propagates_insert_errors() {
-        let (_, backend) =
-            migrate_backend(Some(Ok(vec![int_row(5)])), None, Some(Err("boom".into())));
-        let err = backend.migrate_compact_watermark().await.unwrap_err();
-        assert!(matches!(err, Error::Backend(_)), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn migrate_raises_meta_to_sentinel_max() {
-        let (exec, backend) =
-            migrate_backend(Some(Ok(vec![int_row(9)])), Some(Ok(Some(int_row(4)))), None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert!(exec.migrated_calls().contains(&"update:9".to_string()));
-        assert!(
-            !exec
-                .migrated_calls()
-                .iter()
-                .any(|c| c.starts_with("insert"))
-        );
-        assert!(exec.migrated_calls().contains(&"delete".to_string()));
-    }
-
-    #[tokio::test]
-    async fn migrate_keeps_higher_meta_and_just_cleans_up() {
-        let (exec, backend) =
-            migrate_backend(Some(Ok(vec![int_row(3)])), Some(Ok(Some(int_row(7)))), None);
-        backend.migrate_compact_watermark().await.unwrap();
-        assert_eq!(exec.migrated_calls(), vec!["delete"]);
     }
 }
