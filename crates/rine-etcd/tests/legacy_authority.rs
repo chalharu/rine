@@ -386,6 +386,67 @@ impl RawConn {
         write_frame(&mut self.wr, FT_WINDOW_UPDATE, 0, id, &inc.to_be_bytes()).await
     }
 
+    /// Decode one complete HPACK block with the connection-scoped decoder.
+    fn decode_block(&mut self, buf: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.decoder
+            .decode(buf)
+            .map_err(|e| anyhow::anyhow!("hpack decode: {e:?}"))
+    }
+
+    /// Assemble a header block that may span HEADERS + CONTINUATION frames.
+    /// Returns the decoded headers and whether END_STREAM was set.
+    async fn read_header_block(
+        &mut self,
+        id: u32,
+        first_flags: u8,
+        first_payload: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+        let mut buf = first_payload;
+        // END_STREAM may appear on the opening fragment; it repeats on the
+        // final CONTINUATION, so preserve it across fragments.
+        let mut end_stream = first_flags & F_END_STREAM != 0;
+        if first_flags & F_END_HEADERS == 0 {
+            loop {
+                let ev = tokio::time::timeout_at(deadline, self.ev_rx.recv())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("eof in header continuation"))?;
+                match ev {
+                    Ev::Continuation {
+                        id: i,
+                        flags,
+                        payload,
+                    } if i == id => {
+                        buf.extend_from_slice(&payload);
+                        end_stream |= flags & F_END_STREAM != 0;
+                        if flags & F_END_HEADERS != 0 {
+                            break;
+                        }
+                    }
+                    Ev::Rst { id: i, code } if i == id => {
+                        anyhow::bail!("stream {id} reset during headers (code {code:#x})");
+                    }
+                    Ev::GoAway { code } => {
+                        anyhow::bail!("connection GOAWAY during headers (code {code:#x})");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let headers = self.decode_block(&buf)?;
+        Ok((headers, end_stream))
+    }
+
+    /// Record received DATA and keep the receive windows topped up.
+    async fn on_data(&mut self, id: u32, payload: &[u8]) -> anyhow::Result<()> {
+        let n = payload.len() as u32;
+        if n > 0 {
+            self.window_update(0, n).await?;
+            self.window_update(id, n).await?;
+        }
+        Ok(())
+    }
+
     /// Collect a full unary/stream lifetime: response HEADERS, DATA bytes,
     /// trailers and an optional RST code. Tolerates a trailers-only response
     /// (a single HEADERS frame carrying both `:status` and `grpc-status`).
@@ -402,9 +463,6 @@ impl RawConn {
         let mut data = Vec::new();
         let mut trailers = Vec::new();
         let mut got_resp_headers = false;
-        // A header block may span HEADERS + CONTINUATION frames.
-        let mut frag: Option<Vec<u8>> = None;
-        let mut frag_end_stream = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let ev = tokio::time::timeout_at(deadline, self.ev_rx.recv())
@@ -416,54 +474,16 @@ impl RawConn {
                     flags,
                     payload,
                 } if i == id => {
-                    if flags & F_END_HEADERS == 0 {
-                        let buf = payload;
-                        // Preserve END_STREAM from the opening fragment; the
-                        // flag repeats on the final CONTINUATION.
-                        frag_end_stream = flags & F_END_STREAM != 0;
-                        frag = Some(buf);
-                        continue;
-                    }
-                    let h = self
-                        .decoder
-                        .decode(&payload)
-                        .map_err(|e| anyhow::anyhow!("hpack decode: {e:?}"))?;
+                    let (h, end_stream) =
+                        self.read_header_block(id, flags, payload, deadline).await?;
                     if !got_resp_headers {
                         resp_headers = h;
                         got_resp_headers = true;
                     } else {
                         trailers = h;
                     }
-                    if flags & F_END_STREAM != 0 {
+                    if end_stream {
                         break;
-                    }
-                }
-                Ev::Continuation {
-                    id: i,
-                    flags,
-                    payload,
-                } if i == id => {
-                    if let Some(mut buf) = frag.take() {
-                        buf.extend_from_slice(&payload);
-                        if flags & F_END_HEADERS == 0 {
-                            frag_end_stream |= flags & F_END_STREAM != 0;
-                            frag = Some(buf);
-                            continue;
-                        }
-                        let end_stream = frag_end_stream || flags & F_END_STREAM != 0;
-                        let h = self
-                            .decoder
-                            .decode(&buf)
-                            .map_err(|e| anyhow::anyhow!("hpack decode: {e:?}"))?;
-                        if !got_resp_headers {
-                            resp_headers = h;
-                            got_resp_headers = true;
-                        } else {
-                            trailers = h;
-                        }
-                        if end_stream {
-                            break;
-                        }
                     }
                 }
                 Ev::Data {
@@ -471,12 +491,7 @@ impl RawConn {
                     flags,
                     payload,
                 } if i == id => {
-                    // Keep the receive windows topped up.
-                    let n = payload.len() as u32;
-                    if n > 0 {
-                        self.window_update(0, n).await?;
-                        self.window_update(id, n).await?;
-                    }
+                    self.on_data(id, &payload).await?;
                     data.extend_from_slice(&payload);
                     if flags & F_END_STREAM != 0 {
                         break;
