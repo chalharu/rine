@@ -152,19 +152,13 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         if current_meta <= 0 {
             match self
                 .exec
-                .execute(
-                    D::set_compact_rev_insert_sql(),
-                    vec![SqlValue::Int(target)],
-                )
+                .execute(D::set_compact_rev_insert_sql(), vec![SqlValue::Int(target)])
                 .await
             {
                 Ok(_) => {}
                 Err(Error::AlreadyExists(_)) => {
                     self.exec
-                        .execute(
-                            D::set_compact_rev_sql(),
-                            vec![SqlValue::Int(target)],
-                        )
+                        .execute(D::set_compact_rev_sql(), vec![SqlValue::Int(target)])
                         .await?;
                 }
                 Err(e) => return Err(e),
@@ -1243,5 +1237,273 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev, 7);
+    }
+
+    /// Dedicated dialect with distinctive watermark SQL so the migration
+    /// fake can tell meta reads/writes apart from schema probes.
+    struct MigrateDialect;
+    impl Dialect for MigrateDialect {
+        fn create_table_sql() -> &'static str {
+            "CREATE TABLE rine"
+        }
+        fn create_indexes_sql() -> &'static [&'static str] {
+            &[]
+        }
+        fn probe_sql() -> &'static str {
+            "PROBE TABLE"
+        }
+        fn current_revision_sql() -> String {
+            "CURRENT REV".into()
+        }
+        fn bind(_index: usize) -> String {
+            "?".into()
+        }
+        fn compacted_rev_sql() -> &'static str {
+            "SELECT META"
+        }
+        fn events_sql() -> String {
+            String::new()
+        }
+        fn row_limit(_: usize) -> String {
+            String::new()
+        }
+        fn commit_state_sql(_names: usize) -> String {
+            String::new()
+        }
+        fn set_deleted_by_id_sql() -> &'static str {
+            ""
+        }
+        fn compact_delete_sql() -> &'static str {
+            ""
+        }
+        fn set_compact_rev_sql() -> &'static str {
+            "UPDATE META"
+        }
+        fn set_compact_rev_insert_sql() -> &'static str {
+            "INSERT META"
+        }
+        fn db_size_sql() -> &'static str {
+            ""
+        }
+        fn create_leases_table_sql() -> &'static str {
+            "CREATE TABLE rine_leases"
+        }
+        fn leases_probe_sql() -> &'static str {
+            "PROBE LEASES"
+        }
+        fn create_meta_table_sql() -> &'static str {
+            "CREATE TABLE rine_meta"
+        }
+        fn meta_probe_sql() -> &'static str {
+            "PROBE META"
+        }
+    }
+
+    /// Configurable executor for the watermark migration: the old sentinel
+    /// lookup, the meta read, and the insert outcome are each scripted.
+    struct MigrateExec {
+        old: std::sync::Mutex<Result<Vec<Row>, String>>,
+        meta: std::sync::Mutex<Result<Option<Row>, String>>,
+        insert: std::sync::Mutex<Result<u64, String>>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn int_row(v: i64) -> Row {
+        Row {
+            values: vec![SqlValue::Int(v)],
+        }
+    }
+
+    impl MigrateExec {
+        fn new(
+            old: Result<Vec<Row>, String>,
+            meta: Result<Option<Row>, String>,
+            insert: Result<u64, String>,
+        ) -> Self {
+            Self {
+                old: std::sync::Mutex::new(old),
+                meta: std::sync::Mutex::new(meta),
+                insert: std::sync::Mutex::new(insert),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn took(&self, name: &str) -> bool {
+            self.calls.lock().unwrap().iter().any(|c| c == name)
+        }
+    }
+
+    #[async_trait]
+    impl SqlExecutor for MigrateExec {
+        async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
+            if sql == "INSERT META" {
+                self.calls.lock().unwrap().push("insert".into());
+                // Record the migrated revision for MAX assertions.
+                if let Some(SqlValue::Int(v)) = params.first() {
+                    self.calls.lock().unwrap().push(format!("insert:{v}"));
+                }
+                return match &*self.insert.lock().unwrap() {
+                    Ok(n) => Ok(*n),
+                    Err(e) if e == "exists" => Err(Error::AlreadyExists("race".into())),
+                    Err(e) => Err(Error::Backend(e.clone().into())),
+                };
+            }
+            if sql == "UPDATE META" {
+                self.calls.lock().unwrap().push("update".into());
+                if let Some(SqlValue::Int(v)) = params.first() {
+                    self.calls.lock().unwrap().push(format!("update:{v}"));
+                }
+                return Ok(1);
+            }
+            if sql.contains("DELETE FROM rine WHERE name = 'compact_rev_key'") {
+                self.calls.lock().unwrap().push("delete".into());
+                return Ok(1);
+            }
+            Ok(1)
+        }
+        async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            Ok(())
+        }
+        async fn query_row(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            if sql == "SELECT META" {
+                return match &*self.meta.lock().unwrap() {
+                    Ok(v) => Ok(v.clone()),
+                    Err(e) if e == "missing" => Err(Error::TableMissing("gone".into())),
+                    Err(e) => Err(Error::Backend(e.clone().into())),
+                };
+            }
+            // Schema probes report tables as present.
+            Ok(Some(int_row(1)))
+        }
+        async fn query_all(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            if sql.contains("compact_rev_key") {
+                return match &*self.old.lock().unwrap() {
+                    Ok(rows) => Ok(rows.clone()),
+                    Err(e) if e == "missing" => Err(Error::TableMissing("gone".into())),
+                    Err(e) => Err(Error::Backend(e.clone().into())),
+                };
+            }
+            Ok(Vec::new())
+        }
+        async fn query_batch(
+            &self,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<Vec<Vec<Row>>> {
+            let mut out = Vec::with_capacity(statements.len());
+            for (sql, params) in statements {
+                out.push(self.query_all(&sql, params).await?);
+            }
+            Ok(out)
+        }
+        async fn begin_unit(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn end_unit(&self, _commit: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn migrated(
+        old: Result<Vec<Row>, String>,
+        meta: Result<Option<Row>, String>,
+        insert: Result<u64, String>,
+    ) -> (Arc<MigrateExec>, Result<()>) {
+        let exec = Arc::new(MigrateExec::new(old, meta, insert));
+        let backend = SqlBackend::<MigrateExec, MigrateDialect>::new(exec.clone());
+        let res = backend.migrate_compact_watermark().await;
+        (exec, res)
+    }
+
+    #[tokio::test]
+    async fn migrate_skips_when_no_sentinel_row() {
+        let (exec, res) = migrated(Ok(vec![]), Ok(None), Ok(1)).await;
+        res.unwrap();
+        assert!(!exec.took("insert"));
+        assert!(!exec.took("update"));
+        assert!(!exec.took("delete"));
+    }
+
+    #[tokio::test]
+    async fn migrate_tolerates_missing_table_mid_probe() {
+        let (exec, res) = migrated(Err("missing".into()), Ok(None), Ok(1)).await;
+        res.unwrap();
+        assert!(!exec.took("insert"));
+    }
+
+    #[tokio::test]
+    async fn migrate_propagates_old_lookup_errors() {
+        let (_, res) = migrated(Err("boom".into()), Ok(None), Ok(1)).await;
+        let err = res.unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn migrate_drops_zero_sentinel_without_meta_write() {
+        let (exec, res) = migrated(Ok(vec![int_row(0)]), Ok(None), Ok(1)).await;
+        res.unwrap();
+        assert!(exec.took("delete"));
+        assert!(!exec.took("insert"));
+        assert!(!exec.took("update"));
+    }
+
+    #[tokio::test]
+    async fn migrate_treats_unparsable_sentinel_as_empty() {
+        let bad = Row {
+            values: vec![SqlValue::Str("not-a-number".into())],
+        };
+        let (exec, res) = migrated(Ok(vec![bad]), Ok(None), Ok(1)).await;
+        res.unwrap();
+        assert!(exec.took("delete"));
+        assert!(!exec.took("insert"));
+    }
+
+    #[tokio::test]
+    async fn migrate_inserts_when_meta_is_empty() {
+        let (exec, res) = migrated(Ok(vec![int_row(5)]), Ok(None), Ok(1)).await;
+        res.unwrap();
+        assert!(exec.took("insert:5"));
+        assert!(exec.took("delete"));
+        assert!(!exec.took("update"));
+    }
+
+    #[tokio::test]
+    async fn migrate_tolerates_unreadable_meta_as_empty() {
+        let (exec, res) = migrated(Ok(vec![int_row(5)]), Err("boom".into()), Ok(1)).await;
+        res.unwrap();
+        assert!(exec.took("insert:5"));
+    }
+
+    #[tokio::test]
+    async fn migrate_converges_on_concurrent_insert_race() {
+        let (exec, res) = migrated(Ok(vec![int_row(5)]), Ok(None), Err("exists".into())).await;
+        res.unwrap();
+        assert!(exec.took("insert"));
+        assert!(exec.took("update:5"));
+        assert!(exec.took("delete"));
+    }
+
+    #[tokio::test]
+    async fn migrate_propagates_insert_errors() {
+        let (_, res) = migrated(Ok(vec![int_row(5)]), Ok(None), Err("boom".into())).await;
+        let err = res.unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn migrate_raises_meta_to_sentinel_max() {
+        let (exec, res) = migrated(Ok(vec![int_row(9)]), Ok(Some(int_row(4))), Ok(1)).await;
+        res.unwrap();
+        assert!(exec.took("update:9"));
+        assert!(!exec.took("insert"));
+        assert!(exec.took("delete"));
+    }
+
+    #[tokio::test]
+    async fn migrate_keeps_higher_meta_and_just_cleans_up() {
+        let (exec, res) = migrated(Ok(vec![int_row(3)]), Ok(Some(int_row(7))), Ok(1)).await;
+        res.unwrap();
+        assert!(!exec.took("insert"));
+        assert!(!exec.took("update"));
+        assert!(exec.took("delete"));
     }
 }
