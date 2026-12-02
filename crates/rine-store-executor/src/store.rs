@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     marker::PhantomData,
     sync::Arc,
@@ -11,7 +11,7 @@ use bytes::Bytes;
 use rine_etcd::{
     backend::{
         BROADCAST_CAP, Backend, Event, KeyValue, LeaseId, LeaseState, ListOptions, ObservedRange,
-        ReadSet, Revision,
+        ReadSet, Revision, in_range,
     },
     error::{Error, Result},
 };
@@ -151,6 +151,51 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             }
         }
         self.exec.execute(stmt, vec![]).await.map(|_| ())
+    }
+
+    /// Pre-group commit snapshot: current max revision/id plus the live state
+    /// of every touched key. One lookup per chunk (empty input still reads
+    /// the metadata row). The newest physical row carries the highest logical
+    /// revision. Shared by the solo and group paths so both validate against
+    /// the same snapshot shape.
+    async fn read_commit_snapshot(
+        &self,
+        names: &[String],
+    ) -> Result<(Revision, i64, HashMap<String, (i64, Option<Revision>)>)> {
+        let mut chunks: Vec<&[String]> = names.chunks(COMMIT_NAMES_PER_QUERY).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let mut latest = HashMap::new();
+        let (mut fresh, mut id) = (0, 0);
+        for chunk in chunks {
+            let rows = self
+                .exec
+                .query_all(
+                    &D::commit_state_sql(chunk.len()),
+                    chunk
+                        .iter()
+                        .map(|name| SqlValue::Str(name.clone()))
+                        .collect(),
+                )
+                .await?;
+            let meta = rows
+                .first()
+                .ok_or_else(|| Error::Backend("missing commit metadata".into()))?;
+            fresh = meta.get_int(0)? + 1;
+            id = meta.get_int(1)?;
+            for row in &rows {
+                if !row.is_null(2) {
+                    let live = if row.is_null(4) {
+                        None
+                    } else {
+                        Some(row.get_int(4)?)
+                    };
+                    latest.insert(row.get_str(2)?, (row.get_int(3)?, live));
+                }
+            }
+        }
+        Ok((fresh, id, latest))
     }
 
     /// Single-integer watermark (`current_revision`, `compacted_revision`):
@@ -349,41 +394,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             .into_iter()
             .map(key_str)
             .collect();
-        // One lookup per chunk (empty commits still read the metadata row).
-        // The newest physical row carries the highest logical revision.
-        let mut chunks: Vec<&[String]> = names.chunks(COMMIT_NAMES_PER_QUERY).collect();
-        if chunks.is_empty() {
-            chunks.push(&[]);
-        }
-        let mut latest = HashMap::new();
-        let (mut fresh, mut id) = (0, 0);
-        for chunk in chunks {
-            let rows = self
-                .exec
-                .query_all(
-                    &D::commit_state_sql(chunk.len()),
-                    chunk
-                        .iter()
-                        .map(|name| SqlValue::Str(name.clone()))
-                        .collect(),
-                )
-                .await?;
-            let meta = rows
-                .first()
-                .ok_or_else(|| Error::Backend("missing commit metadata".into()))?;
-            fresh = meta.get_int(0)? + 1;
-            id = meta.get_int(1)?;
-            for row in &rows {
-                if !row.is_null(2) {
-                    let live = if row.is_null(4) {
-                        None
-                    } else {
-                        Some(row.get_int(4)?)
-                    };
-                    latest.insert(row.get_str(2)?, (row.get_int(3)?, live));
-                }
-            }
-        }
+        let (fresh, mut id, latest) = self.read_commit_snapshot(&names).await?;
         for (key, rev) in &expected {
             if latest.get(&key_str(key)).and_then(|(_, live)| *live) != *rev {
                 return Err(Error::Conflict);
@@ -396,44 +407,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             return Ok((fresh - 1, events));
         }
         let mut statements = Vec::new();
-        for event in &events {
-            let name = key_str(&event.key);
-            let previous = latest.get(&name).map_or(0, |(id, _)| *id);
-            id += 1;
-            if event.prev_kv.is_some() {
-                statements.push((
-                    D::set_deleted_by_id_sql().into(),
-                    vec![SqlValue::Int(id), SqlValue::Int(previous)],
-                ));
-            }
-            let (create, lease, version, value) = match &event.kv {
-                Some(kv) => (
-                    if kv.create_revision == event.revision {
-                        fresh
-                    } else {
-                        kv.create_revision
-                    },
-                    kv.lease,
-                    kv.version,
-                    SqlValue::Bytes(kv.value.to_vec()),
-                ),
-                None => (0, 0, 0, SqlValue::Null),
-            };
-            statements.push((
-                D::insert_event_sql(),
-                vec![
-                    SqlValue::Int(id),
-                    SqlValue::Str(name),
-                    SqlValue::Int(fresh),
-                    SqlValue::Int(i64::from(event.deleted)),
-                    SqlValue::Int(create),
-                    SqlValue::Int(previous),
-                    SqlValue::Int(lease),
-                    SqlValue::Int(version),
-                    value,
-                ],
-            ));
-        }
+        stage_events::<D>(&events, &latest, &mut id, fresh, &mut statements);
         self.exec.execute_batch(statements).await?;
         let rebased = events
             .into_iter()
@@ -530,8 +504,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
 
     /// Run a drained batch in one commit unit: the funnel guard serializes
     /// the unit against lease units, `begin_unit` serializes it across
-    /// nodes, and each request validates against the in-unit state, which
-    /// chains revisions exactly like sequential commits. Outcomes stay
+    /// nodes, and each request validates against one shared pre-group snapshot
+    /// plus the group's own staged writes, chaining revisions exactly like
+    /// sequential commits but with one snapshot lookup and one batched write
+    /// for the whole group instead of one per request. Outcomes stay
     /// per-request: a conflict skips only its own request, while a hard
     /// failure rolls the unit back and fails every request in it.
     async fn commit_group(&self, batch: Vec<PendingCommit>, _guard: OwnedMutexGuard<()>) {
@@ -542,6 +518,32 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             }
             return;
         }
+        // Union of touched keys (recorded points plus written keys) for one
+        // shared snapshot lookup. Range reads revalidate against re-reads.
+        let mut seen: HashSet<Bytes> = HashSet::new();
+        for req in &batch {
+            for (key, _) in &req.reads.points {
+                seen.insert(key.clone());
+            }
+            for event in &req.events {
+                seen.insert(event.key.clone());
+            }
+        }
+        let names: Vec<String> = seen.iter().map(|k| key_str(k)).collect();
+        let snapshot = match self.read_commit_snapshot(&names).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                let _ = self.exec.end_unit(false).await;
+                let msg = format!("commit group cannot snapshot: {e}");
+                for req in batch {
+                    let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+                }
+                return;
+            }
+        };
+        let (mut fresh, mut id, mut latest) = snapshot;
+        let mut statements: Vec<(String, Vec<SqlValue>)> = Vec::new();
+        let mut staged_events: Vec<Event> = Vec::new();
         // Validation-phase conflicts skip only their own request: under the
         // held unit no rival writer exists (same node funnels through
         // `writes`, other nodes block on the commit lock), so a conflict
@@ -555,23 +557,97 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
                 events,
                 respond,
             } = req;
-            match self.commit_guarded(&reads, events).await {
-                Ok((fresh, rebased)) => staged.push((respond, fresh, rebased)),
-                Err(Error::Conflict) => {
-                    let _ = respond.send(Err(Error::Conflict));
-                }
-                Err(e) => {
-                    let _ = respond.send(Err(e));
-                    hard_error = Some(Error::Backend(
-                        "commit group aborted after sibling failure".into(),
-                    ));
+            let mut respond = Some(respond);
+            // Point reads against the snapshot overlaid with staged writes.
+            let mut expected: HashMap<&[u8], Option<Revision>> = HashMap::new();
+            for (key, rev) in &reads.points {
+                expected.entry(key.as_ref()).or_insert(*rev);
+            }
+            let mut conflicted = false;
+            for (key, rev) in &expected {
+                if latest.get(&key_str(key)).and_then(|(_, live)| *live) != *rev {
+                    conflicted = true;
                     break;
                 }
             }
+            if !conflicted {
+                for range in &reads.ranges {
+                    match self.check_range_staged(range, &staged_events).await {
+                        Ok(()) => {}
+                        Err(Error::Conflict) => {
+                            conflicted = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if let Some(r) = respond.take() {
+                                let _ = r.send(Err(e));
+                            }
+                            hard_error = Some(Error::Backend(
+                                "commit group aborted after sibling failure".into(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+            if hard_error.is_some() {
+                break;
+            }
+            if conflicted {
+                if let Some(r) = respond.take() {
+                    let _ = r.send(Err(Error::Conflict));
+                }
+                continue;
+            }
+            if events.is_empty() {
+                staged.push((
+                    respond
+                        .take()
+                        .expect("responder held for unanswered request"),
+                    fresh - 1,
+                    Vec::new(),
+                ));
+                continue;
+            }
+            let assigned = fresh;
+            fresh += 1;
+            let id_before = id;
+            stage_events::<D>(&events, &latest, &mut id, assigned, &mut statements);
+            let rebased: Vec<Event> = events.into_iter().map(|e| rebase(e, assigned)).collect();
+            // Advance the running snapshot with this request's staged rows
+            // so later requests chain onto them; duplicates inside one
+            // request still collide below on the unique index.
+            for (j, ev) in rebased.iter().enumerate() {
+                latest.insert(
+                    key_str(&ev.key),
+                    (id_before + j as i64 + 1, ev.kv.as_ref().map(|_| assigned)),
+                );
+            }
+            staged_events.extend(rebased.iter().cloned());
+            staged.push((
+                respond
+                    .take()
+                    .expect("responder held for unanswered request"),
+                assigned,
+                rebased,
+            ));
         }
         if let Some(e) = hard_error {
             let _ = self.exec.end_unit(false).await;
             let msg = e.to_string();
+            for (respond, _, _) in staged {
+                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            for req in rest {
+                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            return;
+        }
+        if !statements.is_empty()
+            && let Err(e) = self.exec.execute_batch(statements).await
+        {
+            let _ = self.exec.end_unit(false).await;
+            let msg = format!("commit group cannot write: {e}");
             for (respond, _, _) in staged {
                 let _ = respond.send(Err(Error::Backend(msg.clone().into())));
             }
@@ -594,6 +670,41 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             }
             let _ = respond.send(Ok(fresh));
         }
+    }
+
+    /// Revalidate one observed range against the in-unit state: a fresh
+    /// backend read (pre-group state, nothing staged to the database yet)
+    /// merged with the group's staged writes, so the comparison sees exactly
+    /// what sequential execution would see.
+    async fn check_range_staged(&self, observed: &ObservedRange, staged: &[Event]) -> Result<()> {
+        let mut opts = observed.opts.clone();
+        opts.limit = 0;
+        opts.count_only = false;
+        let (_, kvs, _) = self
+            .list_inner(&observed.prefix, observed.range_end.as_deref(), &opts)
+            .await?;
+        let mut merged: BTreeMap<Bytes, KeyValue> =
+            kvs.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
+        for event in staged
+            .iter()
+            .filter(|e| in_range(&e.key, &observed.prefix, observed.range_end.as_deref()))
+        {
+            if let Some(kv) = &event.kv {
+                merged.insert(event.key.clone(), kv.clone());
+            } else {
+                merged.remove(&event.key);
+            }
+        }
+        let full: Vec<KeyValue> = merged.into_values().collect();
+        if observed.opts.count_only {
+            return observed.revalidate(&[], full.len() as i64);
+        }
+        let mut rows = full;
+        let full_count = rows.len() as i64;
+        if observed.opts.limit > 0 {
+            rows.truncate(observed.opts.limit as usize);
+        }
+        observed.revalidate(&rows, full_count)
     }
 
     /// Run `op` inside the cross-node commit unit, pairing `begin_unit`
@@ -671,6 +782,58 @@ fn rebase(mut event: Event, fresh: Revision) -> Event {
         }
     }
     event
+}
+
+/// Build UPDATE+INSERT statements staging `events` at revision `fresh`,
+/// linking each event onto its predecessor from `latest`. Pure statement
+/// building shared by the solo and group paths; it deliberately does not
+/// advance `latest`, so duplicate keys inside one request still collide on
+/// the `(name, prev_revision)` unique index exactly like before.
+fn stage_events<D: Dialect>(
+    events: &[Event],
+    latest: &HashMap<String, (i64, Option<Revision>)>,
+    id: &mut i64,
+    fresh: Revision,
+    statements: &mut Vec<(String, Vec<SqlValue>)>,
+) {
+    for event in events {
+        let name = key_str(&event.key);
+        let previous = latest.get(&name).map_or(0, |(id, _)| *id);
+        *id += 1;
+        if event.prev_kv.is_some() {
+            statements.push((
+                D::set_deleted_by_id_sql().into(),
+                vec![SqlValue::Int(*id), SqlValue::Int(previous)],
+            ));
+        }
+        let (create, lease, version, value) = match &event.kv {
+            Some(kv) => (
+                if kv.create_revision == event.revision {
+                    fresh
+                } else {
+                    kv.create_revision
+                },
+                kv.lease,
+                kv.version,
+                SqlValue::Bytes(kv.value.to_vec()),
+            ),
+            None => (0, 0, 0, SqlValue::Null),
+        };
+        statements.push((
+            D::insert_event_sql(),
+            vec![
+                SqlValue::Int(*id),
+                SqlValue::Str(name.clone()),
+                SqlValue::Int(fresh),
+                SqlValue::Int(i64::from(event.deleted)),
+                SqlValue::Int(create),
+                SqlValue::Int(previous),
+                SqlValue::Int(lease),
+                SqlValue::Int(version),
+                value,
+            ],
+        ));
+    }
 }
 
 fn key_str(key: &[u8]) -> String {
@@ -1346,6 +1509,7 @@ mod tests {
         begin_count: AtomicUsize,
         end_commit_count: AtomicUsize,
         end_rollback_count: AtomicUsize,
+        snapshot_queries: AtomicUsize,
         fail_batch: std::sync::atomic::AtomicBool,
     }
 
@@ -1361,6 +1525,7 @@ mod tests {
                 begin_count: AtomicUsize::new(0),
                 end_commit_count: AtomicUsize::new(0),
                 end_rollback_count: AtomicUsize::new(0),
+                snapshot_queries: AtomicUsize::new(0),
                 fail_batch: std::sync::atomic::AtomicBool::new(false),
             }
         }
@@ -1424,6 +1589,7 @@ mod tests {
         async fn query_all(&self, _sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
             // Only the commit-state lookup reaches this fake, with the
             // looked-up key names as its binds.
+            self.snapshot_queries.fetch_add(1, Ordering::SeqCst);
             let state = self.state.lock().await;
             let mut rows = vec![Row {
                 values: vec![
@@ -1561,6 +1727,8 @@ mod tests {
         assert_eq!(exec.begin_count.load(Ordering::SeqCst), 1);
         assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 1);
         assert_eq!(exec.end_rollback_count.load(Ordering::SeqCst), 0);
+        // One shared snapshot lookup for the whole group, not one per request.
+        assert_eq!(exec.snapshot_queries.load(Ordering::SeqCst), 1);
     }
 
     /// A conflict skips only its own request; the rest of the group commits.

@@ -795,6 +795,7 @@ impl KvService {
         let guard = self.writes.clone().lock_owned().await;
         let jobs: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
         if !jobs.is_empty() {
+            tracing::debug!(size = jobs.len(), "building write group");
             self.run_group(jobs, guard).await;
         }
     }
