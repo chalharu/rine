@@ -17,13 +17,18 @@ import (
 
 // Budget thresholds for the load test, parsed from the environment.
 type perfBudgets struct {
-	maxP99  time.Duration
-	minRate float64
+	maxP99       time.Duration
+	minRate      float64
+	phaseTimeout time.Duration
+	opTimeout    time.Duration
 }
 
 func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 	t.Helper()
-	var b perfBudgets
+	b := perfBudgets{
+		phaseTimeout: time.Minute,
+		opTimeout:    5 * time.Second,
+	}
 	if raw := os.Getenv("ETCD_PERF_MAX_P99"); raw != "" {
 		var err error
 		b.maxP99, err = time.ParseDuration(raw)
@@ -36,6 +41,22 @@ func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 		b.minRate, err = strconv.ParseFloat(raw, 64)
 		if err != nil || b.minRate <= 0 || math.IsNaN(b.minRate) || math.IsInf(b.minRate, 0) {
 			t.Fatalf("ETCD_PERF_MIN_OPS_PER_SEC must be a positive finite number, got %q", raw)
+		}
+	}
+	// Slow backends (e.g. cloud Oracle over WAN) need more room than the
+	// 1-minute phase / 5-second per-request defaults.
+	if raw := os.Getenv("ETCD_PERF_PHASE_TIMEOUT"); raw != "" {
+		var err error
+		b.phaseTimeout, err = time.ParseDuration(raw)
+		if err != nil || b.phaseTimeout <= 0 {
+			t.Fatalf("ETCD_PERF_PHASE_TIMEOUT must be a positive duration, got %q", raw)
+		}
+	}
+	if raw := os.Getenv("ETCD_PERF_OP_TIMEOUT"); raw != "" {
+		var err error
+		b.opTimeout, err = time.ParseDuration(raw)
+		if err != nil || b.opTimeout <= 0 {
+			t.Fatalf("ETCD_PERF_OP_TIMEOUT must be a positive duration, got %q", raw)
 		}
 	}
 	return b
@@ -67,7 +88,7 @@ func newPerfFixture(t *testing.T, c *clientv3.Client, p string, budgets perfBudg
 
 func (f *perfFixture) run(op func(context.Context, string) error) {
 	f.t.Helper()
-	p50, p95, p99, rate, err := measure(f.t.Context(), f.workers, f.keys, op)
+	p50, p95, p99, rate, err := measure(f.t.Context(), f.workers, f.keys, op, f.budgets)
 	noError(f.t, err)
 	f.t.Logf("%d requests, %d workers: %.1f ops/s, p50=%v p95=%v p99=%v",
 		f.requests, f.workers, rate, p50, p95, p99)
@@ -288,8 +309,8 @@ func TestPerformance(t *testing.T) {
 	})
 }
 
-func measure(parent context.Context, workers int, keys []string, op func(context.Context, string) error) (p50, p95, p99 time.Duration, rate float64, err error) {
-	ctx, cancel := context.WithTimeoutCause(parent, time.Minute, fmt.Errorf("load phase exceeded one minute"))
+func measure(parent context.Context, workers int, keys []string, op func(context.Context, string) error, budgets perfBudgets) (p50, p95, p99 time.Duration, rate float64, err error) {
+	ctx, cancel := context.WithTimeoutCause(parent, budgets.phaseTimeout, fmt.Errorf("load phase exceeded %v", budgets.phaseTimeout))
 	defer cancel()
 	run, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -299,7 +320,7 @@ func measure(parent context.Context, workers int, keys []string, op func(context
 	for worker := range workers {
 		wg.Go(func() {
 			for i := worker; i < len(keys) && run.Err() == nil; i += workers {
-				rpc, done := context.WithTimeout(run, 5*time.Second)
+				rpc, done := context.WithTimeout(run, budgets.opTimeout)
 				sent := time.Now()
 				err := op(rpc, keys[i])
 				latencies[i] = time.Since(sent)
