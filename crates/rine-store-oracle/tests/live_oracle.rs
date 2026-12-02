@@ -287,6 +287,62 @@ async fn live_stale_point_read_is_conflict() {
 /// Concurrent point reads run on concurrent pooled sessions: 16 parallel
 /// reads must all succeed with correct rows instead of serializing behind
 /// one shared connection.
+/// Ending a unit that was never begun is a no-op: no session is pinned,
+/// so there is nothing to commit or roll back.
+#[tokio::test]
+async fn live_end_unit_without_begin_is_noop() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    db.end_unit(true).await.expect("commit noop");
+    db.end_unit(false).await.expect("rollback noop");
+}
+
+/// Locking a missing table fails the unit before anything is pinned:
+/// the flag stays clear and a later `end_unit` is still a no-op.
+#[tokio::test]
+async fn live_begin_unit_on_missing_table_fails_cleanly() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let _ = db.execute("DROP TABLE rine", vec![]).await;
+    let err = db.begin_unit().await.unwrap_err();
+    assert!(
+        matches!(err, Error::TableMissing(_)),
+        "expected TableMissing, got {err:?}"
+    );
+    db.end_unit(true).await.expect("end after failed begin");
+    OracleBackend::new(Arc::new(db))
+        .initialize()
+        .await
+        .expect("schema restores");
+}
+
+/// Unreachable DB or bad credentials fail fast at connect time instead of
+/// surfacing later as pool exhaustion.
+#[tokio::test]
+async fn live_connect_with_bad_credentials_fails_fast() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (_user, _password, connect_string) = connect_parts();
+    let err = tokio::task::spawn_blocking(move || {
+        OracleDb::connect("no-such-user", "no-such-password", &connect_string)
+    })
+    .await
+    .expect("task")
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
 #[tokio::test]
 async fn live_parallel_point_reads() {
     if !live_enabled() {

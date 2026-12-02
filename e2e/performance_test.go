@@ -23,6 +23,22 @@ type perfBudgets struct {
 	opTimeout    time.Duration
 }
 
+// durationFromEnv parses name as a Go duration, falling back to fallback
+// when unset. A malformed or non-positive value is fatal: silently
+// ignoring a typo'd budget would invalidate the comparison the test
+// exists for.
+func durationFromEnv(t *testing.T, name, raw string, fallback time.Duration) time.Duration {
+	t.Helper()
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		t.Fatalf("%s must be a positive duration, got %q", name, raw)
+	}
+	return d
+}
+
 func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 	t.Helper()
 	b := perfBudgets{
@@ -43,22 +59,10 @@ func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 			t.Fatalf("ETCD_PERF_MIN_OPS_PER_SEC must be a positive finite number, got %q", raw)
 		}
 	}
-	// Slow backends (e.g. cloud Oracle over WAN) need more room than the
-	// 1-minute phase / 5-second per-request defaults.
-	if raw := os.Getenv("ETCD_PERF_PHASE_TIMEOUT"); raw != "" {
-		var err error
-		b.phaseTimeout, err = time.ParseDuration(raw)
-		if err != nil || b.phaseTimeout <= 0 {
-			t.Fatalf("ETCD_PERF_PHASE_TIMEOUT must be a positive duration, got %q", raw)
-		}
-	}
-	if raw := os.Getenv("ETCD_PERF_OP_TIMEOUT"); raw != "" {
-		var err error
-		b.opTimeout, err = time.ParseDuration(raw)
-		if err != nil || b.opTimeout <= 0 {
-			t.Fatalf("ETCD_PERF_OP_TIMEOUT must be a positive duration, got %q", raw)
-		}
-	}
+	// Slow backends (e.g. cloud Oracle over WAN) need room beyond the
+	// 1-minute phase / 5-second per-op defaults.
+	b.phaseTimeout = durationFromEnv(t, "ETCD_PERF_PHASE_TIMEOUT", os.Getenv("ETCD_PERF_PHASE_TIMEOUT"), time.Minute)
+	b.opTimeout = durationFromEnv(t, "ETCD_PERF_OP_TIMEOUT", os.Getenv("ETCD_PERF_OP_TIMEOUT"), 5*time.Second)
 	return b
 }
 
