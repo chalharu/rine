@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     marker::PhantomData,
     sync::Arc,
@@ -15,7 +15,7 @@ use rine_etcd::{
     },
     error::{Error, Result},
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
 use crate::{
     dialect::Dialect,
@@ -32,7 +32,21 @@ pub struct SqlBackend<E: SqlExecutor, D: Dialect> {
     exec: Arc<E>,
     tx: broadcast::Sender<Vec<Event>>,
     writes: Arc<Mutex<()>>,
+    /// Queue for group commit: every [`commit`](Backend::commit) enqueues
+    /// here, and whoever acquires `writes` drains everything pending into a
+    /// single commit unit. Contending commits batch; a solo commit behaves
+    /// exactly as before (no wait window, no size cap).
+    pending: Arc<Mutex<VecDeque<PendingCommit>>>,
     _dialect: PhantomData<D>,
+}
+
+/// One queued commit request. Each request is answered through its own
+/// channel, so per-request outcomes (revision or conflict) stay isolated
+/// inside a shared commit unit.
+struct PendingCommit {
+    reads: ReadSet,
+    events: Vec<Event>,
+    respond: oneshot::Sender<Result<Revision>>,
 }
 
 impl<E: SqlExecutor, D: Dialect> Clone for SqlBackend<E, D> {
@@ -41,6 +55,7 @@ impl<E: SqlExecutor, D: Dialect> Clone for SqlBackend<E, D> {
             exec: self.exec.clone(),
             tx: self.tx.clone(),
             writes: self.writes.clone(),
+            pending: self.pending.clone(),
             _dialect: PhantomData,
         }
     }
@@ -57,6 +72,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             exec,
             tx,
             writes: Arc::new(Mutex::new(())),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
             _dialect: PhantomData,
         }
     }
@@ -426,10 +442,58 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         Ok((fresh, rebased))
     }
 
-    /// Run one commit unit to completion: the writes lock, `begin_unit`,
-    /// validation, writes and `end_unit` always pair up, even if the caller
-    /// drops the [`commit`](Backend::commit) future that spawned this.
+    /// Run one commit request to completion: the funnel in
+    /// [`commit_inner`](Backend::commit) batches contending requests, the
+    /// solo path below keeps the previous behavior (including the
+    /// single-Put fast path), and [`commit_group`](Self::commit_group) runs
+    /// a batch in one commit unit. Dropping the [`commit`](Backend::commit)
+    /// future never leaves a database transaction open — every unit pairs
+    /// `begin_unit` with `end_unit` — so `commit` stays cancel-safe.
     async fn commit_inner(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut queue = self.pending.lock().await;
+            queue.push_back(PendingCommit {
+                reads,
+                events,
+                respond: tx,
+            });
+        }
+        // Whoever acquires the write exclusion drains everything pending, so
+        // contention batches into one unit while a solo commit takes the
+        // exact previous path (no wait window is ever added).
+        let guard = self.writes.clone().lock_owned().await;
+        if let Ok(res) = rx.try_recv() {
+            // Answered as a follower of an earlier drain.
+            return res;
+        }
+        let batch: Vec<PendingCommit> = {
+            let mut queue = self.pending.lock().await;
+            queue.drain(..).collect()
+        };
+        if batch.is_empty() {
+            // Unreachable: our own unanswered request is always queued. Drop
+            // the funnel so another drain can answer us instead of hanging.
+            drop(guard);
+            return rx
+                .await
+                .map_err(|_| Error::Backend("commit group dropped".into()))?;
+        }
+        if batch.len() == 1 {
+            drop(guard);
+            let req = batch.into_iter().next().expect("length checked above");
+            let res = self.commit_solo(req.reads, req.events).await;
+            let _ = req.respond.send(res);
+        } else {
+            self.commit_group(batch, guard).await;
+        }
+        rx.await
+            .map_err(|_| Error::Backend("commit group dropped".into()))?
+    }
+
+    /// Previous solo-commit behavior, unchanged: the single-Put fast path
+    /// first, otherwise validation plus writes in one commit unit.
+    async fn commit_solo(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
         // The guarded path rides the same unit helper as the lease
         // read-modify-write cycles; publication follows the commit.
         // (The helper takes the write lock itself, so the fast path below
@@ -454,6 +518,74 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             let _ = self.tx.send(rebased);
         }
         Ok(fresh)
+    }
+
+    /// Run a drained batch in one commit unit: the funnel guard serializes
+    /// the unit against lease units, `begin_unit` serializes it across
+    /// nodes, and each request validates against the in-unit state, which
+    /// chains revisions exactly like sequential commits. Outcomes stay
+    /// per-request: a conflict skips only its own request, while a hard
+    /// failure rolls the unit back and fails every request in it.
+    async fn commit_group(&self, batch: Vec<PendingCommit>, _guard: OwnedMutexGuard<()>) {
+        if let Err(e) = self.exec.begin_unit().await {
+            let msg = format!("commit group cannot open: {e}");
+            for req in batch {
+                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            return;
+        }
+        // Validation-phase conflicts skip only their own request: under the
+        // held unit no rival writer exists (same node funnels through
+        // `writes`, other nodes block on the commit lock), so a conflict
+        // cannot come from this group's own staging and the unit stays clean.
+        let mut staged: Vec<(oneshot::Sender<Result<Revision>>, Revision, Vec<Event>)> = Vec::new();
+        let mut rest: VecDeque<PendingCommit> = batch.into();
+        let mut hard_error: Option<Error> = None;
+        while let Some(req) = rest.pop_front() {
+            let PendingCommit {
+                reads,
+                events,
+                respond,
+            } = req;
+            match self.commit_guarded(&reads, events).await {
+                Ok((fresh, rebased)) => staged.push((respond, fresh, rebased)),
+                Err(Error::Conflict) => {
+                    let _ = respond.send(Err(Error::Conflict));
+                }
+                Err(e) => {
+                    let _ = respond.send(Err(e));
+                    hard_error = Some(Error::Backend(
+                        "commit group aborted after sibling failure".into(),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = hard_error {
+            let _ = self.exec.end_unit(false).await;
+            let msg = e.to_string();
+            for (respond, _, _) in staged {
+                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            for req in rest {
+                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            return;
+        }
+        let staged_any = staged.iter().any(|(_, _, rebased)| !rebased.is_empty());
+        if let Err(e) = self.exec.end_unit(staged_any).await {
+            let msg = format!("commit group cannot close: {e}");
+            for (respond, _, _) in staged {
+                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+            }
+            return;
+        }
+        for (respond, fresh, rebased) in staged {
+            if !rebased.is_empty() {
+                let _ = self.tx.send(rebased);
+            }
+            let _ = respond.send(Ok(fresh));
+        }
     }
 
     /// Run `op` inside the cross-node commit unit, pairing `begin_unit`
@@ -1175,5 +1307,337 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev, 7);
+    }
+
+    /// In-memory MVCC fake with real unit semantics: `begin_unit` snapshots
+    /// the state, `end_unit(false)` restores it, and staged writes are
+    /// visible to later reads in the same unit (like one Oracle session or
+    /// the single SQLite connection). Counts units so tests can assert that
+    /// a drained batch commits exactly once.
+    #[derive(Debug, Default, Clone)]
+    struct GroupState {
+        rev: Revision,
+        next_id: i64,
+        live: HashMap<String, (i64, Option<Revision>)>,
+    }
+
+    struct GroupingExec {
+        state: Mutex<GroupState>,
+        snapshot: Mutex<Option<GroupState>>,
+        begin_count: AtomicUsize,
+        end_commit_count: AtomicUsize,
+        end_rollback_count: AtomicUsize,
+        fail_batch: std::sync::atomic::AtomicBool,
+    }
+
+    impl GroupingExec {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(GroupState {
+                    rev: 1,
+                    next_id: 1,
+                    live: HashMap::new(),
+                }),
+                snapshot: Mutex::new(None),
+                begin_count: AtomicUsize::new(0),
+                end_commit_count: AtomicUsize::new(0),
+                end_rollback_count: AtomicUsize::new(0),
+                fail_batch: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        async fn live_rev(&self, key: &str) -> Option<Revision> {
+            self.state
+                .lock()
+                .await
+                .live
+                .get(key)
+                .and_then(|(_, live)| *live)
+        }
+    }
+
+    #[async_trait]
+    impl SqlExecutor for GroupingExec {
+        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+            Ok(1)
+        }
+
+        async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            if self.fail_batch.load(Ordering::SeqCst) {
+                return Err(Error::Backend("injected batch failure".into()));
+            }
+            let mut state = self.state.lock().await;
+            for (sql, params) in &statements {
+                if sql.starts_with("INSERT") {
+                    let (Some(id), Some(name), Some(created), Some(deleted)) = (
+                        as_int(&params[0]),
+                        as_str(&params[1]),
+                        as_int(&params[2]),
+                        as_int(&params[3]),
+                    ) else {
+                        return Err(Error::Backend("bad insert params".into()));
+                    };
+                    state.rev = state.rev.max(created);
+                    state.next_id = state.next_id.max(id);
+                    if deleted == 1 {
+                        state.live.remove(&name);
+                    } else {
+                        state.live.insert(name, (id, Some(created)));
+                    }
+                } else if sql.starts_with("UPDATE") {
+                    let Some(old_id) = as_int(&params[1]) else {
+                        return Err(Error::Backend("bad update params".into()));
+                    };
+                    for (kid, live) in state.live.values_mut() {
+                        if *kid == old_id {
+                            *live = None;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            Ok(None)
+        }
+
+        async fn query_all(&self, _sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            // Only the commit-state lookup reaches this fake, with the
+            // looked-up key names as its binds.
+            let state = self.state.lock().await;
+            let mut rows = vec![Row {
+                values: vec![
+                    SqlValue::Int(state.rev),
+                    SqlValue::Int(state.next_id),
+                    SqlValue::Null,
+                ],
+            }];
+            for param in &params {
+                let SqlValue::Str(name) = param else {
+                    continue;
+                };
+                if let Some((kid, live)) = state.live.get(name) {
+                    rows.push(Row {
+                        values: vec![
+                            SqlValue::Null,
+                            SqlValue::Null,
+                            SqlValue::Str(name.clone()),
+                            SqlValue::Int(*kid),
+                            live.map_or(SqlValue::Null, SqlValue::Int),
+                        ],
+                    });
+                }
+            }
+            Ok(rows)
+        }
+
+        async fn query_batch(
+            &self,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<Vec<Vec<Row>>> {
+            let mut out = Vec::with_capacity(statements.len());
+            for (sql, params) in statements {
+                out.push(self.query_all(&sql, params).await?);
+            }
+            Ok(out)
+        }
+
+        async fn begin_unit(&self) -> Result<()> {
+            self.begin_count.fetch_add(1, Ordering::SeqCst);
+            let state = self.state.lock().await.clone();
+            *self.snapshot.lock().await = Some(state);
+            Ok(())
+        }
+
+        async fn end_unit(&self, commit: bool) -> Result<()> {
+            if commit {
+                self.end_commit_count.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.end_rollback_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(snapshot) = self.snapshot.lock().await.clone() {
+                    *self.state.lock().await = snapshot;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn as_int(v: &SqlValue) -> Option<i64> {
+        match v {
+            SqlValue::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn as_str(v: &SqlValue) -> Option<String> {
+        match v {
+            SqlValue::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn put_event(key: &str) -> Event {
+        let key = Bytes::from(key.to_owned());
+        Event {
+            revision: 0,
+            key: key.clone(),
+            deleted: false,
+            kv: Some(KeyValue {
+                key,
+                value: Bytes::from("v"),
+                create_revision: 0,
+                mod_revision: 0,
+                version: 1,
+                lease: 0,
+            }),
+            prev_kv: None,
+        }
+    }
+
+    /// Enqueue requests directly so they deterministically form one group
+    /// with the triggering commit below, whatever the scheduler does.
+    async fn enqueue(
+        backend: &SqlBackend<GroupingExec, TestDialect>,
+        reqs: Vec<(ReadSet, Vec<Event>)>,
+    ) -> Vec<oneshot::Receiver<Result<Revision>>> {
+        let mut rxs = Vec::new();
+        let mut queue = backend.pending.lock().await;
+        for (reads, events) in reqs {
+            let (tx, rx) = oneshot::channel();
+            queue.push_back(PendingCommit {
+                reads,
+                events,
+                respond: tx,
+            });
+            rxs.push(rx);
+        }
+        rxs
+    }
+
+    /// A drained batch commits in exactly one unit with successive revisions.
+    #[tokio::test]
+    async fn group_commit_batches_into_one_unit_with_chained_revisions() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let rxs = enqueue(
+            &backend,
+            vec![
+                (ReadSet::default(), vec![put_event("k1")]),
+                (ReadSet::default(), vec![put_event("k2")]),
+                (ReadSet::default(), vec![put_event("k3")]),
+            ],
+        )
+        .await;
+        let fourth = backend
+            .commit(ReadSet::default(), vec![put_event("k4")])
+            .await
+            .unwrap();
+        let mut revs = vec![fourth];
+        for rx in rxs {
+            revs.push(rx.await.unwrap().unwrap());
+        }
+        revs.sort_unstable();
+        assert_eq!(revs, vec![2, 3, 4, 5]);
+        assert_eq!(exec.begin_count.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.end_rollback_count.load(Ordering::SeqCst), 0);
+    }
+
+    /// A conflict skips only its own request; the rest of the group commits.
+    #[tokio::test]
+    async fn group_commit_isolates_conflicts_per_request() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        backend
+            .commit(ReadSet::default(), vec![put_event("ka")])
+            .await
+            .unwrap();
+        assert_eq!(exec.live_rev("ka").await, Some(2));
+        let stale = ReadSet {
+            points: vec![(Bytes::from("ka"), Some(1))],
+            ranges: vec![],
+        };
+        let rxs = enqueue(
+            &backend,
+            vec![
+                (ReadSet::default(), vec![put_event("kb")]),
+                (stale, vec![put_event("kc")]),
+            ],
+        )
+        .await;
+        backend
+            .commit(ReadSet::default(), vec![put_event("kd")])
+            .await
+            .unwrap();
+        let mut oks = 0;
+        let mut conflicts = 0;
+        for rx in rxs {
+            match rx.await.unwrap() {
+                Ok(_) => oks += 1,
+                Err(Error::Conflict) => conflicts += 1,
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(oks, 1);
+        assert_eq!(conflicts, 1);
+        assert!(exec.live_rev("kb").await.is_some());
+        assert!(exec.live_rev("kc").await.is_none());
+        assert_eq!(exec.begin_count.load(Ordering::SeqCst), 2);
+        assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A hard failure rolls the unit back and fails every request in it.
+    #[tokio::test]
+    async fn group_commit_rolls_back_on_hard_failure() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        exec.fail_batch.store(true, Ordering::SeqCst);
+        let rxs = enqueue(
+            &backend,
+            vec![
+                (ReadSet::default(), vec![put_event("kx")]),
+                (ReadSet::default(), vec![put_event("ky")]),
+            ],
+        )
+        .await;
+        let trigger = backend
+            .commit(ReadSet::default(), vec![put_event("kz")])
+            .await;
+        assert!(trigger.is_err(), "{trigger:?}");
+        for rx in rxs {
+            assert!(rx.await.unwrap().is_err());
+        }
+        assert_eq!(exec.end_rollback_count.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 0);
+        // Nothing staged survived the rollback.
+        assert!(exec.live_rev("kx").await.is_none());
+        assert!(exec.live_rev("ky").await.is_none());
+        assert!(exec.live_rev("kz").await.is_none());
+    }
+
+    /// Contending commits all succeed with distinct revisions, whether they
+    /// end up batched or solo.
+    #[tokio::test]
+    async fn concurrent_commits_all_succeed_with_distinct_revisions() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let backend = backend.clone();
+            handles.push(tokio::spawn(async move {
+                backend
+                    .commit(ReadSet::default(), vec![put_event(&format!("ck{i}"))])
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut revs = Vec::new();
+        for handle in handles {
+            revs.push(handle.await.unwrap());
+        }
+        revs.sort_unstable();
+        revs.dedup();
+        assert_eq!(revs.len(), 16);
     }
 }
