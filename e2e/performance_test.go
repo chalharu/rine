@@ -17,13 +17,34 @@ import (
 
 // Budget thresholds for the load test, parsed from the environment.
 type perfBudgets struct {
-	maxP99  time.Duration
-	minRate float64
+	maxP99       time.Duration
+	minRate      float64
+	phaseTimeout time.Duration
+	opTimeout    time.Duration
+}
+
+// durationFromEnv parses name as a Go duration, falling back to fallback
+// when unset. A malformed or non-positive value is fatal: silently
+// ignoring a typo'd budget would invalidate the comparison the test
+// exists for.
+func durationFromEnv(t *testing.T, name, raw string, fallback time.Duration) time.Duration {
+	t.Helper()
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		t.Fatalf("%s must be a positive duration, got %q", name, raw)
+	}
+	return d
 }
 
 func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 	t.Helper()
-	var b perfBudgets
+	b := perfBudgets{
+		phaseTimeout: durationFromEnv(t, "ETCD_PERF_PHASE_TIMEOUT", os.Getenv("ETCD_PERF_PHASE_TIMEOUT"), time.Minute),
+		opTimeout:    durationFromEnv(t, "ETCD_PERF_OP_TIMEOUT", os.Getenv("ETCD_PERF_OP_TIMEOUT"), 5*time.Second),
+	}
 	if raw := os.Getenv("ETCD_PERF_MAX_P99"); raw != "" {
 		var err error
 		b.maxP99, err = time.ParseDuration(raw)
@@ -67,7 +88,7 @@ func newPerfFixture(t *testing.T, c *clientv3.Client, p string, budgets perfBudg
 
 func (f *perfFixture) run(op func(context.Context, string) error) {
 	f.t.Helper()
-	p50, p95, p99, rate, err := measure(f.t.Context(), f.workers, f.keys, op)
+	p50, p95, p99, rate, err := measure(f.t.Context(), f.workers, f.keys, op, f.budgets)
 	noError(f.t, err)
 	f.t.Logf("%d requests, %d workers: %.1f ops/s, p50=%v p95=%v p99=%v",
 		f.requests, f.workers, rate, p50, p95, p99)
@@ -288,8 +309,8 @@ func TestPerformance(t *testing.T) {
 	})
 }
 
-func measure(parent context.Context, workers int, keys []string, op func(context.Context, string) error) (p50, p95, p99 time.Duration, rate float64, err error) {
-	ctx, cancel := context.WithTimeoutCause(parent, time.Minute, fmt.Errorf("load phase exceeded one minute"))
+func measure(parent context.Context, workers int, keys []string, op func(context.Context, string) error, budgets perfBudgets) (p50, p95, p99 time.Duration, rate float64, err error) {
+	ctx, cancel := context.WithTimeoutCause(parent, budgets.phaseTimeout, fmt.Errorf("load phase exceeded %v", budgets.phaseTimeout))
 	defer cancel()
 	run, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -299,7 +320,7 @@ func measure(parent context.Context, workers int, keys []string, op func(context
 	for worker := range workers {
 		wg.Go(func() {
 			for i := worker; i < len(keys) && run.Err() == nil; i += workers {
-				rpc, done := context.WithTimeout(run, 5*time.Second)
+				rpc, done := context.WithTimeout(run, budgets.opTimeout)
 				sent := time.Now()
 				err := op(rpc, keys[i])
 				latencies[i] = time.Since(sent)
