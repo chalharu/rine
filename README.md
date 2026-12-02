@@ -171,7 +171,10 @@ keys and values. It reports throughput and p50/p95/p99 end-to-end
 latency per phase and fails on request errors or unexpected results.
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
-phase. Set budgets from a baseline on comparable hardware and backend
-configuration; CI runs a load smoke test without machine-dependent
-thresholds. With `ETCD_REFERENCE_ENDPOINT` the same workload and
-budgets apply to both servers.
+phase. Slow backends (e.g. cloud Oracle over WAN) can raise
+`ETCD_PERF_PHASE_TIMEOUT` (default `1m`, whole-phase budget) and/or
+`ETCD_PERF_OP_TIMEOUT` (default `5s`, per-request deadline) instead
+of failing on the defaults. Set budgets from a baseline on comparable
+hardware and backend configuration; CI runs a load smoke test without
+machine-dependent thresholds. With `ETCD_REFERENCE_ENDPOINT` the same
+workload and budgets apply to both servers.

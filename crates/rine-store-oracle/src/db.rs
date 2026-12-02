@@ -1,20 +1,29 @@
 //! Live [`SqlExecutor`] over the official `oracledb` driver.
 //!
 //! The driver API is blocking, so every call runs on Tokio's blocking pool
-//! via `spawn_blocking`. One connection is shared behind a mutex: the backend
-//! assumes a single writer, and serializing access also
-//! keeps concurrent `&self` use sound.
+//! via `spawn_blocking`. Sessions come from a small checkout pool, so
+//! concurrent reads run on concurrent sessions instead of serializing
+//! behind one shared connection. A commit unit (`begin_unit`..`end_unit`)
+//! pins one session for its whole duration: the table lock, validation
+//! reads and batched writes must share it.
+//!
+//! Sessions are established in parallel, both on demand and at startup.
+//! (The bundled `oracledb::Pool` grows strictly serially in one manager
+//! thread, so a cold pool under burst load hands out sessions one
+//! connect-latency at a time and every waiter exceeds its RPC deadline.)
 //!
 //! [`SqlValue`] mapping: `Int` -> NUMBER, `Str` -> VARCHAR2,
 //! `Bytes` -> BLOB, `Null` -> typed BLOB NULL (the only NULL bind the backend
 //! emits is the tombstone `value`).
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -25,14 +34,207 @@ use rine_etcd::{
 };
 use rine_store_executor::{Row, SqlExecutor, SqlValue};
 
-/// Live Oracle connection. `Clone` shares the same underlying session.
+/// At most this many concurrent Oracle sessions (small-XE friendly);
+/// extra checkouts wait instead of failing, which backpressures bursts.
+const POOL_MAX_SESSIONS: usize = 16;
+/// Sessions established in parallel at startup so the first burst never
+/// pays serial connect latency.
+const POOL_WARM_SESSIONS: usize = 8;
+/// Idle sessions older than this are pinged before reuse; a failed ping
+/// replaces the session instead of failing the caller.
+const POOL_PING_AFTER_IDLE: Duration = Duration::from_secs(60);
+
+/// ORA codes where the session itself is unusable: drop it instead of
+/// returning it to the idle queue (killed, logged off, transport lost,
+/// idle-timeout reaped).
+fn is_session_dead(e: &oracledb::Error) -> bool {
+    matches!(
+        e.db_error_code(),
+        Some(28 | 1012 | 3113 | 3114 | 3135 | 12571 | 2396)
+    )
+}
+
+/// An idle pooled session. The permit travels with the session for its whole
+/// lifetime, so open sessions never exceed the semaphore count.
+#[derive(Debug)]
+struct IdleSession {
+    conn: oracledb::Connection,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    idle_since: Instant,
+}
+
+/// A checkout: either a warm idle session or a fresh growth slot. The permit
+/// always travels with the session and is released exactly once, when the
+/// session is recycled or dropped.
+struct Claim {
+    conn: Option<oracledb::Connection>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    idle_since: Option<Instant>,
+}
+
+/// Checkout-based session pool with parallel establishment. The bundled
+/// `oracledb::Pool` grows strictly serially in one manager thread; this pool
+/// opens a session per concurrent checkout instead, so a cold pool absorbs a
+/// burst in about one connect latency rather than one per session.
+#[derive(Debug)]
+struct SessionPool {
+    config: oracledb::Config,
+    idle: Mutex<VecDeque<IdleSession>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    ping_after: Duration,
+}
+
+impl SessionPool {
+    fn new(config: oracledb::Config) -> Self {
+        Self {
+            config,
+            idle: Mutex::new(VecDeque::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_SESSIONS)),
+            ping_after: POOL_PING_AFTER_IDLE,
+        }
+    }
+
+    fn pop_idle(&self) -> Result<Option<IdleSession>, Error> {
+        self.idle
+            .lock()
+            .map_err(|_| Error::Backend("db pool mutex poisoned".into()))
+            .map(|mut queue| queue.pop_front())
+    }
+
+    fn push_idle(&self, conn: oracledb::Connection, permit: tokio::sync::OwnedSemaphorePermit) {
+        if let Ok(mut queue) = self.idle.lock() {
+            queue.push_back(IdleSession {
+                conn,
+                permit,
+                idle_since: Instant::now(),
+            });
+        }
+        // A poisoned queue drops the session and its permit instead of
+        // wedging the pool: the next checkout simply opens a new session.
+    }
+
+    fn connect_blocking(&self) -> Result<oracledb::Connection, Error> {
+        oracledb::connect(self.config.clone()).map_err(cvt_error)
+    }
+
+    /// Settle a pooled call: map the driver error, and return the session
+    /// to idle unless it died underneath the operation (a dead session is
+    /// dropped so the next checkout opens a fresh one instead of failing
+    /// the same way). Shared by the fast path and the slow-path fallback
+    /// so the recycle policy lives in one place.
+    fn settle<T>(
+        &self,
+        conn: oracledb::Connection,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        result: std::result::Result<T, oracledb::Error>,
+    ) -> Result<T> {
+        let dead = result.as_ref().is_err_and(is_session_dead);
+        let result = result.map_err(cvt_error);
+        if !dead {
+            self.push_idle(conn, permit);
+        }
+        result
+    }
+
+    /// Check out a session: a warm idle one when available, otherwise a
+    /// growth slot. The permit wait is async and fair; establishment itself
+    /// happens on the caller's blocking thread, concurrently with every
+    /// other cold checkout.
+    async fn claim(&self) -> Result<Claim, Error> {
+        if let Some(session) = self.pop_idle()? {
+            return Ok(Claim {
+                conn: Some(session.conn),
+                permit: session.permit,
+                idle_since: Some(session.idle_since),
+            });
+        }
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Backend("db pool shut down".into()))?;
+        Ok(Claim {
+            conn: None,
+            permit,
+            idle_since: None,
+        })
+    }
+
+    /// Turn a claim into a live session: reuse a fresh idle one, ping a
+    /// stale one (replacing it on failure), or open a new one. Blocking.
+    fn establish(
+        &self,
+        claim: Claim,
+    ) -> Result<(oracledb::Connection, tokio::sync::OwnedSemaphorePermit), Error> {
+        let stale = claim
+            .idle_since
+            .is_some_and(|since| since.elapsed() >= self.ping_after);
+        match (claim.conn, stale) {
+            (Some(conn), false) => Ok((conn, claim.permit)),
+            (Some(conn), true) => match conn.ping() {
+                Ok(()) => Ok((conn, claim.permit)),
+                Err(_) => Ok((self.connect_blocking()?, claim.permit)),
+            },
+            (None, _) => Ok((self.connect_blocking()?, claim.permit)),
+        }
+    }
+
+    /// Best-effort parallel warmup: open up to `n` sessions concurrently
+    /// (about one connect latency total). Returns how many were established;
+    /// misses are covered by on-demand checkouts.
+    fn warm_blocking(&self, n: usize) -> usize {
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+                break;
+            };
+            let config = self.config.clone();
+            handles.push(std::thread::spawn(move || {
+                oracledb::connect(config).map(|conn| (conn, permit))
+            }));
+        }
+        let mut established = 0;
+        for handle in handles {
+            if let Ok(Ok((conn, permit))) = handle.join() {
+                self.push_idle(conn, permit);
+                established += 1;
+            }
+        }
+        established
+    }
+}
+
+/// Session pinned for the active commit unit, with the permit that accounts
+/// for it. Returned to the idle queue by `end_unit`.
+#[derive(Debug)]
+struct PinnedUnit {
+    conn: oracledb::Connection,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Live Oracle session pool. `Clone` shares the pool and the pinned unit
+/// session.
 ///
 /// Bypass the driver's cursor cache on reads so a DROP/CREATE performed by
 /// another node cannot leave this session with an invalid cursor.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct OracleDb {
-    conn: Arc<Mutex<oracledb::Connection>>,
+    pool: Arc<SessionPool>,
+    /// Session pinned for the active commit unit (`None` outside units).
+    /// Only ever locked inside `spawn_blocking`.
+    unit: Arc<Mutex<Option<PinnedUnit>>>,
     in_unit: Arc<AtomicBool>,
+}
+
+impl Clone for OracleDb {
+    fn clone(&self) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            unit: Arc::clone(&self.unit),
+            in_unit: Arc::clone(&self.in_unit),
+        }
+    }
 }
 
 impl OracleDb {
@@ -53,26 +255,85 @@ impl OracleDb {
     pub fn connect_with_config(
         config: oracledb::Config,
     ) -> std::result::Result<Self, oracledb::Error> {
-        let conn = oracledb::connect(config)?;
+        // Fail fast on unreachable DB / bad credentials, exactly as a direct
+        // connect would; the pool behind it stays empty until first use.
+        let first = oracledb::connect(config.clone())?;
+        let pool = Arc::new(SessionPool::new(config));
+        // The first session counts against the pool from here on. Permits on
+        // a fresh pool cannot be exhausted, so losing this race only means
+        // the session is not pooled (it simply drops instead).
+        if let Ok(permit) = pool.permits.clone().try_acquire_owned() {
+            pool.push_idle(first, permit);
+        }
+        // Best-effort parallel warmup of the remaining sessions; misses are
+        // covered by on-demand checkouts growing concurrently.
+        pool.warm_blocking(POOL_WARM_SESSIONS - 1);
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            pool,
+            unit: Arc::new(Mutex::new(None)),
             in_unit: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    /// Run `op` on a pooled session, or on the unit-pinned session when this
+    /// call belongs to an active unit. `pinned` tells `op` whether the unit
+    /// boundary will commit (skip per-statement commits then).
+    ///
+    /// Routing by flag alone would race `end_unit`: an outsider arriving as
+    /// the unit commits could observe the flag set with the slot already
+    /// taken. The slot lock arbitrates instead — a live slot means a live
+    /// unit, an empty one means this call was never part of it and commits
+    /// itself — so every interleaving stays correct.
     async fn run_blocking<T, F>(&self, op: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&oracledb::Connection) -> std::result::Result<T, oracledb::Error>
+        F: FnOnce(&oracledb::Connection, bool) -> std::result::Result<T, oracledb::Error>
             + Send
             + 'static,
     {
-        let conn = self.conn.clone();
+        if !self.in_unit.load(Ordering::SeqCst) {
+            // Fast path: no unit advertised. (A unit beginning concurrently
+            // serializes rival writes at the Oracle table lock; unit members
+            // always observe the flag set, so they never take this path.)
+            let pool = Arc::clone(&self.pool);
+            let claim = pool.claim().await?;
+            return tokio::task::spawn_blocking(move || {
+                let (conn, permit) = pool.establish(claim)?;
+                let result = op(&conn, false);
+                pool.settle(conn, permit, result)
+            })
+            .await
+            .map_err(|e| Error::Backend(e.into()))?;
+        }
+        // Slow path: a unit may own the slot. Decide under the slot lock
+        // and hold it across a pinned op so `end_unit` cannot take the
+        // session mid-operation; fall back to a pooled session (which
+        // commits itself) when the unit just ended.
+        let pool = Arc::clone(&self.pool);
+        let unit = Arc::clone(&self.unit);
+        let claim = pool.claim().await?;
         tokio::task::spawn_blocking(move || {
-            let guard = conn
+            let guard = unit
                 .lock()
                 .map_err(|_| Error::Backend("db mutex poisoned".into()))?;
-            op(&guard).map_err(cvt_error)
+            if guard.as_ref().is_some() {
+                // Still pinned: run with the unit (commit rides with it).
+                // The backstop claim goes straight back to idle unused.
+                let Claim {
+                    conn,
+                    permit: _permit,
+                    ..
+                } = claim;
+                if let Some(c) = conn {
+                    pool.push_idle(c, _permit);
+                }
+                let pinned = guard.as_ref().expect("slot checked above");
+                return op(&pinned.conn, true).map_err(cvt_error);
+            }
+            drop(guard);
+            let (conn, permit) = pool.establish(claim)?;
+            let result = op(&conn, false);
+            pool.settle(conn, permit, result)
         })
         .await
         .map_err(|e| Error::Backend(e.into()))?
@@ -258,7 +519,7 @@ impl SqlExecutor for OracleDb {
         let create = (kv.create_revision != event.revision).then_some(kv.create_revision);
         let (lease, version) = (kv.lease, kv.version);
         let fresh = self
-            .run_blocking(move |conn| {
+            .run_blocking(move |conn, _| {
                 let result = conn
                     .execute(
                         COMMIT_PUT,
@@ -288,16 +549,17 @@ impl SqlExecutor for OracleDb {
     async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
         // Inside a commit unit the table lock serializes writers and the unit
         // boundary commits, so statements must not commit one by one.
-        let unit = self.in_unit.load(Ordering::SeqCst);
-        self.run_blocking(move |conn| {
+        // Whether this call joins a unit is decided by routing: `pinned`
+        // means the unit commits, otherwise commit (or roll back) here.
+        self.run_blocking(move |conn, pinned| {
             let r = (|| {
                 apply_batch(conn, statements)?;
-                if !unit {
+                if !pinned {
                     conn.commit()?;
                 }
                 Ok(())
             })();
-            if !unit && r.is_err() {
+            if !pinned && r.is_err() {
                 conn.rollback()?;
             }
             r
@@ -306,13 +568,12 @@ impl SqlExecutor for OracleDb {
     }
 
     async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
-        let unit = self.in_unit.load(Ordering::SeqCst);
         let sql = sql.to_string();
-        self.run_blocking(move |conn| {
+        self.run_blocking(move |conn, pinned| {
             let n = with_binds(&params, |refs| {
                 Ok(conn.execute(&sql, refs)?.rows_affected())
             })?;
-            if !unit {
+            if !pinned {
                 conn.commit()?;
             }
             Ok(n)
@@ -322,7 +583,7 @@ impl SqlExecutor for OracleDb {
 
     async fn query_row(&self, sql: &str, params: Vec<SqlValue>) -> Result<Option<Row>> {
         let sql = sql.to_string();
-        self.run_blocking(move |conn| {
+        self.run_blocking(move |conn, _| {
             let stmt = conn.statement(&sql)?.exclude_from_cache().build()?;
             with_binds(&params, |refs| match stmt.query_row(refs) {
                 Ok(row) => read_row(&row).map(Some),
@@ -335,14 +596,14 @@ impl SqlExecutor for OracleDb {
 
     async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
         let sql = sql.to_string();
-        self.run_blocking(move |conn| query_all_on(conn, &sql, &params))
+        self.run_blocking(move |conn, _| query_all_on(conn, &sql, &params))
             .await
     }
 
     /// Run related reads in one blocking call on one connection instead of
     /// one runtime round trip per statement (the default `query_batch`).
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>> {
-        self.run_blocking(move |conn| {
+        self.run_blocking(move |conn, _| {
             statements
                 .iter()
                 .map(|(sql, params)| query_all_on(conn, sql, params))
@@ -355,32 +616,55 @@ impl SqlExecutor for OracleDb {
     /// blocks rival commits (readers keep working) until the unit commits or
     /// rolls back. The flag also suspends per-statement auto-commit above.
     async fn begin_unit(&self) -> Result<()> {
-        self.in_unit.store(true, Ordering::SeqCst);
-        let r = self
-            .run_blocking(|conn| {
-                let refs: Vec<&dyn ToDbValue> = Vec::new();
-                conn.execute("LOCK TABLE rine IN EXCLUSIVE MODE", &refs)?;
-                Ok(())
-            })
-            .await;
-        if r.is_err() {
-            self.in_unit.store(false, Ordering::SeqCst);
+        // Pin a session first, then advertise the unit: `run_blocking`
+        // routes on the flag, so the flag must never be set while the slot
+        // is empty.
+        let pool = Arc::clone(&self.pool);
+        let claim = pool.claim().await?;
+        let unit = Arc::clone(&self.unit);
+        let r = tokio::task::spawn_blocking(move || -> Result<()> {
+            let (conn, permit) = pool.establish(claim)?;
+            let refs: Vec<&dyn ToDbValue> = Vec::new();
+            conn.execute("LOCK TABLE rine IN EXCLUSIVE MODE", &refs)
+                .map_err(cvt_error)?;
+            *unit
+                .lock()
+                .map_err(|_| Error::Backend("db mutex poisoned".into()))? =
+                Some(PinnedUnit { conn, permit });
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Backend(e.into()))?;
+        if r.is_ok() {
+            self.in_unit.store(true, Ordering::SeqCst);
         }
         r
     }
 
     async fn end_unit(&self, commit: bool) -> Result<()> {
-        let r = self
-            .run_blocking(move |conn| {
-                if commit {
-                    conn.commit()
-                } else {
-                    conn.rollback()
-                }
-            })
-            .await;
+        // Advertise the end first: stragglers route pooled from here on.
+        // The slot stays pinned until the commit below completes, so the
+        // session cannot be checked out mid-commit, and routing decides
+        // commit behavior atomically -- late arrivals never need a flag.
         self.in_unit.store(false, Ordering::SeqCst);
-        r
+        let pool = Arc::clone(&self.pool);
+        let unit = Arc::clone(&self.unit);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut guard = unit
+                .lock()
+                .map_err(|_| Error::Backend("db mutex poisoned".into()))?;
+            if let Some(pinned) = guard.take() {
+                if commit {
+                    pinned.conn.commit().map_err(cvt_error)?;
+                } else {
+                    pinned.conn.rollback().map_err(cvt_error)?;
+                }
+                pool.push_idle(pinned.conn, pinned.permit);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Backend(e.into()))?
     }
 }
 
