@@ -6,7 +6,10 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -97,6 +100,10 @@ pub(crate) struct KvService {
     /// one group — built sequentially, committed in one backend unit.
     /// Contending writes batch; a solo write takes the exact previous path.
     pending: Arc<Mutex<VecDeque<PendingRpc>>>,
+    /// Exponential moving average of group commit latency (microseconds).
+    /// Drives the adaptive linger below: slow backends collect bigger
+    /// groups, fast ones skip the wait entirely.
+    commit_ema_us: Arc<AtomicU64>,
 }
 
 /// One queued write RPC. Each is answered through its own channel, so
@@ -197,6 +204,22 @@ impl KvService {
             writes,
             metrics,
             pending: Arc::new(Mutex::new(VecDeque::new())),
+            commit_ema_us: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Linger before draining, scaled to recent commit latency (1/16th,
+    /// capped): slow backends give late joiners time to queue while fast
+    /// ones skip the wait entirely, so solo latency never regresses there.
+    const MAX_LINGER: std::time::Duration = std::time::Duration::from_millis(25);
+
+    fn linger_delay(&self) -> std::time::Duration {
+        let ema_us = self.commit_ema_us.load(Ordering::Relaxed);
+        let linger = std::time::Duration::from_micros(ema_us / 16);
+        if linger < std::time::Duration::from_millis(1) {
+            std::time::Duration::ZERO
+        } else {
+            linger.min(Self::MAX_LINGER)
         }
     }
 
@@ -793,11 +816,21 @@ impl KvService {
             queue.push_back(job);
         }
         let guard = self.writes.clone().lock_owned().await;
-        let jobs: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
-        if !jobs.is_empty() {
-            tracing::debug!(size = jobs.len(), "building write group");
-            self.run_group(jobs, guard).await;
+        let mut jobs: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+        if jobs.is_empty() {
+            // Answered as a follower of an earlier drain.
+            return;
         }
+        // Adaptive linger: on slow backends the leader holds the lock a
+        // moment so late joiners land in this group instead of starting
+        // their own unit. Fast backends compute ZERO here and skip it.
+        let linger = self.linger_delay();
+        if !linger.is_zero() {
+            tokio::time::sleep(linger).await;
+            jobs.extend(self.pending.lock().await.drain(..).collect::<Vec<_>>());
+        }
+        tracing::debug!(size = jobs.len(), "building write group");
+        self.run_group(jobs, guard).await;
     }
 
     /// Build one queued RPC against the backend plus `staged` (earlier group
@@ -876,7 +909,7 @@ impl KvService {
         let mut running: Revision = self.backend.current_revision().await;
         let mut built: Vec<BuiltJob> = Vec::with_capacity(jobs.len());
         let mut queued: VecDeque<PendingRpc> = jobs.into();
-        loop {
+        'outer: loop {
             while let Some(job) = queued.pop_front() {
                 if let Some(mut b) = self.build_job(job, &staged).await {
                     if !b.batch().events.is_empty() {
@@ -886,10 +919,16 @@ impl KvService {
                         staged.extend(b.batch().events.iter().cloned());
                     }
                     built.push(b);
+                    if built.len() >= Self::MAX_GROUP {
+                        // Return the rest to the queue for the next group
+                        // instead of dropping their responders.
+                        let mut pending = self.pending.lock().await;
+                        while let Some(j) = queued.pop_front() {
+                            pending.push_front(j);
+                        }
+                        break 'outer;
+                    }
                 }
-            }
-            if built.len() >= Self::MAX_GROUP {
-                break;
             }
             let more: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
             if more.is_empty() {
@@ -918,6 +957,16 @@ impl KvService {
         let start = std::time::Instant::now();
         let mut results = self.backend.commit_batch(inputs).await;
         let elapsed = start.elapsed();
+        // Track commit latency for the adaptive linger in `submit`.
+        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        // Best-effort EMA update; a lost race merely delays adaptation.
+        let ema = self.commit_ema_us.load(Ordering::Relaxed);
+        let next = if ema == 0 {
+            elapsed_us
+        } else {
+            ema - ema / 16 + elapsed_us / 16
+        };
+        self.commit_ema_us.store(next, Ordering::Relaxed);
         if results.len() != built.len() {
             // Join failure: fail every request rather than misattributing.
             results.clear();
@@ -1332,6 +1381,21 @@ mod eval_tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn linger_scales_with_ema_and_caps() {
+        let svc = service().await;
+        assert!(svc.linger_delay().is_zero());
+        // 16ms EMA -> 1ms linger.
+        svc.commit_ema_us.store(16_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(1));
+        // 1.6s EMA -> 100ms uncapped, clamped to 25ms.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
+        // 2ms EMA (fast backend) -> sub-millisecond -> no linger.
+        svc.commit_ema_us.store(2_000, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
     }
 
     #[tokio::test]
