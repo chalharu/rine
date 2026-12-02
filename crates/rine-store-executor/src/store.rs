@@ -442,44 +442,46 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         Ok((fresh, rebased))
     }
 
-    /// Run one commit request to completion: the funnel in
-    /// [`commit_inner`](Backend::commit) batches contending requests, the
-    /// solo path below keeps the previous behavior (including the
-    /// single-Put fast path), and [`commit_group`](Self::commit_group) runs
-    /// a batch in one commit unit. Dropping the [`commit`](Backend::commit)
-    /// future never leaves a database transaction open — every unit pairs
-    /// `begin_unit` with `end_unit` — so `commit` stays cancel-safe.
+    /// Run one commit request to completion through the shared funnel below.
+    /// Dropping the [`commit`](Backend::commit) future never leaves a
+    /// database transaction open — every unit pairs `begin_unit` with
+    /// `end_unit` — so `commit` stays cancel-safe.
     async fn commit_inner(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
-        let (tx, mut rx) = oneshot::channel();
+        let mut out = self.commit_batch_inner(vec![(reads, events)]).await;
+        out.pop().expect("one result per input")
+    }
+
+    /// Funnel every commit through the write exclusion: whoever acquires it
+    /// drains everything pending, so contending commits batch into one unit
+    /// while a solo commit takes the exact previous path (no wait window is
+    /// ever added). Results come back in input order.
+    async fn commit_batch_inner(
+        &self,
+        batches: Vec<(ReadSet, Vec<Event>)>,
+    ) -> Vec<Result<Revision>> {
+        let mut rxs = Vec::with_capacity(batches.len());
         {
             let mut queue = self.pending.lock().await;
-            queue.push_back(PendingCommit {
-                reads,
-                events,
-                respond: tx,
-            });
+            for (reads, events) in batches {
+                let (tx, rx) = oneshot::channel();
+                queue.push_back(PendingCommit {
+                    reads,
+                    events,
+                    respond: tx,
+                });
+                rxs.push(rx);
+            }
         }
-        // Whoever acquires the write exclusion drains everything pending, so
-        // contention batches into one unit while a solo commit takes the
-        // exact previous path (no wait window is ever added).
         let guard = self.writes.clone().lock_owned().await;
-        if let Ok(res) = rx.try_recv() {
-            // Answered as a follower of an earlier drain.
-            return res;
-        }
         let batch: Vec<PendingCommit> = {
             let mut queue = self.pending.lock().await;
             queue.drain(..).collect()
         };
         if batch.is_empty() {
-            // Unreachable: our own unanswered request is always queued. Drop
-            // the funnel so another drain can answer us instead of hanging.
+            // Everything (including ours) was answered as followers of an
+            // earlier drain. Just collect our results below.
             drop(guard);
-            return rx
-                .await
-                .map_err(|_| Error::Backend("commit group dropped".into()))?;
-        }
-        if batch.len() == 1 {
+        } else if batch.len() == 1 {
             drop(guard);
             let req = batch.into_iter().next().expect("length checked above");
             let res = self.commit_solo(req.reads, req.events).await;
@@ -487,8 +489,14 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         } else {
             self.commit_group(batch, guard).await;
         }
-        rx.await
-            .map_err(|_| Error::Backend("commit group dropped".into()))?
+        let mut out = Vec::with_capacity(rxs.len());
+        for rx in rxs {
+            out.push(match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(Error::Backend("commit group dropped".into())),
+            });
+        }
+        out
     }
 
     /// Previous solo-commit behavior, unchanged: the single-Put fast path
@@ -751,6 +759,17 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         tokio::spawn(async move { this.commit_inner(reads, events).await })
             .await
             .map_err(|error| Error::Backend(error.into()))?
+    }
+
+    async fn commit_batch(&self, batches: Vec<(ReadSet, Vec<Event>)>) -> Vec<Result<Revision>> {
+        // Same detachment as `commit`: the whole group runs to completion
+        // even if the caller drops this future. A join failure (panic or
+        // runtime shutdown) yields no per-request results; callers must
+        // treat a short return as a hard failure for every request.
+        let this = self.clone();
+        tokio::spawn(async move { this.commit_batch_inner(batches).await })
+            .await
+            .unwrap_or_default()
     }
 
     async fn list(
