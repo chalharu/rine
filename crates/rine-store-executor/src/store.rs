@@ -61,6 +61,95 @@ impl<E: SqlExecutor, D: Dialect> Clone for SqlBackend<E, D> {
     }
 }
 
+/// Pre-group commit snapshot: head revision, next row id, live state per key.
+type Snapshot = (Revision, i64, HashMap<String, (i64, Option<Revision>)>);
+
+/// One staged group member: responder, assigned revision, rebased events.
+type StagedEntry = (oneshot::Sender<Result<Revision>>, Revision, Vec<Event>);
+
+/// Mutable build state for one commit group: running revision/id,
+/// snapshot overlaid with staged writes, batched statements, and the
+/// per-request outcomes collected so far.
+struct GroupBuild {
+    fresh: Revision,
+    id: i64,
+    latest: HashMap<String, (i64, Option<Revision>)>,
+    statements: Vec<(String, Vec<SqlValue>)>,
+    staged_events: Vec<Event>,
+    staged: Vec<StagedEntry>,
+}
+
+impl GroupBuild {
+    fn new(snapshot: Snapshot) -> Self {
+        let (fresh, id, latest) = snapshot;
+        Self {
+            fresh,
+            id,
+            latest,
+            statements: Vec::new(),
+            staged_events: Vec::new(),
+            staged: Vec::new(),
+        }
+    }
+
+    /// Point reads against the snapshot overlaid with staged writes.
+    fn point_conflicted(&self, reads: &ReadSet) -> bool {
+        let mut expected: HashMap<&[u8], Option<Revision>> = HashMap::new();
+        for (key, rev) in &reads.points {
+            expected.entry(key.as_ref()).or_insert(*rev);
+        }
+        for (key, rev) in &expected {
+            if self.latest.get(&key_str(key)).and_then(|(_, live)| *live) != *rev {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stage_empty(&mut self, respond: oneshot::Sender<Result<Revision>>) {
+        self.staged.push((respond, self.fresh - 1, Vec::new()));
+    }
+
+    /// Stage one non-empty request: build statements, rebase events, and
+    /// advance the running snapshot so later requests chain onto it.
+    /// Duplicates inside one request still collide below on the unique
+    /// index.
+    fn stage_write<D: Dialect>(
+        &mut self,
+        events: Vec<Event>,
+        respond: oneshot::Sender<Result<Revision>>,
+    ) {
+        let assigned = self.fresh;
+        self.fresh += 1;
+        let id_before = self.id;
+        stage_events::<D>(
+            &events,
+            &self.latest,
+            &mut self.id,
+            assigned,
+            &mut self.statements,
+        );
+        let rebased: Vec<Event> = events.into_iter().map(|e| rebase(e, assigned)).collect();
+        for (j, ev) in rebased.iter().enumerate() {
+            self.latest.insert(
+                key_str(&ev.key),
+                (id_before + j as i64 + 1, ev.kv.as_ref().map(|_| assigned)),
+            );
+        }
+        self.staged_events.extend(rebased.iter().cloned());
+        self.staged.push((respond, assigned, rebased));
+    }
+}
+
+/// Outcome of validating plus staging one group member.
+enum GroupStep {
+    /// Staged (or skipped on conflict); keep draining.
+    Continue,
+    /// A sibling range read failed hard: the current request was already
+    /// answered, the unit must roll back.
+    Abort,
+}
+
 /// Maximum keys per commit-lookup statement (Oracle caps `IN` lists at 1000;
 /// larger batches run the same statement once per chunk and merge).
 const COMMIT_NAMES_PER_QUERY: usize = 1000;
@@ -512,16 +601,57 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// failure rolls the unit back and fails every request in it.
     async fn commit_group(&self, batch: Vec<PendingCommit>, _guard: OwnedMutexGuard<()>) {
         if let Err(e) = self.exec.begin_unit().await {
-            let msg = format!("commit group cannot open: {e}");
-            for req in batch {
-                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
-            }
+            self.fail_requests(batch, format!("commit group cannot open: {e}"))
+                .await;
             return;
         }
         // Union of touched keys (recorded points plus written keys) for one
         // shared snapshot lookup. Range reads revalidate against re-reads.
+        let names = Self::group_keys(&batch);
+        let snapshot = match self.read_commit_snapshot(&names).await {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                let _ = self.exec.end_unit(false).await;
+                self.fail_requests(batch, format!("commit group cannot snapshot: {e}"))
+                    .await;
+                return;
+            }
+        };
+        let mut build = GroupBuild::new(snapshot);
+        // Validation-phase conflicts skip only their own request: under the
+        // held unit no rival writer exists (same node funnels through
+        // `writes`, other nodes block on the commit lock), so a conflict
+        // cannot come from this group's own staging and the unit stays clean.
+        let (rest, aborted) = self.drain_requests(batch.into(), &mut build).await;
+        if aborted {
+            self.abort_built(
+                build,
+                rest,
+                "commit group aborted after sibling failure".into(),
+            )
+            .await;
+            return;
+        }
+        if let Err(msg) = self.flush_statements(&mut build).await {
+            self.abort_built(build, rest, msg).await;
+            return;
+        }
+        if let Err(msg) = self.close_unit(&build).await {
+            self.fail_staged(build, msg).await;
+            return;
+        }
+        for (respond, fresh, rebased) in build.staged {
+            if !rebased.is_empty() {
+                let _ = self.tx.send(rebased);
+            }
+            let _ = respond.send(Ok(fresh));
+        }
+    }
+
+    /// Keys touched by the group (recorded points plus written keys).
+    fn group_keys(batch: &[PendingCommit]) -> Vec<String> {
         let mut seen: HashSet<Bytes> = HashSet::new();
-        for req in &batch {
+        for req in batch {
             for (key, _) in &req.reads.points {
                 seen.insert(key.clone());
             }
@@ -529,147 +659,131 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
                 seen.insert(event.key.clone());
             }
         }
-        let names: Vec<String> = seen.iter().map(|k| key_str(k)).collect();
-        let snapshot = match self.read_commit_snapshot(&names).await {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                let _ = self.exec.end_unit(false).await;
-                let msg = format!("commit group cannot snapshot: {e}");
-                for req in batch {
-                    let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
-                }
-                return;
-            }
-        };
-        let (mut fresh, mut id, mut latest) = snapshot;
-        let mut statements: Vec<(String, Vec<SqlValue>)> = Vec::new();
-        let mut staged_events: Vec<Event> = Vec::new();
-        // Validation-phase conflicts skip only their own request: under the
-        // held unit no rival writer exists (same node funnels through
-        // `writes`, other nodes block on the commit lock), so a conflict
-        // cannot come from this group's own staging and the unit stays clean.
-        let mut staged: Vec<(oneshot::Sender<Result<Revision>>, Revision, Vec<Event>)> = Vec::new();
-        let mut rest: VecDeque<PendingCommit> = batch.into();
-        let mut hard_error: Option<Error> = None;
+        seen.iter().map(|k| key_str(k)).collect()
+    }
+
+    /// Answer every request in `batch` with the same backend failure.
+    async fn fail_requests(&self, batch: Vec<PendingCommit>, msg: String) {
+        for req in batch {
+            let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+        }
+    }
+
+    /// Fail staged requests without touching the unit (close-path failure).
+    async fn fail_staged(&self, build: GroupBuild, msg: String) {
+        for (respond, _, _) in build.staged {
+            let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+        }
+    }
+
+    /// Roll back the unit and fail every staged plus undrained request.
+    async fn abort_built(&self, build: GroupBuild, rest: VecDeque<PendingCommit>, msg: String) {
+        let _ = self.exec.end_unit(false).await;
+        for (respond, _, _) in build.staged {
+            let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+        }
+        for req in rest {
+            let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+        }
+    }
+
+    /// Drain queued requests through validation plus staging. Returns the
+    /// undrained remainder and whether a hard sibling failure aborted the
+    /// unit (in which case the current request was already answered).
+    async fn drain_requests(
+        &self,
+        mut rest: VecDeque<PendingCommit>,
+        build: &mut GroupBuild,
+    ) -> (VecDeque<PendingCommit>, bool) {
         while let Some(req) = rest.pop_front() {
-            let PendingCommit {
-                reads,
-                events,
-                respond,
-            } = req;
-            let mut respond = Some(respond);
-            // Point reads against the snapshot overlaid with staged writes.
-            let mut expected: HashMap<&[u8], Option<Revision>> = HashMap::new();
-            for (key, rev) in &reads.points {
-                expected.entry(key.as_ref()).or_insert(*rev);
+            if matches!(self.step_request(req, build).await, GroupStep::Abort) {
+                return (rest, true);
             }
-            let mut conflicted = false;
-            for (key, rev) in &expected {
-                if latest.get(&key_str(key)).and_then(|(_, live)| *live) != *rev {
-                    conflicted = true;
-                    break;
-                }
-            }
-            if !conflicted {
-                for range in &reads.ranges {
-                    match self.check_range_staged(range, &staged_events).await {
-                        Ok(()) => {}
-                        Err(Error::Conflict) => {
-                            conflicted = true;
-                            break;
-                        }
-                        Err(e) => {
-                            if let Some(r) = respond.take() {
-                                let _ = r.send(Err(e));
-                            }
-                            hard_error = Some(Error::Backend(
-                                "commit group aborted after sibling failure".into(),
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
-            if hard_error.is_some() {
-                break;
-            }
-            if conflicted {
-                if let Some(r) = respond.take() {
-                    let _ = r.send(Err(Error::Conflict));
-                }
-                continue;
-            }
-            if events.is_empty() {
-                staged.push((
-                    respond
-                        .take()
-                        .expect("responder held for unanswered request"),
-                    fresh - 1,
-                    Vec::new(),
-                ));
-                continue;
-            }
-            let assigned = fresh;
-            fresh += 1;
-            let id_before = id;
-            stage_events::<D>(&events, &latest, &mut id, assigned, &mut statements);
-            let rebased: Vec<Event> = events.into_iter().map(|e| rebase(e, assigned)).collect();
-            // Advance the running snapshot with this request's staged rows
-            // so later requests chain onto them; duplicates inside one
-            // request still collide below on the unique index.
-            for (j, ev) in rebased.iter().enumerate() {
-                latest.insert(
-                    key_str(&ev.key),
-                    (id_before + j as i64 + 1, ev.kv.as_ref().map(|_| assigned)),
-                );
-            }
-            staged_events.extend(rebased.iter().cloned());
-            staged.push((
-                respond
-                    .take()
-                    .expect("responder held for unanswered request"),
-                assigned,
-                rebased,
-            ));
         }
-        if let Some(e) = hard_error {
-            let _ = self.exec.end_unit(false).await;
-            let msg = e.to_string();
-            for (respond, _, _) in staged {
-                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
-            }
-            for req in rest {
-                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
-            }
-            return;
+        (rest, false)
+    }
+
+    /// Validate one request and stage it (or skip it on conflict).
+    async fn step_request(&self, req: PendingCommit, build: &mut GroupBuild) -> GroupStep {
+        let PendingCommit {
+            reads,
+            events,
+            respond,
+        } = req;
+        if build.point_conflicted(&reads) {
+            Self::answer_conflict(respond);
+            return GroupStep::Continue;
         }
-        if !statements.is_empty()
-            && let Err(e) = self.exec.execute_batch(statements).await
-        {
-            let _ = self.exec.end_unit(false).await;
-            let msg = format!("commit group cannot write: {e}");
-            for (respond, _, _) in staged {
-                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+        match self.check_ranges(&reads, &build.staged_events).await {
+            Ok(false) => {
+                Self::stage_validated(events, respond, build);
+                GroupStep::Continue
             }
-            for req in rest {
-                let _ = req.respond.send(Err(Error::Backend(msg.clone().into())));
+            Ok(true) => {
+                Self::answer_conflict(respond);
+                GroupStep::Continue
             }
-            return;
+            Err(e) => {
+                let _ = respond.send(Err(e));
+                GroupStep::Abort
+            }
         }
-        let staged_any = staged.iter().any(|(_, _, rebased)| !rebased.is_empty());
-        if let Err(e) = self.exec.end_unit(staged_any).await {
-            let msg = format!("commit group cannot close: {e}");
-            for (respond, _, _) in staged {
-                let _ = respond.send(Err(Error::Backend(msg.clone().into())));
+    }
+
+    /// False when every observed range still matches the in-unit state, true
+    /// on conflict. Any other read failure is a hard per-request error.
+    async fn check_ranges(&self, reads: &ReadSet, staged_events: &[Event]) -> Result<bool, Error> {
+        for range in &reads.ranges {
+            match self.check_range_staged(range, staged_events).await {
+                Ok(()) => {}
+                Err(Error::Conflict) => return Ok(true),
+                Err(e) => return Err(e),
             }
-            return;
         }
-        for (respond, fresh, rebased) in staged {
-            if !rebased.is_empty() {
-                let _ = self.tx.send(rebased);
-            }
-            let _ = respond.send(Ok(fresh));
+        Ok(false)
+    }
+
+    fn answer_conflict(respond: oneshot::Sender<Result<Revision>>) {
+        let _ = respond.send(Err(Error::Conflict));
+    }
+
+    /// Stage a validated request (empty requests record the current head).
+    fn stage_validated(
+        events: Vec<Event>,
+        respond: oneshot::Sender<Result<Revision>>,
+        build: &mut GroupBuild,
+    ) {
+        if events.is_empty() {
+            build.stage_empty(respond);
+        } else {
+            build.stage_write::<D>(events, respond);
         }
+    }
+
+    /// Write the group's batched statements. The caller rolls back and fails
+    /// responders on `Err`.
+    async fn flush_statements(&self, build: &mut GroupBuild) -> Result<(), String> {
+        if build.statements.is_empty() {
+            return Ok(());
+        }
+        let statements = std::mem::take(&mut build.statements);
+        self.exec
+            .execute_batch(statements)
+            .await
+            .map_err(|e| format!("commit group cannot write: {e}"))
+    }
+
+    /// Close the unit. On failure the caller fails staged requests; the unit
+    /// itself needs no extra rollback here.
+    async fn close_unit(&self, build: &GroupBuild) -> Result<(), String> {
+        let staged_any = build
+            .staged
+            .iter()
+            .any(|(_, _, rebased)| !rebased.is_empty());
+        self.exec
+            .end_unit(staged_any)
+            .await
+            .map_err(|e| format!("commit group cannot close: {e}"))
     }
 
     /// Revalidate one observed range against the in-unit state: a fresh
