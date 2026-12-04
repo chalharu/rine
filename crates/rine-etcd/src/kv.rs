@@ -4,14 +4,21 @@
 //! so the k8s apiserver patterns (create/cas/delete/compact-on-key) work
 //! alongside generic clients.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 use bytes::Bytes;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::{
     backend::{
-        Backend, CommitLock, Event, KeyValue, ListOptions, ObservedRange, ReadSet, header, in_range,
+        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, ReadSet,
+        Revision, header, in_range,
     },
     error::{Error, status_err},
     etcdserverpb::{
@@ -88,6 +95,106 @@ pub(crate) struct KvService {
     backend: Arc<dyn Backend>,
     writes: CommitLock,
     metrics: Arc<crate::http::Metrics>,
+    /// Queue for write coalescing: each Put/DeleteRange/Txn enqueues here,
+    /// and whoever acquires the commit lock drains everything pending into
+    /// one group — built sequentially, committed in one backend unit.
+    /// Contending writes batch; a solo write takes the exact previous path.
+    pending: Arc<Mutex<VecDeque<PendingRpc>>>,
+    /// Exponential moving average of group commit latency (microseconds).
+    /// Drives the adaptive linger below: slow backends collect bigger
+    /// groups, fast ones skip the wait entirely.
+    commit_ema_us: Arc<AtomicU64>,
+    /// Consecutive groups that stayed solo (size 1), saturating. While the
+    /// workload shows no contention, the linger below stays off so a purely
+    /// sequential writer pays nothing for grouping it never uses.
+    solo_streak: Arc<AtomicUsize>,
+}
+
+/// One queued write RPC. Each is answered through its own channel, so
+/// per-request responses (revision or error) stay isolated in a group.
+enum PendingRpc {
+    Put(
+        PutRequest,
+        oneshot::Sender<Result<PutResponse, tonic::Status>>,
+    ),
+    Delete(
+        DeleteRangeRequest,
+        oneshot::Sender<Result<DeleteRangeResponse, tonic::Status>>,
+    ),
+    Txn(
+        TxnRequest,
+        oneshot::Sender<Result<TxnResponse, tonic::Status>>,
+    ),
+}
+
+/// One built group member: everything the commit needs plus the staged
+/// response to retarget and the channel to answer.
+enum BuiltJob {
+    Put {
+        batch: WriteBatch,
+        response: PutResponse,
+        respond: oneshot::Sender<Result<PutResponse, tonic::Status>>,
+    },
+    Delete {
+        batch: WriteBatch,
+        response: DeleteRangeResponse,
+        respond: oneshot::Sender<Result<DeleteRangeResponse, tonic::Status>>,
+    },
+    Txn {
+        req: TxnRequest,
+        batch: WriteBatch,
+        response: TxnResponse,
+        respond: oneshot::Sender<Result<TxnResponse, tonic::Status>>,
+    },
+}
+
+impl BuiltJob {
+    fn batch(&self) -> &WriteBatch {
+        match self {
+            BuiltJob::Put { batch, .. } => batch,
+            BuiltJob::Delete { batch, .. } => batch,
+            BuiltJob::Txn { batch, .. } => batch,
+        }
+    }
+
+    fn batch_mut(&mut self) -> &mut WriteBatch {
+        match self {
+            BuiltJob::Put { batch, .. } => batch,
+            BuiltJob::Delete { batch, .. } => batch,
+            BuiltJob::Txn { batch, .. } => batch,
+        }
+    }
+
+    fn is_txn(&self) -> bool {
+        matches!(self, BuiltJob::Txn { .. })
+    }
+
+    fn respond_err(self, status: tonic::Status) {
+        match self {
+            BuiltJob::Put { respond, .. } => {
+                let _ = respond.send(Err(status));
+            }
+            BuiltJob::Delete { respond, .. } => {
+                let _ = respond.send(Err(status));
+            }
+            BuiltJob::Txn { respond, .. } => {
+                let _ = respond.send(Err(status));
+            }
+        }
+    }
+}
+
+/// Lease transitions of committed events: `(key, old lease, new lease)` for
+/// every event whose lease changed.
+fn lease_changes(events: &[Event]) -> Vec<(Bytes, LeaseId, LeaseId)> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let old = event.prev_kv.as_ref().map_or(0, |kv| kv.lease);
+            let new = event.kv.as_ref().map_or(0, |kv| kv.lease);
+            (old != new).then(|| (event.key.clone(), old, new))
+        })
+        .collect()
 }
 
 impl KvService {
@@ -100,6 +207,31 @@ impl KvService {
             backend,
             writes,
             metrics,
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            commit_ema_us: Arc::new(AtomicU64::new(0)),
+            solo_streak: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Linger before draining, scaled to recent commit latency (1/16th,
+    /// capped): slow backends give late joiners time to queue while fast
+    /// ones skip the wait entirely. The wait also stays off while recent
+    /// groups show no contention at all, so a purely sequential writer
+    /// never pays for batching it cannot use.
+    const MAX_LINGER: std::time::Duration = std::time::Duration::from_millis(25);
+    /// Solo groups in a row after which the linger disables itself.
+    const SOLO_STREAK_DISABLE: usize = 4;
+
+    fn linger_delay(&self) -> std::time::Duration {
+        if self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE {
+            return std::time::Duration::ZERO;
+        }
+        let ema_us = self.commit_ema_us.load(Ordering::Relaxed);
+        let linger = std::time::Duration::from_micros(ema_us / 16);
+        if linger < std::time::Duration::from_millis(1) {
+            std::time::Duration::ZERO
+        } else {
+            linger.min(Self::MAX_LINGER)
         }
     }
 
@@ -113,26 +245,24 @@ impl KvService {
         }
     }
 
-    /// Commit the batch and return the freshly assigned revision. Unrelated
+    /// Commit one batch and return the freshly assigned revision. Unrelated
     /// concurrent commits never fail us: only our own read set is revalidated.
-    /// `Backend::commit` is cancel-safe, so a direct call suffices; lease
-    /// bookkeeping runs after the commit resolves.
-    async fn commit(&self, batch: WriteBatch, _guard: OwnedMutexGuard<()>) -> Result<i64, Error> {
+    /// `Backend::commit` is cancel-safe, so a direct call suffices.
+    async fn commit(&self, batch: WriteBatch) -> Result<i64, Error> {
         if batch.events.is_empty() {
             return Ok(self.backend.current_revision().await);
         }
-        let changes: Vec<_> = batch
-            .events
-            .iter()
-            .filter_map(|event| {
-                let old = event.prev_kv.as_ref().map_or(0, |kv| kv.lease);
-                let new = event.kv.as_ref().map_or(0, |kv| kv.lease);
-                (old != new).then(|| (event.key.clone(), old, new))
-            })
-            .collect();
+        let changes = lease_changes(&batch.events);
         let start = std::time::Instant::now();
         let fresh = self.backend.commit(batch.reads, batch.events).await?;
         self.metrics.observe_commit(start.elapsed());
+        self.apply_lease_vec(changes).await?;
+        Ok(fresh)
+    }
+
+    /// Lease attach/detach for committed events. Runs after the commit
+    /// resolves, both on the solo path and once per request in a group.
+    async fn apply_lease_vec(&self, changes: Vec<(Bytes, LeaseId, LeaseId)>) -> Result<(), Error> {
         for (key, old, new) in changes {
             if old != 0 {
                 self.backend.lease_detach(old, &key).await?;
@@ -141,7 +271,7 @@ impl KvService {
                 self.backend.lease_attach(new, key.to_vec()).await?;
             }
         }
-        Ok(fresh)
+        Ok(())
     }
 
     /// Rewrite staged (`base + 1`) header revisions with the assigned one.
@@ -177,30 +307,193 @@ impl KvService {
         }
     }
 
+    /// Newest group-staged event for `key`, if any. Group builds run
+    /// sequentially under one commit lock, so the last staged event is the
+    /// authoritative newer state for later builds in the same group.
+    fn staged_for<'a>(group: &'a [Event], key: &[u8]) -> Option<&'a Event> {
+        group.iter().rev().find(|e| e.key.as_ref() == key)
+    }
+
+    /// True when any group-staged event falls in `[key, end)`.
+    fn group_covers(group: &[Event], key: &[u8], end: Option<&[u8]>) -> bool {
+        group.iter().any(|e| in_range(&e.key, key, end))
+    }
+
+    /// Point read against group-staged writes, if any.
+    fn staged_point(group: &[Event], key: &[u8]) -> Option<(i64, Vec<KeyValue>, i64)> {
+        let staged = Self::staged_for(group, key)?;
+        let kvs: Vec<KeyValue> = staged.kv.clone().into_iter().collect();
+        let count = kvs.len() as i64;
+        Some((staged.revision, kvs, count))
+    }
+
+    /// Point read against the concurrently prefetched predecessors, if hit.
+    fn pre_point(
+        pre: &HashMap<Bytes, Option<KeyValue>>,
+        key: &[u8],
+    ) -> Option<(i64, Vec<KeyValue>, i64)> {
+        let cached = pre.get(key)?;
+        let kvs: Vec<KeyValue> = cached.clone().into_iter().collect();
+        let rev = kvs.first().map(|kv| kv.mod_revision).unwrap_or(0);
+        let count = kvs.len() as i64;
+        Some((rev, kvs, count))
+    }
+
+    /// Record a point read into the transaction's read set.
+    fn record_point_read(batch: &mut Option<&mut WriteBatch>, key: &[u8], kvs: &[KeyValue]) {
+        if let Some(batch) = batch.as_mut() {
+            batch.record_point(key, kvs.first().map(|kv| kv.mod_revision));
+        }
+    }
+
+    /// Whether a range read must merge staged writes into the snapshot.
+    fn needs_range_overlay(
+        opts: &ListOptions,
+        batch: &Option<&mut WriteBatch>,
+        end: Option<&[u8]>,
+        group: &[Event],
+        key: &[u8],
+    ) -> bool {
+        opts.revision <= 0
+            && batch.is_some()
+            && end.is_some()
+            && Self::group_covers(group, key, end)
+    }
+
+    /// Re-read without limit and merge every staged event in range.
+    async fn merge_range_overlay(
+        &self,
+        key: &[u8],
+        end: Option<&[u8]>,
+        opts: &ListOptions,
+        group: &[Event],
+    ) -> Result<(i64, Vec<KeyValue>, i64), tonic::Status> {
+        let mut full_opts = opts.clone();
+        full_opts.limit = 0;
+        let (full_rev, full_rows, _) = self
+            .backend
+            .list(key, end, full_opts)
+            .await
+            .map_err(status_err)?;
+        let mut rev = full_rev;
+        let mut merged: BTreeMap<Bytes, KeyValue> = full_rows
+            .into_iter()
+            .map(|kv| (kv.key.clone(), kv))
+            .collect();
+        for event in group.iter().filter(|e| in_range(&e.key, key, end)) {
+            rev = rev.max(event.revision);
+            Self::apply_overlay_event(&mut merged, event, opts.keys_only);
+        }
+        let count = merged.len() as i64;
+        let mut kvs: Vec<KeyValue> = merged.into_values().collect();
+        if opts.limit > 0 {
+            kvs.truncate(opts.limit as usize);
+        }
+        if opts.count_only {
+            kvs.clear();
+        }
+        Ok((rev, kvs, count))
+    }
+
+    /// Fold one staged event into a merged range snapshot.
+    fn apply_overlay_event(merged: &mut BTreeMap<Bytes, KeyValue>, event: &Event, keys_only: bool) {
+        if let Some(kv) = &event.kv {
+            if keys_only {
+                let mut kv = kv.clone();
+                kv.value = Bytes::new();
+                merged.insert(event.key.clone(), kv);
+            } else {
+                merged.insert(event.key.clone(), kv.clone());
+            }
+        } else {
+            merged.remove(&event.key);
+        }
+    }
+
+    /// Record the completed read into the transaction's read set.
+    fn record_fetch(
+        batch: &mut Option<&mut WriteBatch>,
+        key: &[u8],
+        end: Option<&[u8]>,
+        opts: &ListOptions,
+        kvs: &[KeyValue],
+        count: i64,
+    ) {
+        if opts.revision > 0 {
+            return;
+        }
+        let Some(batch) = batch.as_mut() else {
+            return;
+        };
+        match end {
+            None => batch.record_point(key, kvs.first().map(|kv| kv.mod_revision)),
+            Some(end) => batch.record_range(key, Some(end), opts, kvs, count),
+        }
+    }
+
     /// Backend-level read plus read-set recording for the active transaction.
     /// Returns `(revision, rows, full count)`; callers overlay staged writes
     /// or project/filter afterwards.
+    ///
+    /// In a group, earlier staged writes are newer than anything committed:
+    /// point reads hit them first, and range reads merge them into both the
+    /// returned rows and the recorded snapshot, so commit-time validation
+    /// compares against the same state it will see in the unit.
     async fn fetch(
         &self,
         key: &[u8],
         end: Option<&[u8]>,
         opts: ListOptions,
         batch: &mut Option<&mut WriteBatch>,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<(i64, Vec<KeyValue>, i64), tonic::Status> {
-        let (rev, kvs, count) = self
+        if end.is_none() && opts.revision <= 0 {
+            if let Some((rev, kvs, count)) = Self::staged_point(group, key) {
+                Self::record_point_read(batch, key, &kvs);
+                return Ok((rev, kvs, count));
+            }
+            // Group prefetch: one earlier concurrent read of this key, newer
+            // than anything committed. Staged numbers rewritten later match
+            // the real revisions, so recording stays exact.
+            if let Some((rev, kvs, count)) = Self::pre_point(pre, key) {
+                Self::record_point_read(batch, key, &kvs);
+                return Ok((rev, kvs, count));
+            }
+        }
+        let (mut rev, mut kvs, mut count) = self
             .backend
             .list(key, end, opts.clone())
             .await
             .map_err(status_err)?;
-        if opts.revision <= 0
-            && let Some(batch) = batch.as_mut()
-        {
-            match end {
-                None => batch.record_point(key, kvs.first().map(|kv| kv.mod_revision)),
-                Some(end) => batch.record_range(key, Some(end), &opts, &kvs, count),
+        if Self::needs_range_overlay(&opts, batch, end, group, key) {
+            // Exact accounting for the recorded snapshot: refetch without
+            // the limit, merge every staged event, and record the merged
+            // state — commit-time validation compares against the merged
+            // in-unit state, not the pre-group one.
+            (rev, kvs, count) = self.merge_range_overlay(key, end, &opts, group).await?;
+        }
+        Self::record_fetch(batch, key, end, &opts, &kvs, count);
+        Ok((rev, kvs, count))
+    }
+
+    /// Fold staged or group events in range into a row set.
+    fn merge_events(
+        kvs: Vec<KeyValue>,
+        events: &[Event],
+        key: &[u8],
+        end: Option<&[u8]>,
+    ) -> Vec<KeyValue> {
+        let mut merged: BTreeMap<Bytes, KeyValue> =
+            kvs.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
+        for event in events.iter().filter(|e| in_range(&e.key, key, end)) {
+            if let Some(kv) = &event.kv {
+                merged.insert(event.key.clone(), kv.clone());
+            } else {
+                merged.remove(&event.key);
             }
         }
-        Ok((rev, kvs, count))
+        merged.into_values().collect()
     }
 
     async fn list(
@@ -209,33 +502,135 @@ impl KvService {
         end: &[u8],
         revision: i64,
         mut batch: Option<&mut WriteBatch>,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<(i64, Vec<KeyValue>), tonic::Status> {
         let end = (!end.is_empty()).then_some(end);
         let opts = ListOptions {
             revision,
             ..Default::default()
         };
-        let (rev, kvs, _) = self.fetch(key, end, opts, &mut batch).await?;
-        if let Some(batch) = batch.filter(|batch| revision <= 0 && !batch.events.is_empty()) {
-            let mut kvs: BTreeMap<_, _> = kvs.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
-            for event in batch.events.iter().filter(|e| in_range(&e.key, key, end)) {
-                if let Some(kv) = &event.kv {
-                    kvs.insert(event.key.clone(), kv.clone());
-                } else {
-                    kvs.remove(&event.key);
-                }
-            }
-            Ok((batch.revision(), kvs.into_values().collect()))
-        } else {
-            Ok((rev, kvs))
+        let (rev, kvs, _) = self.fetch(key, end, opts, &mut batch, group, pre).await?;
+        if revision > 0 {
+            return Ok((rev, kvs));
         }
+        // Merge order is oldest-first: group-staged writes, then this
+        // request's own staged writes. Re-merging group state already
+        // folded in by `fetch` is idempotent.
+        let mut kvs = kvs;
+        let mut rev = rev;
+        if !group.is_empty() {
+            kvs = Self::merge_events(kvs, group, key, end);
+        }
+        let Some(batch) = batch.filter(|batch| !batch.events.is_empty()) else {
+            return Ok((rev, kvs));
+        };
+        kvs = Self::merge_events(kvs, &batch.events, key, end);
+        rev = batch.revision();
+        Ok((rev, kvs))
+    }
+
+    /// Whether a range can use the backend fast path (no overlay, no
+    /// revision filters, key order or count-only).
+    fn range_fast_path(req: &RangeRequest, overlay: bool) -> bool {
+        let filtered = req.min_mod_revision != 0
+            || req.max_mod_revision != 0
+            || req.min_create_revision != 0
+            || req.max_create_revision != 0;
+        let key_order = req.sort_order == SortOrder::None as i32
+            || (req.sort_order == SortOrder::Ascend as i32
+                && req.sort_target == SortTarget::Key as i32);
+        !overlay && !filtered && (key_order || req.count_only)
+    }
+
+    /// Fast path: single backend read with limit/count pushed down.
+    async fn do_range_fast(
+        &self,
+        req: &RangeRequest,
+        mut batch: Option<&mut WriteBatch>,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
+    ) -> Result<RangeResponse, tonic::Status> {
+        let end = (!req.range_end.is_empty()).then_some(req.range_end.as_slice());
+        let opts = ListOptions {
+            revision: req.revision,
+            limit: req.limit,
+            keys_only: req.keys_only,
+            count_only: req.count_only,
+        };
+        let (rev, kvs, count) = self
+            .fetch(&req.key, end, opts, &mut batch, group, pre)
+            .await?;
+        Ok(RangeResponse {
+            header: Some(header(rev)),
+            kvs: kvs.into_iter().map(to_proto_kv).collect(),
+            more: req.limit > 0 && count > req.limit,
+            count,
+        })
+    }
+
+    /// Apply min/max revision filters (0 = unset).
+    fn filter_range_kvs(kvs: &mut Vec<KeyValue>, req: &RangeRequest) {
+        kvs.retain(|kv| {
+            (req.min_mod_revision == 0 || kv.mod_revision >= req.min_mod_revision)
+                && (req.max_mod_revision == 0 || kv.mod_revision <= req.max_mod_revision)
+                && (req.min_create_revision == 0 || kv.create_revision >= req.min_create_revision)
+                && (req.max_create_revision == 0 || kv.create_revision <= req.max_create_revision)
+        });
+    }
+
+    /// Sort, project, and truncate a filtered range result.
+    fn finish_range_kvs(mut kvs: Vec<KeyValue>, req: &RangeRequest) -> (Vec<KeyValue>, bool, i64) {
+        let count = kvs.len() as i64;
+        sort_kvs(&mut kvs, req.sort_order, req.sort_target);
+        if req.keys_only {
+            for kv in &mut kvs {
+                kv.value = Bytes::new();
+            }
+        }
+        let (out, more) = if req.limit > 0 && (kvs.len() as i64) > req.limit {
+            kvs.truncate(req.limit as usize);
+            (kvs, true)
+        } else {
+            (kvs, false)
+        };
+        (out, more, count)
     }
 
     async fn do_range(
         &self,
         req: &RangeRequest,
-        mut batch: Option<&mut WriteBatch>,
+        batch: Option<&mut WriteBatch>,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<RangeResponse, tonic::Status> {
+        Self::check_range_args(req)?;
+        let overlay = batch
+            .as_ref()
+            .is_some_and(|b| req.revision <= 0 && !b.events.is_empty())
+            || (req.revision <= 0 && !group.is_empty());
+        if Self::range_fast_path(req, overlay) {
+            return self.do_range_fast(req, batch, group, pre).await;
+        }
+        let (rev, mut kvs) = self
+            .list(&req.key, &req.range_end, req.revision, batch, group, pre)
+            .await?;
+        Self::filter_range_kvs(&mut kvs, req);
+        let (out, more, count) = Self::finish_range_kvs(kvs, req);
+        Ok(RangeResponse {
+            header: Some(header(rev)),
+            kvs: if req.count_only {
+                Vec::new()
+            } else {
+                out.into_iter().map(to_proto_kv).collect()
+            },
+            more,
+            count,
+        })
+    }
+
+    /// Validate range request enums and key presence.
+    fn check_range_args(req: &RangeRequest) -> Result<(), tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
                 "etcdserver: key is not provided",
@@ -251,69 +646,52 @@ impl KvService {
                 "etcdserver: invalid sort target",
             ));
         }
-        let overlay = batch
-            .as_ref()
-            .is_some_and(|b| req.revision <= 0 && !b.events.is_empty());
-        let filtered = req.min_mod_revision != 0
-            || req.max_mod_revision != 0
-            || req.min_create_revision != 0
-            || req.max_create_revision != 0;
-        let key_order = req.sort_order == SortOrder::None as i32
-            || (req.sort_order == SortOrder::Ascend as i32
-                && req.sort_target == SortTarget::Key as i32);
-        if !overlay && !filtered && (key_order || req.count_only) {
-            let end = (!req.range_end.is_empty()).then_some(req.range_end.as_slice());
-            let opts = ListOptions {
-                revision: req.revision,
-                limit: req.limit,
-                keys_only: req.keys_only,
-                count_only: req.count_only,
-            };
-            let (rev, kvs, count) = self.fetch(&req.key, end, opts, &mut batch).await?;
-            return Ok(RangeResponse {
-                header: Some(header(rev)),
-                kvs: kvs.into_iter().map(to_proto_kv).collect(),
-                more: req.limit > 0 && count > req.limit,
-                count,
-            });
-        }
-        let (rev, mut kvs) = self
-            .list(&req.key, &req.range_end, req.revision, batch)
-            .await?;
+        Ok(())
+    }
 
-        // min/max revision filters (0 = unset).
-        kvs.retain(|kv| {
-            (req.min_mod_revision == 0 || kv.mod_revision >= req.min_mod_revision)
-                && (req.max_mod_revision == 0 || kv.mod_revision <= req.max_mod_revision)
-                && (req.min_create_revision == 0 || kv.create_revision >= req.min_create_revision)
-                && (req.max_create_revision == 0 || kv.create_revision <= req.max_create_revision)
-        });
-        let count = kvs.len() as i64;
-
-        sort_kvs(&mut kvs, req.sort_order, req.sort_target);
-        if req.keys_only {
-            for kv in &mut kvs {
-                kv.value = Bytes::new();
+    /// Resolve put value/lease honoring ignore flags. Missing predecessors
+    /// with ignore flags set are invalid (etcd: nothing to keep).
+    fn resolve_put_value(
+        req: &PutRequest,
+        prev: &Option<KeyValue>,
+    ) -> Result<(Bytes, LeaseId), tonic::Status> {
+        match (req.ignore_value, req.ignore_lease) {
+            (false, false) => Ok((Bytes::copy_from_slice(&req.value), req.lease)),
+            _ => {
+                let Some(p) = prev else {
+                    return Err(tonic::Status::invalid_argument(
+                        "etcdserver: ignore_value/ignore_lease on missing key",
+                    ));
+                };
+                let value = if req.ignore_value {
+                    p.value.clone()
+                } else {
+                    Bytes::copy_from_slice(&req.value)
+                };
+                let lease = if req.ignore_lease { p.lease } else { req.lease };
+                Ok((value, lease))
             }
         }
+    }
 
-        let (out, more) = if req.limit > 0 && (kvs.len() as i64) > req.limit {
-            kvs.truncate(req.limit as usize);
-            (kvs, true)
+    /// Reject unknown non-zero leases before staging the write.
+    async fn check_lease(&self, lease: LeaseId) -> Result<(), tonic::Status> {
+        if lease == 0 {
+            return Ok(());
+        }
+        let found = self
+            .backend
+            .lease_lookup(lease)
+            .await
+            .map_err(status_err)?
+            .is_some();
+        if found {
+            Ok(())
         } else {
-            (kvs, false)
-        };
-
-        Ok(RangeResponse {
-            header: Some(header(rev)),
-            kvs: if req.count_only {
-                Vec::new()
-            } else {
-                out.into_iter().map(to_proto_kv).collect()
-            },
-            more,
-            count,
-        })
+            Err(tonic::Status::failed_precondition(
+                "etcdserver: requested lease not found",
+            ))
+        }
     }
 
     async fn do_put(
@@ -321,6 +699,8 @@ impl KvService {
         req: &PutRequest,
         batch: &mut WriteBatch,
         unary: bool,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<PutResponse, tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
@@ -329,44 +709,24 @@ impl KvService {
         }
         // Predecessor fetch, deliberately *not* recorded in the read set:
         // the commit revalidates written keys against its batched snapshot.
+        // The group overlay applies, so a same-group overwrite chains
+        // versions correctly.
         let (revision, rows, _) = self
-            .fetch(&req.key, None, ListOptions::default(), &mut None)
+            .fetch(
+                &req.key,
+                None,
+                ListOptions::default(),
+                &mut None,
+                group,
+                pre,
+            )
             .await?;
-        if unary {
+        if unary && group.is_empty() {
             batch.base = revision;
         }
         let prev = rows.into_iter().next();
-
-        let (value, lease) = match (req.ignore_value, req.ignore_lease) {
-            (true, _) | (_, true) => match &prev {
-                None => {
-                    return Err(tonic::Status::invalid_argument(
-                        "etcdserver: ignore_value/ignore_lease on missing key",
-                    ));
-                }
-                Some(p) => (
-                    if req.ignore_value {
-                        p.value.clone()
-                    } else {
-                        Bytes::copy_from_slice(&req.value)
-                    },
-                    if req.ignore_lease { p.lease } else { req.lease },
-                ),
-            },
-            _ => (Bytes::copy_from_slice(&req.value), req.lease),
-        };
-        if lease != 0
-            && self
-                .backend
-                .lease_lookup(lease)
-                .await
-                .map_err(status_err)?
-                .is_none()
-        {
-            return Err(tonic::Status::failed_precondition(
-                "etcdserver: requested lease not found",
-            ));
-        }
+        let (value, lease) = Self::resolve_put_value(req, &prev)?;
+        self.check_lease(lease).await?;
 
         let rev = batch.base + 1;
         let key = Bytes::copy_from_slice(&req.key);
@@ -398,13 +758,17 @@ impl KvService {
         &self,
         req: &DeleteRangeRequest,
         batch: &mut WriteBatch,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<DeleteRangeResponse, tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
                 "etcdserver: key is not provided",
             ));
         }
-        let (_, kvs) = self.list(&req.key, &req.range_end, 0, None).await?;
+        let (_, kvs) = self
+            .list(&req.key, &req.range_end, 0, None, group, pre)
+            .await?;
         let mut prev_kvs = Vec::new();
         for kv in &kvs {
             batch.push(Event {
@@ -425,12 +789,70 @@ impl KvService {
         })
     }
 
+    /// Ordering of one key against a compare target.
+    fn compare_ord(
+        target: &crate::etcdserverpb::compare::CompareTarget,
+        union: &crate::etcdserverpb::compare::TargetUnion,
+        kv: Option<&KeyValue>,
+    ) -> Result<std::cmp::Ordering, tonic::Status> {
+        use crate::etcdserverpb::compare::{CompareTarget, TargetUnion};
+        match (target, union) {
+            (CompareTarget::Version, TargetUnion::Version(v)) => {
+                Ok(kv.map_or(0, |kv| kv.version).cmp(v))
+            }
+            (CompareTarget::Create, TargetUnion::CreateRevision(v)) => {
+                Ok(kv.map_or(0, |kv| kv.create_revision).cmp(v))
+            }
+            (CompareTarget::Mod, TargetUnion::ModRevision(v)) => {
+                Ok(kv.map_or(0, |kv| kv.mod_revision).cmp(v))
+            }
+            (CompareTarget::Value, TargetUnion::Value(v)) => {
+                Ok(kv.map_or(&[][..], |kv| kv.value.as_ref()).cmp(v.as_slice()))
+            }
+            (CompareTarget::Lease, TargetUnion::Lease(v)) => Ok(kv.map_or(0, |kv| kv.lease).cmp(v)),
+            _ => Err(tonic::Status::invalid_argument(
+                "etcdserver: compare target/type mismatch",
+            )),
+        }
+    }
+
+    /// Whether one ordering satisfies the compare result.
+    fn compare_holds(
+        result: &crate::etcdserverpb::compare::CompareResult,
+        ord: std::cmp::Ordering,
+    ) -> bool {
+        use crate::etcdserverpb::compare::CompareResult;
+        match result {
+            CompareResult::Equal => ord.is_eq(),
+            CompareResult::Greater => ord.is_gt(),
+            CompareResult::Less => ord.is_lt(),
+            CompareResult::NotEqual => !ord.is_eq(),
+        }
+    }
+
+    /// Check one covered key (None = missing) against result/target/union.
+    fn check_compare_one(
+        result: &crate::etcdserverpb::compare::CompareResult,
+        target: &crate::etcdserverpb::compare::CompareTarget,
+        union: &crate::etcdserverpb::compare::TargetUnion,
+        kv: Option<&KeyValue>,
+    ) -> Result<bool, tonic::Status> {
+        use crate::etcdserverpb::compare::CompareTarget;
+        if kv.is_none() && *target == CompareTarget::Value {
+            return Ok(false);
+        }
+        let ord = Self::compare_ord(target, union, kv)?;
+        Ok(Self::compare_holds(result, ord))
+    }
+
     async fn eval_compare(
         &self,
         c: &Compare,
         batch: &mut WriteBatch,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<bool, tonic::Status> {
-        use crate::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
+        use crate::etcdserverpb::compare::{CompareResult, CompareTarget};
         let result = CompareResult::try_from(c.result)
             .map_err(|_| tonic::Status::invalid_argument("etcdserver: bad compare result"))?;
         let target = CompareTarget::try_from(c.target)
@@ -441,43 +863,14 @@ impl KvService {
 
         // Every covered key must satisfy the comparison. A missing key only
         // counts as zeros for non-value targets (etcd: no value to compare).
-        let (_, kvs) = self.list(&c.key, &c.range_end, 0, Some(batch)).await?;
-        let check = |kv: Option<&KeyValue>| -> Result<bool, tonic::Status> {
-            if kv.is_none() && target == CompareTarget::Value {
-                return Ok(false);
-            }
-            let ord = match (&target, union) {
-                (CompareTarget::Version, TargetUnion::Version(v)) => {
-                    kv.map_or(0, |kv| kv.version).cmp(v)
-                }
-                (CompareTarget::Create, TargetUnion::CreateRevision(v)) => {
-                    kv.map_or(0, |kv| kv.create_revision).cmp(v)
-                }
-                (CompareTarget::Mod, TargetUnion::ModRevision(v)) => {
-                    kv.map_or(0, |kv| kv.mod_revision).cmp(v)
-                }
-                (CompareTarget::Value, TargetUnion::Value(v)) => {
-                    kv.map_or(&[][..], |kv| kv.value.as_ref()).cmp(v.as_slice())
-                }
-                (CompareTarget::Lease, TargetUnion::Lease(v)) => kv.map_or(0, |kv| kv.lease).cmp(v),
-                _ => {
-                    return Err(tonic::Status::invalid_argument(
-                        "etcdserver: compare target/type mismatch",
-                    ));
-                }
-            };
-            Ok(match result {
-                CompareResult::Equal => ord.is_eq(),
-                CompareResult::Greater => ord.is_gt(),
-                CompareResult::Less => ord.is_lt(),
-                CompareResult::NotEqual => !ord.is_eq(),
-            })
-        };
+        let (_, kvs) = self
+            .list(&c.key, &c.range_end, 0, Some(batch), group, pre)
+            .await?;
         if kvs.is_empty() {
-            return check(None);
+            return Self::check_compare_one(&result, &target, union, None);
         }
         for kv in &kvs {
-            if !check(Some(kv))? {
+            if !Self::check_compare_one(&result, &target, union, Some(kv))? {
                 return Ok(false);
             }
         }
@@ -489,25 +882,29 @@ impl KvService {
         op: &RequestOp,
         depth: usize,
         batch: &mut WriteBatch,
+        group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<ResponseOp, tonic::Status> {
         use crate::etcdserverpb::{request_op::Request, response_op::Response};
         match op.request.as_ref() {
             Some(Request::RequestRange(r)) => Ok(ResponseOp {
                 response: Some(Response::ResponseRange(
-                    self.do_range(r, Some(batch)).await?,
+                    self.do_range(r, Some(batch), group, pre).await?,
                 )),
             }),
             Some(Request::RequestPut(p)) => Ok(ResponseOp {
-                response: Some(Response::ResponsePut(self.do_put(p, batch, false).await?)),
+                response: Some(Response::ResponsePut(
+                    self.do_put(p, batch, false, group, pre).await?,
+                )),
             }),
             Some(Request::RequestDeleteRange(d)) => Ok(ResponseOp {
                 response: Some(Response::ResponseDeleteRange(
-                    self.do_delete(d, batch).await?,
+                    self.do_delete(d, batch, group, pre).await?,
                 )),
             }),
             Some(Request::RequestTxn(t)) => Ok(ResponseOp {
                 response: Some(Response::ResponseTxn(
-                    self.do_txn(t, depth + 1, batch).await?,
+                    self.do_txn(t, depth + 1, batch, group, pre).await?,
                 )),
             }),
             None => Err(tonic::Status::invalid_argument(
@@ -521,6 +918,8 @@ impl KvService {
         req: &'a TxnRequest,
         depth: usize,
         batch: &'a mut WriteBatch,
+        group: &'a [Event],
+        pre: &'a HashMap<Bytes, Option<KeyValue>>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<TxnResponse, tonic::Status>> + Send + 'a>,
     > {
@@ -532,7 +931,7 @@ impl KvService {
             }
             let mut ok = true;
             for c in &req.compare {
-                if !self.eval_compare(c, batch).await? {
+                if !self.eval_compare(c, batch, group, pre).await? {
                     ok = false;
                     break;
                 }
@@ -540,7 +939,7 @@ impl KvService {
             let ops = if ok { &req.success } else { &req.failure };
             let mut responses = Vec::with_capacity(ops.len());
             for op in ops {
-                responses.push(self.apply_op(op, depth, batch).await?);
+                responses.push(self.apply_op(op, depth, batch, group, pre).await?);
             }
             Ok(TxnResponse {
                 header: Some(header(batch.revision())),
@@ -548,6 +947,432 @@ impl KvService {
                 responses,
             })
         })
+    }
+
+    /// Rewrite staged revisions (`base + 1` and friends) to the group's
+    /// running staged number. Builds in a group share one running counter
+    /// that counts non-empty requests in order, so rewritten numbers match
+    /// the real revisions the backend will assign in the same order.
+    fn renumber(batch: &mut WriteBatch, orig: i64, staged: i64) {
+        if orig == staged {
+            return;
+        }
+        for event in &mut batch.events {
+            if event.revision == orig {
+                event.revision = staged;
+            }
+            if let Some(kv) = event.kv.as_mut() {
+                if kv.mod_revision == orig {
+                    kv.mod_revision = staged;
+                }
+                if kv.create_revision == orig {
+                    kv.create_revision = staged;
+                }
+            }
+        }
+    }
+
+    /// Enqueue one write RPC and lead the group if first: whoever acquires
+    /// the commit lock drains everything pending, so contending writes build
+    /// sequentially and commit in one backend unit, while a solo write takes
+    /// the exact previous path.
+    async fn submit(&self, job: PendingRpc) {
+        {
+            let mut queue = self.pending.lock().await;
+            queue.push_back(job);
+        }
+        let guard = self.writes.clone().lock_owned().await;
+        let mut jobs: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+        if jobs.is_empty() {
+            // Answered as a follower of an earlier drain.
+            return;
+        }
+        // Adaptive linger: on slow backends the leader holds the lock a
+        // moment so late joiners land in this group instead of starting
+        // their own unit. Fast backends compute ZERO here and skip it.
+        let linger = self.linger_delay();
+        if !linger.is_zero() {
+            tokio::time::sleep(linger).await;
+            jobs.extend(self.pending.lock().await.drain(..).collect::<Vec<_>>());
+        }
+        tracing::debug!(size = jobs.len(), "building write group");
+        self.run_group(jobs, guard).await;
+    }
+
+    /// Build one queued RPC against the backend plus `staged` (earlier group
+    /// writes) and `pre` (concurrently prefetched predecessors). A build
+    /// error answers that RPC immediately and excludes it from the group,
+    /// like a failing solo RPC never reaching commit.
+    async fn build_job(
+        &self,
+        job: PendingRpc,
+        staged: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
+    ) -> Option<BuiltJob> {
+        match job {
+            PendingRpc::Put(req, respond) => {
+                // No `batch()` revision fetch: `do_put` sets `base` from its
+                // own predecessor fetch for unary puts (skipped in groups —
+                // the running staged number below takes over instead).
+                let mut batch = WriteBatch {
+                    base: 0,
+                    reads: ReadSet::default(),
+                    events: Vec::new(),
+                };
+                match self.do_put(&req, &mut batch, true, staged, pre).await {
+                    Ok(response) => Some(BuiltJob::Put {
+                        batch,
+                        response,
+                        respond,
+                    }),
+                    Err(status) => {
+                        let _ = respond.send(Err(status));
+                        None
+                    }
+                }
+            }
+            PendingRpc::Delete(req, respond) => {
+                let mut batch = self.batch().await;
+                match self.do_delete(&req, &mut batch, staged, pre).await {
+                    Ok(response) => Some(BuiltJob::Delete {
+                        batch,
+                        response,
+                        respond,
+                    }),
+                    Err(status) => {
+                        let _ = respond.send(Err(status));
+                        None
+                    }
+                }
+            }
+            PendingRpc::Txn(req, respond) => {
+                let mut batch = self.batch().await;
+                match self.do_txn(&req, 0, &mut batch, staged, pre).await {
+                    Ok(response) => Some(BuiltJob::Txn {
+                        req,
+                        batch,
+                        response,
+                        respond,
+                    }),
+                    Err(status) => {
+                        let _ = respond.send(Err(status));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bound for one group: enough to amortize the commit unit, small enough
+    /// to bound the slowest member's latency.
+    const MAX_GROUP: usize = 128;
+
+    /// Concurrently read the live predecessors of point keys the group is
+    /// likely to touch (top-level puts, single-key deletes, point compares).
+    /// One round trip wall-time instead of one per build; misses and
+    /// failures simply fall back to per-build reads.
+    async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut keys = Vec::new();
+        for job in jobs {
+            match job {
+                PendingRpc::Put(req, _) => keys.push(Bytes::copy_from_slice(&req.key)),
+                PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
+                    keys.push(Bytes::copy_from_slice(&req.key));
+                }
+                PendingRpc::Txn(req, _) => {
+                    for c in &req.compare {
+                        if c.range_end.is_empty() {
+                            keys.push(Bytes::copy_from_slice(&c.key));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let mut out = HashMap::with_capacity(keys.len());
+        if keys.is_empty() {
+            return out;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for key in keys {
+            let backend = self.backend.clone();
+            set.spawn(async move {
+                let res = backend.list(&key, None, ListOptions::default()).await;
+                (key, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((key, Ok((_, mut kvs, _)))) = joined {
+                out.insert(key, kvs.pop());
+            }
+        }
+        out
+    }
+
+    /// Build the drained group sequentially, commit it in one backend unit,
+    /// and finish each request. Holds the commit lock throughout, so the
+    /// group is equivalent to the same RPCs run one after another.
+    ///
+    /// After building everything queued, re-drains: requests that arrived
+    /// while builds ran join the same group instead of starting their own
+    /// unit. An idle write still commits alone with no added wait.
+    async fn run_group(&self, jobs: Vec<PendingRpc>, _guard: OwnedMutexGuard<()>) {
+        let built = self.build_group_jobs(jobs).await;
+        if built.is_empty() {
+            return;
+        }
+        self.track_contention(built.len());
+        let (results, leases, elapsed) = self.commit_built(built).await;
+        self.finish_built(results, leases, elapsed).await;
+    }
+
+    /// Phase 1: build each request against the backend plus earlier staged
+    /// writes, rewriting staged numbers to one running counter. Re-drains
+    /// joiners that arrived while builds ran.
+    async fn build_group_jobs(&self, jobs: Vec<PendingRpc>) -> Vec<BuiltJob> {
+        // Phase 0: prefetch predecessors in one concurrent round.
+        let mut pre = self.prefetch(&jobs).await;
+        let mut staged: Vec<Event> = Vec::new();
+        let mut running: Revision = self.backend.current_revision().await;
+        let mut built: Vec<BuiltJob> = Vec::with_capacity(jobs.len());
+        let mut queued: VecDeque<PendingRpc> = jobs.into();
+        loop {
+            while let Some(job) = queued.pop_front() {
+                if let Some(b) = self.build_next(job, &staged, &pre).await
+                    && Self::stage_built(b, &mut running, &mut staged, &mut built)
+                {
+                    self.overflow_to_pending(&mut queued).await;
+                    return built;
+                }
+            }
+            let more: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+            if more.is_empty() {
+                break;
+            }
+            // Prefetch the joiners' keys as well, in one more round.
+            pre.extend(self.prefetch(&more).await);
+            queued.extend(more);
+        }
+        built
+    }
+
+    /// Build one queued RPC and append it. True when the group is full.
+    async fn build_next(
+        &self,
+        job: PendingRpc,
+        staged: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
+    ) -> Option<BuiltJob> {
+        self.build_job(job, staged, pre).await
+    }
+
+    /// Renumber plus stage one built job. True when the group reached cap.
+    fn stage_built(
+        b: BuiltJob,
+        running: &mut Revision,
+        staged: &mut Vec<Event>,
+        built: &mut Vec<BuiltJob>,
+    ) -> bool {
+        let mut b = b;
+        if !b.batch().events.is_empty() {
+            *running += 1;
+            let orig = b.batch().base + 1;
+            Self::renumber(b.batch_mut(), orig, *running);
+            staged.extend(b.batch().events.iter().cloned());
+        }
+        built.push(b);
+        built.len() >= Self::MAX_GROUP
+    }
+
+    /// Return overflow beyond `MAX_GROUP` to the queue for the next group
+    /// instead of dropping their responders.
+    async fn overflow_to_pending(&self, queued: &mut VecDeque<PendingRpc>) {
+        let mut pending = self.pending.lock().await;
+        while let Some(j) = queued.pop_front() {
+            pending.push_front(j);
+        }
+    }
+
+    /// Track contention for the linger gate: multi-request groups reset
+    /// the solo streak (linger stays on); solo groups extend it until
+    /// the linger disables itself for sequential writers.
+    fn track_contention(&self, built_len: usize) {
+        if built_len <= 1 {
+            let streak = self.solo_streak.load(Ordering::Relaxed);
+            self.solo_streak
+                .store(streak.saturating_add(1), Ordering::Relaxed);
+        } else {
+            self.solo_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Phase 2: one backend unit for the whole group. Returns per-request
+    /// results, lease changes, and the commit latency.
+    async fn commit_built(
+        &self,
+        mut built: Vec<BuiltJob>,
+    ) -> (
+        Vec<(BuiltJob, Result<Revision, Error>)>,
+        Vec<Vec<(Bytes, LeaseId, LeaseId)>>,
+        std::time::Duration,
+    ) {
+        let mut inputs = Vec::with_capacity(built.len());
+        let mut leases = Vec::with_capacity(built.len());
+        for job in &mut built {
+            let batch = std::mem::replace(
+                job.batch_mut(),
+                WriteBatch {
+                    base: 0,
+                    reads: ReadSet::default(),
+                    events: Vec::new(),
+                },
+            );
+            leases.push(lease_changes(&batch.events));
+            inputs.push((batch.reads, batch.events));
+        }
+        let start = std::time::Instant::now();
+        let mut results = self.backend.commit_batch(inputs).await;
+        let elapsed = start.elapsed();
+        self.record_commit_latency(elapsed);
+        if results.len() != built.len() {
+            // Join failure: fail every request rather than misattributing.
+            results.clear();
+            results.resize_with(built.len(), || {
+                Err(Error::Backend("commit group dropped".into()))
+            });
+        }
+        let paired = built.into_iter().zip(results).collect();
+        (paired, leases, elapsed)
+    }
+
+    /// Track commit latency for the adaptive linger in `submit`.
+    fn record_commit_latency(&self, elapsed: std::time::Duration) {
+        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        // Best-effort EMA update; a lost race merely delays adaptation.
+        let ema = self.commit_ema_us.load(Ordering::Relaxed);
+        let next = if ema == 0 {
+            elapsed_us
+        } else {
+            ema - ema / 16 + elapsed_us / 16
+        };
+        self.commit_ema_us.store(next, Ordering::Relaxed);
+    }
+
+    /// Phase 3: per-request finish.
+    async fn finish_built(
+        &self,
+        paired: Vec<(BuiltJob, Result<Revision, Error>)>,
+        leases: Vec<Vec<(Bytes, LeaseId, LeaseId)>>,
+        elapsed: std::time::Duration,
+    ) {
+        for ((job, result), lease) in paired.into_iter().zip(leases) {
+            match result {
+                Ok(fresh) => self.finish_job(job, fresh, lease, elapsed).await,
+                Err(Error::Conflict) if job.is_txn() => self.retry_txn(job).await,
+                Err(e) => job.respond_err(status_err(e)),
+            }
+        }
+    }
+
+    /// Retarget staged headers to the assigned revision, record lease
+    /// changes, and answer the RPC.
+    async fn finish_job(
+        &self,
+        job: BuiltJob,
+        fresh: Revision,
+        lease: Vec<(Bytes, LeaseId, LeaseId)>,
+        elapsed: std::time::Duration,
+    ) {
+        self.metrics.observe_commit(elapsed);
+        match job {
+            BuiltJob::Put {
+                mut response,
+                respond,
+                ..
+            } => {
+                if let Some(h) = response.header.as_mut() {
+                    h.revision = fresh;
+                }
+                let status = match self.apply_lease_vec(lease).await {
+                    Ok(()) => Ok(response),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            BuiltJob::Delete {
+                mut response,
+                respond,
+                ..
+            } => {
+                if let Some(h) = response.header.as_mut() {
+                    h.revision = fresh;
+                }
+                let status = match self.apply_lease_vec(lease).await {
+                    Ok(()) => Ok(response),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            BuiltJob::Txn {
+                mut response,
+                respond,
+                ..
+            } => {
+                if let Some(h) = response.header.as_mut() {
+                    h.revision = fresh;
+                }
+                for op in &mut response.responses {
+                    Self::retarget(op, fresh);
+                }
+                let status = match self.apply_lease_vec(lease).await {
+                    Ok(()) => Ok(response),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+        }
+    }
+
+    /// Failure-branch retry for a conflicted group transaction: the group
+    /// already committed, so the backend now shows the new state — rebuild
+    /// the failure branch against it with no overlay and commit it solo,
+    /// exactly like the pre-grouping path.
+    async fn retry_txn(&self, job: BuiltJob) {
+        let (req, respond) = match job {
+            BuiltJob::Txn { req, respond, .. } => (req, respond),
+            job => {
+                job.respond_err(tonic::Status::internal("not a transaction"));
+                return;
+            }
+        };
+        let mut retry = self.batch().await;
+        let mut responses = Vec::with_capacity(req.failure.len());
+        for op in &req.failure {
+            match self.apply_op(op, 0, &mut retry, &[], &HashMap::new()).await {
+                Ok(response) => responses.push(response),
+                Err(status) => {
+                    let _ = respond.send(Err(status));
+                    return;
+                }
+            }
+        }
+        match self.commit(retry).await {
+            Ok(fresh) => {
+                for op in &mut responses {
+                    Self::retarget(op, fresh);
+                }
+                let _ = respond.send(Ok(TxnResponse {
+                    header: Some(header(fresh)),
+                    succeeded: false,
+                    responses,
+                }));
+            }
+            Err(e) => {
+                let _ = respond.send(Err(status_err(e)));
+            }
+        }
     }
 }
 
@@ -590,7 +1415,8 @@ impl Kv for KvService {
         self.metrics
             .observe("etcdserverpb.KV", "Range", async {
                 Ok(tonic::Response::new(
-                    self.do_range(&request.into_inner(), None).await?,
+                    self.do_range(&request.into_inner(), None, &[], &HashMap::new())
+                        .await?,
                 ))
             })
             .await
@@ -603,19 +1429,11 @@ impl Kv for KvService {
         self.metrics.mvcc_put.inc();
         self.metrics
             .observe("etcdserverpb.KV", "Put", async {
-                let guard = self.writes.clone().lock_owned().await;
-                // No `batch()` revision fetch: `do_put` sets `base` from its own
-                // predecessor fetch for unary puts, so the initial value is dead.
-                let mut batch = WriteBatch {
-                    base: 0,
-                    reads: ReadSet::default(),
-                    events: Vec::new(),
-                };
-                let mut response = self.do_put(&request.into_inner(), &mut batch, true).await?;
-                let fresh = self.commit(batch, guard).await.map_err(status_err)?;
-                if let Some(h) = response.header.as_mut() {
-                    h.revision = fresh;
-                }
+                let (tx, rx) = oneshot::channel();
+                self.submit(PendingRpc::Put(request.into_inner(), tx)).await;
+                let response = rx
+                    .await
+                    .map_err(|_| tonic::Status::internal("write group dropped"))??;
                 Ok(tonic::Response::new(response))
             })
             .await
@@ -628,13 +1446,12 @@ impl Kv for KvService {
         self.metrics.mvcc_delete.inc();
         self.metrics
             .observe("etcdserverpb.KV", "DeleteRange", async {
-                let guard = self.writes.clone().lock_owned().await;
-                let mut batch = self.batch().await;
-                let mut response = self.do_delete(&request.into_inner(), &mut batch).await?;
-                let fresh = self.commit(batch, guard).await.map_err(status_err)?;
-                if let Some(h) = response.header.as_mut() {
-                    h.revision = fresh;
-                }
+                let (tx, rx) = oneshot::channel();
+                self.submit(PendingRpc::Delete(request.into_inner(), tx))
+                    .await;
+                let response = rx
+                    .await
+                    .map_err(|_| tonic::Status::internal("write group dropped"))??;
                 Ok(tonic::Response::new(response))
             })
             .await
@@ -647,43 +1464,12 @@ impl Kv for KvService {
         self.metrics.mvcc_txn.inc();
         self.metrics
             .observe("etcdserverpb.KV", "Txn", async {
-                let guard = self.writes.clone().lock_owned().await;
-                let req = request.into_inner();
-                let mut batch = self.batch().await;
-                let mut response = self.do_txn(&req, 0, &mut batch).await?;
-                match self.commit(batch, guard).await {
-                    Ok(fresh) => {
-                        if let Some(h) = response.header.as_mut() {
-                            h.revision = fresh;
-                        }
-                        for op in &mut response.responses {
-                            Self::retarget(op, fresh);
-                        }
-                        Ok(tonic::Response::new(response))
-                    }
-                    Err(Error::Conflict) => {
-                        // A guarded key moved under us. etcd reports this as a
-                        // transaction conflict (succeeded=false), not an error: the
-                        // staged success-branch writes were rolled back, so run the
-                        // failure branch against the new state instead.
-                        let guard = self.writes.clone().lock_owned().await;
-                        let mut retry = self.batch().await;
-                        let mut responses = Vec::with_capacity(req.failure.len());
-                        for op in &req.failure {
-                            responses.push(self.apply_op(op, 0, &mut retry).await?);
-                        }
-                        let fresh = self.commit(retry, guard).await.map_err(status_err)?;
-                        for op in &mut responses {
-                            Self::retarget(op, fresh);
-                        }
-                        Ok(tonic::Response::new(TxnResponse {
-                            header: Some(header(fresh)),
-                            succeeded: false,
-                            responses,
-                        }))
-                    }
-                    Err(other) => Err(status_err(other)),
-                }
+                let (tx, rx) = oneshot::channel();
+                self.submit(PendingRpc::Txn(request.into_inner(), tx)).await;
+                let response = rx
+                    .await
+                    .map_err(|_| tonic::Status::internal("write group dropped"))??;
+                Ok(tonic::Response::new(response))
             })
             .await
     }
@@ -884,10 +1670,56 @@ mod eval_tests {
             events: Vec::new(),
         };
         assert!(
-            !svc.eval_compare(&cmp_value(b"absent"), &mut batch)
+            !svc.eval_compare(&cmp_value(b"absent"), &mut batch, &[], &HashMap::new())
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn linger_scales_with_ema_and_caps() {
+        let svc = service().await;
+        assert!(svc.linger_delay().is_zero());
+        // 16ms EMA -> 1ms linger.
+        svc.commit_ema_us.store(16_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(1));
+        // 1.6s EMA -> 100ms uncapped, clamped to 25ms.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
+        // 2ms EMA (fast backend) -> sub-millisecond -> no linger.
+        svc.commit_ema_us.store(2_000, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
+        // High EMA but a long solo streak -> gated off for sequential writers.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        svc.solo_streak.store(4, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
+        // ...until contention resets the streak.
+        svc.solo_streak.store(0, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
+    }
+
+    /// Group sizes drive the solo streak: multi-request groups reset it,
+    /// solo groups extend it.
+    #[tokio::test]
+    async fn group_sizes_drive_solo_streak() {
+        let svc = service().await;
+        let guard = || svc.writes.clone().lock_owned();
+        let one = || async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (PendingRpc::Put(put_req(b"s", b"v"), tx), rx)
+        };
+        // Solo group -> streak 1.
+        let (job, rx) = one().await;
+        svc.run_group(vec![job], guard().await).await;
+        rx.await.unwrap().unwrap();
+        assert_eq!(svc.solo_streak.load(Ordering::SeqCst), 1);
+        // Two-request group -> streak resets.
+        let (job1, rx1) = one().await;
+        let (job2, rx2) = one().await;
+        svc.run_group(vec![job1, job2], guard().await).await;
+        rx1.await.unwrap().unwrap();
+        rx2.await.unwrap().unwrap();
+        assert_eq!(svc.solo_streak.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -901,6 +1733,8 @@ mod eval_tests {
                     ..Default::default()
                 },
                 None,
+                &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
@@ -915,6 +1749,8 @@ mod eval_tests {
                     ..Default::default()
                 },
                 &mut None,
+                &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
@@ -957,9 +1793,146 @@ mod eval_tests {
                     ..Default::default()
                 },
                 &mut None,
+                &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::OutOfRange);
+    }
+
+    fn put_req(key: &[u8], value: &[u8]) -> PutRequest {
+        PutRequest {
+            key: key.to_vec(),
+            value: value.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// Concurrent puts take successive revisions, whether or not they end up
+    /// in one group.
+    #[tokio::test]
+    async fn concurrent_puts_take_successive_revisions() {
+        let svc = std::sync::Arc::new(service().await);
+        let mut handles = Vec::new();
+        for i in 0..8u8 {
+            let svc = svc.clone();
+            handles.push(tokio::spawn(async move {
+                svc.put(tonic::Request::new(put_req(&[b'k', i], b"v")))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .header
+                    .unwrap()
+                    .revision
+            }));
+        }
+        let mut revs = Vec::new();
+        for handle in handles {
+            revs.push(handle.await.unwrap());
+        }
+        revs.sort_unstable();
+        assert_eq!(revs, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    /// Same-key concurrent puts chain versions through the group overlay:
+    /// the second build sees the first's staged write.
+    #[tokio::test]
+    async fn concurrent_same_key_puts_chain_versions() {
+        let svc = std::sync::Arc::new(service().await);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let svc = svc.clone();
+            handles.push(tokio::spawn(async move {
+                svc.put(tonic::Request::new(put_req(b"k", b"v")))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        let range = svc
+            .range(tonic::Request::new(RangeRequest {
+                key: b"k".to_vec(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(range.kvs.len(), 1);
+        assert_eq!(range.kvs[0].version, 4);
+        assert_eq!(range.kvs[0].mod_revision, 5);
+    }
+
+    /// A staged group write is visible to later compares in the same group.
+    #[tokio::test]
+    async fn group_overlay_is_visible_to_compares() {
+        let svc = service().await;
+        let pre = HashMap::new();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let staged = match svc
+            .build_job(PendingRpc::Put(put_req(b"k", b"x"), tx), &[], &pre)
+            .await
+            .expect("put builds")
+        {
+            BuiltJob::Put { batch, .. } => batch.events,
+            _ => panic!("expected put"),
+        };
+        assert_eq!(staged.len(), 1);
+        let mut batch = WriteBatch {
+            base: 1,
+            reads: ReadSet::default(),
+            events: Vec::new(),
+        };
+        assert!(
+            svc.eval_compare(&cmp_value(b"k"), &mut batch, &staged, &pre)
+                .await
+                .unwrap()
+        );
+        // Without the overlay the key is absent, so the same compare fails.
+        let mut batch = WriteBatch {
+            base: 1,
+            reads: ReadSet::default(),
+            events: Vec::new(),
+        };
+        assert!(
+            !svc.eval_compare(&cmp_value(b"k"), &mut batch, &[], &pre)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A prefetched predecessor is visible without a backend read.
+    #[tokio::test]
+    async fn prefetch_serves_predecessor_reads() {
+        let svc = service().await;
+        let key = Bytes::from("k");
+        svc.backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key: key.clone(),
+                        value: Bytes::from("v"),
+                        create_revision: 2,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let fetched = svc
+            .prefetch(&[PendingRpc::Put(put_req(b"k", b"v2"), tx)])
+            .await;
+        let prev = fetched.get(b"k".as_slice()).unwrap_or(&None).clone();
+        assert_eq!(prev.map(|kv| kv.version), Some(1));
     }
 }

@@ -164,11 +164,99 @@ fn apply_batch(
     conn: &rusqlite::Connection,
     statements: Vec<(String, Vec<SqlValue>)>,
 ) -> rusqlite::Result<()> {
-    for (sql, params) in statements {
-        conn.prepare_cached(&sql)?
-            .execute(rusqlite::params_from_iter(params.iter().map(Bind)))?;
+    for (sql, rows) in group_by_sql(statements) {
+        if is_rine_insert(&sql) && rows.len() > 1 {
+            for chunk in rows.chunks(MAX_ROWS_PER_MULTIVALUE_INSERT) {
+                execute_insert_chunk(conn, &sql, chunk)?;
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            for params in &rows {
+                stmt.execute(rusqlite::params_from_iter(params.iter().map(Bind)))?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Max rows per multi-value INSERT. The event INSERT carries 9 binds per row,
+/// so 100 rows stay under even the legacy 999-variable limit (and far under
+/// the modern 32766 default).
+const MAX_ROWS_PER_MULTIVALUE_INSERT: usize = 100;
+
+/// Group statements by SQL text, preserving first-appearance order, so each
+/// distinct statement prepares once. Mirrors the Oracle executor: the
+/// mark-deleted UPDATE only stamps the predecessor id and the INSERT carries
+/// its own predecessor link, so regrouping within one transaction is
+/// equivalent to the original interleaving.
+fn group_by_sql(statements: Vec<(String, Vec<SqlValue>)>) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+    let mut groups: Vec<(String, Vec<Vec<SqlValue>>)> = Vec::new();
+    for (sql, params) in statements {
+        match groups.iter_mut().find(|(s, _)| *s == sql) {
+            Some((_, rows)) => rows.push(params),
+            None => groups.push((sql, vec![params])),
+        }
+    }
+    groups
+}
+
+/// True for `INSERT INTO rine (...) VALUES ...`: the only batched shape worth
+/// merging. Per-row UPDATEs carry distinct values, and DDL never batches.
+fn is_rine_insert(sql: &str) -> bool {
+    sql.trim_start()
+        .to_ascii_uppercase()
+        .starts_with("INSERT INTO RINE (")
+}
+
+/// Run one INSERT chunk as a single multi-value statement
+/// (`... VALUES (...),(...),...`). Falls back to one execute per row when the
+/// SQL shape is unexpected, so an unforeseen dialect change degrades to the
+/// old path instead of failing.
+fn execute_insert_chunk(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    chunk: &[Vec<SqlValue>],
+) -> rusqlite::Result<()> {
+    if let Some(merged) = multivalue_sql(sql, chunk) {
+        conn.prepare_cached(&merged)?
+            .execute(rusqlite::params_from_iter(
+                chunk.iter().flat_map(|row| row.iter()).map(Bind),
+            ))?;
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(sql)?;
+    for params in chunk {
+        stmt.execute(rusqlite::params_from_iter(params.iter().map(Bind)))?;
+    }
+    Ok(())
+}
+
+/// Build `INSERT ... VALUES (...),(...),...` for `chunk` by repeating the
+/// statement's single values group. Returns `None` unless every row carries
+/// exactly the group's placeholder count.
+fn multivalue_sql(sql: &str, chunk: &[Vec<SqlValue>]) -> Option<String> {
+    if chunk.is_empty() {
+        return None;
+    }
+    let at = sql.rfind("VALUES")?;
+    let group = sql[at + "VALUES".len()..].trim();
+    if !group.starts_with('(') || !group.ends_with(')') {
+        return None;
+    }
+    let want = group.bytes().filter(|b| *b == b'?').count();
+    if want == 0 || chunk.iter().any(|row| row.len() != want) {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + group.len() * chunk.len());
+    out.push_str(&sql[..at + "VALUES".len()]);
+    out.push(' ');
+    for (i, _) in chunk.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(group);
+    }
+    Some(out)
 }
 
 fn query(
@@ -348,5 +436,63 @@ impl BackendFactory for SqliteFactory {
     fn build(&self) -> anyhow::Result<Arc<dyn rine_etcd::Backend>> {
         let db = SqliteDb::open(&self.config.path)?;
         Ok(Arc::new(crate::SqliteBackend::new(Arc::new(db))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn int(v: i64) -> SqlValue {
+        SqlValue::Int(v)
+    }
+
+    const INSERT: &str = "INSERT INTO rine (id, name) VALUES (?, ?)";
+
+    #[test]
+    fn group_by_sql_preserves_first_appearance_order() {
+        let groups = group_by_sql(vec![
+            (
+                "UPDATE rine SET deleted = ? WHERE id = ?".into(),
+                vec![int(1)],
+            ),
+            (INSERT.into(), vec![int(2), int(3)]),
+            (
+                "UPDATE rine SET deleted = ? WHERE id = ?".into(),
+                vec![int(4)],
+            ),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].0.starts_with("UPDATE"));
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[1].0, INSERT);
+        assert_eq!(groups[1].1.len(), 1);
+    }
+
+    #[test]
+    fn is_rine_insert_matches_only_rine_inserts() {
+        assert!(is_rine_insert(INSERT));
+        assert!(is_rine_insert("  INSERT INTO rine (id) VALUES (?)"));
+        assert!(!is_rine_insert("UPDATE rine SET deleted = ? WHERE id = ?"));
+        assert!(!is_rine_insert("INSERT INTO rine_leases (id) VALUES (?)"));
+    }
+
+    #[test]
+    fn multivalue_sql_repeats_the_values_group() {
+        let chunk = vec![vec![int(1), int(2)], vec![int(3), int(4)]];
+        assert_eq!(
+            multivalue_sql(INSERT, &chunk).as_deref(),
+            Some("INSERT INTO rine (id, name) VALUES (?, ?),(?, ?)")
+        );
+    }
+
+    #[test]
+    fn multivalue_sql_rejects_mismatched_shapes() {
+        assert!(multivalue_sql(INSERT, &[]).is_none());
+        // Row with a missing bind.
+        assert!(multivalue_sql(INSERT, &[vec![int(1)]]).is_none());
+        // No placeholders, or no VALUES group at all.
+        assert!(multivalue_sql("INSERT INTO rine (id) VALUES (1)", &[vec![int(1)]]).is_none());
+        assert!(multivalue_sql("UPDATE rine SET deleted = 1", &[vec![int(1)]]).is_none());
     }
 }

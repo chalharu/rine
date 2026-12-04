@@ -160,6 +160,19 @@ pub trait Backend: Send + Sync + 'static {
     /// or watch publication incomplete.
     async fn commit(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision>;
 
+    /// Commit several request batches in one commit unit, assigning successive
+    /// revisions in input order. Per-request outcomes stay isolated: a
+    /// conflict fails only its own request, while a hard failure fails every
+    /// request staged in the unit. The default runs one [`commit`](Self::commit)
+    /// per batch; backends with a real commit unit override this to share it.
+    async fn commit_batch(&self, batches: Vec<(ReadSet, Vec<Event>)>) -> Vec<Result<Revision>> {
+        let mut out = Vec::with_capacity(batches.len());
+        for (reads, events) in batches {
+            out.push(self.commit(reads, events).await);
+        }
+        out
+    }
+
     /// Return keys in ascending key order and the full count before limiting.
     async fn list(
         &self,

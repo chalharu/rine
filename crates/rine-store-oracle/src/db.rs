@@ -438,12 +438,58 @@ fn query_all_on(
     Ok(out)
 }
 
+/// Group statements by SQL text, preserving first-appearance order, so each
+/// distinct statement runs once with all of its rows. Callers build at most
+/// two distinct statements (the mark-deleted UPDATE and the INSERT), and both
+/// directions preserve semantics: the UPDATE only stamps the predecessor id
+/// and the INSERT carries its own predecessor link, so running all UPDATEs
+/// and all INSERTs in one transaction is equivalent to the original
+/// interleaving.
+fn group_by_sql(statements: Vec<(String, Vec<SqlValue>)>) -> Vec<(String, Vec<Vec<SqlValue>>)> {
+    let mut groups: Vec<(String, Vec<Vec<SqlValue>>)> = Vec::new();
+    for (sql, params) in statements {
+        match groups.iter_mut().find(|(s, _)| *s == sql) {
+            Some((_, rows)) => rows.push(params),
+            None => groups.push((sql, vec![params])),
+        }
+    }
+    groups
+}
+
+/// Run one statement for all of its rows: a single row rides `execute`, while
+/// several rows share one `execute_batch` round trip instead of one round
+/// trip per row.
+fn execute_group(
+    conn: &oracledb::Connection,
+    sql: &str,
+    rows: &[Vec<SqlValue>],
+) -> std::result::Result<(), oracledb::Error> {
+    let Some((first, rest)) = rows.split_first() else {
+        return Ok(());
+    };
+    if rest.is_empty() {
+        with_binds(first, |refs| conn.execute(sql, refs))?;
+        return Ok(());
+    }
+    let owned: Vec<Vec<OwnedParam>> = rows
+        .iter()
+        .map(|params| params.iter().map(OwnedParam::from).collect())
+        .collect();
+    let refs_per_row: Vec<Vec<&dyn ToDbValue>> = owned
+        .iter()
+        .map(|row| row.iter().map(as_bind).collect())
+        .collect();
+    let batch: Vec<&[&dyn ToDbValue]> = refs_per_row.iter().map(Vec::as_slice).collect();
+    conn.execute_batch(sql, oracledb::BindParameters::Slice(batch.as_slice()))?;
+    Ok(())
+}
+
 fn apply_batch(
     conn: &oracledb::Connection,
     statements: Vec<(String, Vec<SqlValue>)>,
 ) -> std::result::Result<(), oracledb::Error> {
-    for (sql, params) in statements {
-        with_binds(&params, |refs| conn.execute(&sql, refs))?;
+    for (sql, rows) in group_by_sql(statements) {
+        execute_group(conn, &sql, &rows)?;
     }
     Ok(())
 }
@@ -726,5 +772,37 @@ impl BackendFactory for OracleFactory {
         let config = config.set_connect_string(&connect)?;
         let db = OracleDb::connect_with_config(config)?;
         Ok(Arc::new(crate::OracleBackend::new(Arc::new(db))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rine_store_executor::SqlValue;
+
+    fn int(v: i64) -> SqlValue {
+        SqlValue::Int(v)
+    }
+
+    #[test]
+    fn group_by_sql_preserves_first_appearance_order() {
+        let groups = group_by_sql(vec![
+            ("UPDATE t SET a = :1".into(), vec![int(1)]),
+            ("INSERT INTO t VALUES (:1)".into(), vec![int(2)]),
+            ("UPDATE t SET a = :1".into(), vec![int(3)]),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, "UPDATE t SET a = :1");
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[1].0, "INSERT INTO t VALUES (:1)");
+        assert_eq!(groups[1].1.len(), 1);
+    }
+
+    #[test]
+    fn group_by_sql_handles_empty_and_singleton() {
+        assert!(group_by_sql(Vec::new()).is_empty());
+        let groups = group_by_sql(vec![("SELECT 1".into(), vec![int(7)])]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 1);
     }
 }
