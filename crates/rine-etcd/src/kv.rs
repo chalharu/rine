@@ -5,7 +5,7 @@
 //! alongside generic clients.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -322,17 +322,29 @@ impl KvService {
         opts: ListOptions,
         batch: &mut Option<&mut WriteBatch>,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<(i64, Vec<KeyValue>, i64), tonic::Status> {
-        if end.is_none()
-            && opts.revision <= 0
-            && let Some(staged) = Self::staged_for(group, key)
-        {
-            let kvs: Vec<KeyValue> = staged.kv.clone().into_iter().collect();
-            if let Some(batch) = batch.as_mut() {
-                batch.record_point(key, kvs.first().map(|kv| kv.mod_revision));
+        if end.is_none() && opts.revision <= 0 {
+            if let Some(staged) = Self::staged_for(group, key) {
+                let kvs: Vec<KeyValue> = staged.kv.clone().into_iter().collect();
+                if let Some(batch) = batch.as_mut() {
+                    batch.record_point(key, kvs.first().map(|kv| kv.mod_revision));
+                }
+                let count = kvs.len() as i64;
+                return Ok((staged.revision, kvs, count));
             }
-            let count = kvs.len() as i64;
-            return Ok((staged.revision, kvs, count));
+            // Group prefetch: one earlier concurrent read of this key, newer
+            // than anything committed. Staged numbers rewritten later match
+            // the real revisions, so recording stays exact.
+            if let Some(cached) = pre.get(key) {
+                let kvs: Vec<KeyValue> = cached.clone().into_iter().collect();
+                if let Some(batch) = batch.as_mut() {
+                    batch.record_point(key, kvs.first().map(|kv| kv.mod_revision));
+                }
+                let rev = kvs.first().map(|kv| kv.mod_revision).unwrap_or(0);
+                let count = kvs.len() as i64;
+                return Ok((rev, kvs, count));
+            }
         }
         let (mut rev, mut kvs, mut count) = self
             .backend
@@ -401,13 +413,14 @@ impl KvService {
         revision: i64,
         mut batch: Option<&mut WriteBatch>,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<(i64, Vec<KeyValue>), tonic::Status> {
         let end = (!end.is_empty()).then_some(end);
         let opts = ListOptions {
             revision,
             ..Default::default()
         };
-        let (rev, kvs, _) = self.fetch(key, end, opts, &mut batch, group).await?;
+        let (rev, kvs, _) = self.fetch(key, end, opts, &mut batch, group, pre).await?;
         // Merge order is oldest-first: group-staged writes, then this
         // request's own staged writes. Re-merging group state already
         // folded in by `fetch` is idempotent.
@@ -456,6 +469,7 @@ impl KvService {
         req: &RangeRequest,
         mut batch: Option<&mut WriteBatch>,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<RangeResponse, tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
@@ -491,7 +505,9 @@ impl KvService {
                 keys_only: req.keys_only,
                 count_only: req.count_only,
             };
-            let (rev, kvs, count) = self.fetch(&req.key, end, opts, &mut batch, group).await?;
+            let (rev, kvs, count) = self
+                .fetch(&req.key, end, opts, &mut batch, group, pre)
+                .await?;
             return Ok(RangeResponse {
                 header: Some(header(rev)),
                 kvs: kvs.into_iter().map(to_proto_kv).collect(),
@@ -500,7 +516,7 @@ impl KvService {
             });
         }
         let (rev, mut kvs) = self
-            .list(&req.key, &req.range_end, req.revision, batch, group)
+            .list(&req.key, &req.range_end, req.revision, batch, group, pre)
             .await?;
 
         // min/max revision filters (0 = unset).
@@ -544,6 +560,7 @@ impl KvService {
         batch: &mut WriteBatch,
         unary: bool,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<PutResponse, tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
@@ -555,7 +572,14 @@ impl KvService {
         // The group overlay applies, so a same-group overwrite chains
         // versions correctly.
         let (revision, rows, _) = self
-            .fetch(&req.key, None, ListOptions::default(), &mut None, group)
+            .fetch(
+                &req.key,
+                None,
+                ListOptions::default(),
+                &mut None,
+                group,
+                pre,
+            )
             .await?;
         if unary && group.is_empty() {
             batch.base = revision;
@@ -624,13 +648,16 @@ impl KvService {
         req: &DeleteRangeRequest,
         batch: &mut WriteBatch,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<DeleteRangeResponse, tonic::Status> {
         if req.key.is_empty() {
             return Err(tonic::Status::invalid_argument(
                 "etcdserver: key is not provided",
             ));
         }
-        let (_, kvs) = self.list(&req.key, &req.range_end, 0, None, group).await?;
+        let (_, kvs) = self
+            .list(&req.key, &req.range_end, 0, None, group, pre)
+            .await?;
         let mut prev_kvs = Vec::new();
         for kv in &kvs {
             batch.push(Event {
@@ -656,6 +683,7 @@ impl KvService {
         c: &Compare,
         batch: &mut WriteBatch,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<bool, tonic::Status> {
         use crate::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
         let result = CompareResult::try_from(c.result)
@@ -669,7 +697,7 @@ impl KvService {
         // Every covered key must satisfy the comparison. A missing key only
         // counts as zeros for non-value targets (etcd: no value to compare).
         let (_, kvs) = self
-            .list(&c.key, &c.range_end, 0, Some(batch), group)
+            .list(&c.key, &c.range_end, 0, Some(batch), group, pre)
             .await?;
         let check = |kv: Option<&KeyValue>| -> Result<bool, tonic::Status> {
             if kv.is_none() && target == CompareTarget::Value {
@@ -719,27 +747,28 @@ impl KvService {
         depth: usize,
         batch: &mut WriteBatch,
         group: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<ResponseOp, tonic::Status> {
         use crate::etcdserverpb::{request_op::Request, response_op::Response};
         match op.request.as_ref() {
             Some(Request::RequestRange(r)) => Ok(ResponseOp {
                 response: Some(Response::ResponseRange(
-                    self.do_range(r, Some(batch), group).await?,
+                    self.do_range(r, Some(batch), group, pre).await?,
                 )),
             }),
             Some(Request::RequestPut(p)) => Ok(ResponseOp {
                 response: Some(Response::ResponsePut(
-                    self.do_put(p, batch, false, group).await?,
+                    self.do_put(p, batch, false, group, pre).await?,
                 )),
             }),
             Some(Request::RequestDeleteRange(d)) => Ok(ResponseOp {
                 response: Some(Response::ResponseDeleteRange(
-                    self.do_delete(d, batch, group).await?,
+                    self.do_delete(d, batch, group, pre).await?,
                 )),
             }),
             Some(Request::RequestTxn(t)) => Ok(ResponseOp {
                 response: Some(Response::ResponseTxn(
-                    self.do_txn(t, depth + 1, batch, group).await?,
+                    self.do_txn(t, depth + 1, batch, group, pre).await?,
                 )),
             }),
             None => Err(tonic::Status::invalid_argument(
@@ -754,6 +783,7 @@ impl KvService {
         depth: usize,
         batch: &'a mut WriteBatch,
         group: &'a [Event],
+        pre: &'a HashMap<Bytes, Option<KeyValue>>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<TxnResponse, tonic::Status>> + Send + 'a>,
     > {
@@ -765,7 +795,7 @@ impl KvService {
             }
             let mut ok = true;
             for c in &req.compare {
-                if !self.eval_compare(c, batch, group).await? {
+                if !self.eval_compare(c, batch, group, pre).await? {
                     ok = false;
                     break;
                 }
@@ -773,7 +803,7 @@ impl KvService {
             let ops = if ok { &req.success } else { &req.failure };
             let mut responses = Vec::with_capacity(ops.len());
             for op in ops {
-                responses.push(self.apply_op(op, depth, batch, group).await?);
+                responses.push(self.apply_op(op, depth, batch, group, pre).await?);
             }
             Ok(TxnResponse {
                 header: Some(header(batch.revision())),
@@ -834,9 +864,15 @@ impl KvService {
     }
 
     /// Build one queued RPC against the backend plus `staged` (earlier group
-    /// writes). A build error answers that RPC immediately and excludes it
-    /// from the group, like a failing solo RPC never reaching commit.
-    async fn build_job(&self, job: PendingRpc, staged: &[Event]) -> Option<BuiltJob> {
+    /// writes) and `pre` (concurrently prefetched predecessors). A build
+    /// error answers that RPC immediately and excludes it from the group,
+    /// like a failing solo RPC never reaching commit.
+    async fn build_job(
+        &self,
+        job: PendingRpc,
+        staged: &[Event],
+        pre: &HashMap<Bytes, Option<KeyValue>>,
+    ) -> Option<BuiltJob> {
         match job {
             PendingRpc::Put(req, respond) => {
                 // No `batch()` revision fetch: `do_put` sets `base` from its
@@ -847,7 +883,7 @@ impl KvService {
                     reads: ReadSet::default(),
                     events: Vec::new(),
                 };
-                match self.do_put(&req, &mut batch, true, staged).await {
+                match self.do_put(&req, &mut batch, true, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Put {
                         batch,
                         response,
@@ -861,7 +897,7 @@ impl KvService {
             }
             PendingRpc::Delete(req, respond) => {
                 let mut batch = self.batch().await;
-                match self.do_delete(&req, &mut batch, staged).await {
+                match self.do_delete(&req, &mut batch, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Delete {
                         batch,
                         response,
@@ -875,7 +911,7 @@ impl KvService {
             }
             PendingRpc::Txn(req, respond) => {
                 let mut batch = self.batch().await;
-                match self.do_txn(&req, 0, &mut batch, staged).await {
+                match self.do_txn(&req, 0, &mut batch, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Txn {
                         req,
                         batch,
@@ -895,6 +931,50 @@ impl KvService {
     /// to bound the slowest member's latency.
     const MAX_GROUP: usize = 128;
 
+    /// Concurrently read the live predecessors of point keys the group is
+    /// likely to touch (top-level puts, single-key deletes, point compares).
+    /// One round trip wall-time instead of one per build; misses and
+    /// failures simply fall back to per-build reads.
+    async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut keys = Vec::new();
+        for job in jobs {
+            match job {
+                PendingRpc::Put(req, _) => keys.push(Bytes::copy_from_slice(&req.key)),
+                PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
+                    keys.push(Bytes::copy_from_slice(&req.key));
+                }
+                PendingRpc::Txn(req, _) => {
+                    for c in &req.compare {
+                        if c.range_end.is_empty() {
+                            keys.push(Bytes::copy_from_slice(&c.key));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let mut out = HashMap::with_capacity(keys.len());
+        if keys.is_empty() {
+            return out;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for key in keys {
+            let backend = self.backend.clone();
+            set.spawn(async move {
+                let res = backend.list(&key, None, ListOptions::default()).await;
+                (key, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((key, Ok((_, mut kvs, _)))) = joined {
+                out.insert(key, kvs.pop());
+            }
+        }
+        out
+    }
+
     /// Build the drained group sequentially, commit it in one backend unit,
     /// and finish each request. Holds the commit lock throughout, so the
     /// group is equivalent to the same RPCs run one after another.
@@ -903,6 +983,8 @@ impl KvService {
     /// while builds ran join the same group instead of starting their own
     /// unit. An idle write still commits alone with no added wait.
     async fn run_group(&self, jobs: Vec<PendingRpc>, _guard: OwnedMutexGuard<()>) {
+        // Phase 0: prefetch predecessors in one concurrent round.
+        let mut pre = self.prefetch(&jobs).await;
         // Phase 1: build each request against the backend plus earlier
         // staged writes, rewriting staged numbers to one running counter.
         let mut staged: Vec<Event> = Vec::new();
@@ -911,7 +993,7 @@ impl KvService {
         let mut queued: VecDeque<PendingRpc> = jobs.into();
         'outer: loop {
             while let Some(job) = queued.pop_front() {
-                if let Some(mut b) = self.build_job(job, &staged).await {
+                if let Some(mut b) = self.build_job(job, &staged, &pre).await {
                     if !b.batch().events.is_empty() {
                         running += 1;
                         let orig = b.batch().base + 1;
@@ -934,6 +1016,8 @@ impl KvService {
             if more.is_empty() {
                 break;
             }
+            // Prefetch the joiners' keys as well, in one more round.
+            pre.extend(self.prefetch(&more).await);
             queued.extend(more);
         }
         if built.is_empty() {
@@ -1058,7 +1142,7 @@ impl KvService {
         let mut retry = self.batch().await;
         let mut responses = Vec::with_capacity(req.failure.len());
         for op in &req.failure {
-            match self.apply_op(op, 0, &mut retry, &[]).await {
+            match self.apply_op(op, 0, &mut retry, &[], &HashMap::new()).await {
                 Ok(response) => responses.push(response),
                 Err(status) => {
                     let _ = respond.send(Err(status));
@@ -1123,7 +1207,8 @@ impl Kv for KvService {
         self.metrics
             .observe("etcdserverpb.KV", "Range", async {
                 Ok(tonic::Response::new(
-                    self.do_range(&request.into_inner(), None, &[]).await?,
+                    self.do_range(&request.into_inner(), None, &[], &HashMap::new())
+                        .await?,
                 ))
             })
             .await
@@ -1377,7 +1462,7 @@ mod eval_tests {
             events: Vec::new(),
         };
         assert!(
-            !svc.eval_compare(&cmp_value(b"absent"), &mut batch, &[])
+            !svc.eval_compare(&cmp_value(b"absent"), &mut batch, &[], &HashMap::new())
                 .await
                 .unwrap()
         );
@@ -1410,6 +1495,7 @@ mod eval_tests {
                 },
                 None,
                 &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
@@ -1425,6 +1511,7 @@ mod eval_tests {
                 },
                 &mut None,
                 &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
@@ -1468,6 +1555,7 @@ mod eval_tests {
                 },
                 &mut None,
                 &[],
+                &HashMap::new(),
             )
             .await
             .unwrap_err();
@@ -1542,9 +1630,10 @@ mod eval_tests {
     #[tokio::test]
     async fn group_overlay_is_visible_to_compares() {
         let svc = service().await;
+        let pre = HashMap::new();
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let staged = match svc
-            .build_job(PendingRpc::Put(put_req(b"k", b"x"), tx), &[])
+            .build_job(PendingRpc::Put(put_req(b"k", b"x"), tx), &[], &pre)
             .await
             .expect("put builds")
         {
@@ -1558,7 +1647,7 @@ mod eval_tests {
             events: Vec::new(),
         };
         assert!(
-            svc.eval_compare(&cmp_value(b"k"), &mut batch, &staged)
+            svc.eval_compare(&cmp_value(b"k"), &mut batch, &staged, &pre)
                 .await
                 .unwrap()
         );
@@ -1569,9 +1658,42 @@ mod eval_tests {
             events: Vec::new(),
         };
         assert!(
-            !svc.eval_compare(&cmp_value(b"k"), &mut batch, &[])
+            !svc.eval_compare(&cmp_value(b"k"), &mut batch, &[], &pre)
                 .await
                 .unwrap()
         );
+    }
+
+    /// A prefetched predecessor is visible without a backend read.
+    #[tokio::test]
+    async fn prefetch_serves_predecessor_reads() {
+        let svc = service().await;
+        let key = Bytes::from("k");
+        svc.backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key: key.clone(),
+                        value: Bytes::from("v"),
+                        create_revision: 2,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let fetched = svc
+            .prefetch(&[PendingRpc::Put(put_req(b"k", b"v2"), tx)])
+            .await;
+        let prev = fetched.get(b"k".as_slice()).unwrap_or(&None).clone();
+        assert_eq!(prev.map(|kv| kv.version), Some(1));
     }
 }
