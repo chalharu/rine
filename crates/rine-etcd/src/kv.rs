@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -104,6 +104,10 @@ pub(crate) struct KvService {
     /// Drives the adaptive linger below: slow backends collect bigger
     /// groups, fast ones skip the wait entirely.
     commit_ema_us: Arc<AtomicU64>,
+    /// Consecutive groups that stayed solo (size 1), saturating. While the
+    /// workload shows no contention, the linger below stays off so a purely
+    /// sequential writer pays nothing for grouping it never uses.
+    solo_streak: Arc<AtomicUsize>,
 }
 
 /// One queued write RPC. Each is answered through its own channel, so
@@ -205,15 +209,23 @@ impl KvService {
             metrics,
             pending: Arc::new(Mutex::new(VecDeque::new())),
             commit_ema_us: Arc::new(AtomicU64::new(0)),
+            solo_streak: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Linger before draining, scaled to recent commit latency (1/16th,
     /// capped): slow backends give late joiners time to queue while fast
-    /// ones skip the wait entirely, so solo latency never regresses there.
+    /// ones skip the wait entirely. The wait also stays off while recent
+    /// groups show no contention at all, so a purely sequential writer
+    /// never pays for batching it cannot use.
     const MAX_LINGER: std::time::Duration = std::time::Duration::from_millis(25);
+    /// Solo groups in a row after which the linger disables itself.
+    const SOLO_STREAK_DISABLE: usize = 4;
 
     fn linger_delay(&self) -> std::time::Duration {
+        if self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE {
+            return std::time::Duration::ZERO;
+        }
         let ema_us = self.commit_ema_us.load(Ordering::Relaxed);
         let linger = std::time::Duration::from_micros(ema_us / 16);
         if linger < std::time::Duration::from_millis(1) {
@@ -1023,6 +1035,16 @@ impl KvService {
         if built.is_empty() {
             return;
         }
+        // Track contention for the linger gate: multi-request groups reset
+        // the solo streak (linger stays on); solo groups extend it until
+        // the linger disables itself for sequential writers.
+        if built.len() <= 1 {
+            let streak = self.solo_streak.load(Ordering::Relaxed);
+            self.solo_streak
+                .store(streak.saturating_add(1), Ordering::Relaxed);
+        } else {
+            self.solo_streak.store(0, Ordering::Relaxed);
+        }
         // Phase 2: one backend unit for the whole group.
         let mut inputs = Vec::with_capacity(built.len());
         let mut leases = Vec::with_capacity(built.len());
@@ -1481,6 +1503,37 @@ mod eval_tests {
         // 2ms EMA (fast backend) -> sub-millisecond -> no linger.
         svc.commit_ema_us.store(2_000, Ordering::SeqCst);
         assert!(svc.linger_delay().is_zero());
+        // High EMA but a long solo streak -> gated off for sequential writers.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        svc.solo_streak.store(4, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
+        // ...until contention resets the streak.
+        svc.solo_streak.store(0, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
+    }
+
+    /// Group sizes drive the solo streak: multi-request groups reset it,
+    /// solo groups extend it.
+    #[tokio::test]
+    async fn group_sizes_drive_solo_streak() {
+        let svc = service().await;
+        let guard = || svc.writes.clone().lock_owned();
+        let one = || async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (PendingRpc::Put(put_req(b"s", b"v"), tx), rx)
+        };
+        // Solo group -> streak 1.
+        let (job, rx) = one().await;
+        svc.run_group(vec![job], guard().await).await;
+        rx.await.unwrap().unwrap();
+        assert_eq!(svc.solo_streak.load(Ordering::SeqCst), 1);
+        // Two-request group -> streak resets.
+        let (job1, rx1) = one().await;
+        let (job2, rx2) = one().await;
+        svc.run_group(vec![job1, job2], guard().await).await;
+        rx1.await.unwrap().unwrap();
+        rx2.await.unwrap().unwrap();
+        assert_eq!(svc.solo_streak.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
