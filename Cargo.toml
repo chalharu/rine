@@ -28,7 +28,7 @@ oracledb = "=26.0.0-beta.6"
 prometheus = { version = "=0.14.0" }
 prost = "=0.14.6"
 protoc-bin-vendored = "=3.3.0"
-rcgen = "=0.14.10"
+rcgen = "=0.14.11"
 rine-etcd = { path = "crates/rine-etcd" }
 rine-store-conformance = { path = "crates/rine-store-conformance" }
 rine-store-executor = { path = "crates/rine-store-executor" }
