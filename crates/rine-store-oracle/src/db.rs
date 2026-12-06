@@ -549,6 +549,52 @@ BEGIN
     END IF;
 END;";
 
+// Tombstone twin of [`COMMIT_PUT`]: same lock, same head/predecessor
+// lookup, same expected-revision validation, but the event row is a
+// tombstone (`deleted = 1`, zeroed create revision, no lease, version 0,
+// NULL value) and no value bind is needed.
+const COMMIT_DEL: &str = r"
+DECLARE
+    k rine.name%TYPE := :key;
+    expected NUMBER := :expected;
+    head_id NUMBER := 1;
+    head_rev NUMBER := 1;
+    prev_id NUMBER := 0;
+    live_rev NUMBER;
+BEGIN
+    LOCK TABLE rine IN EXCLUSIVE MODE;
+    BEGIN
+        SELECT id, created INTO head_id, head_rev
+        FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        head_id := 1;
+        head_rev := 1;
+    END;
+    BEGIN
+        SELECT id, CASE WHEN deleted = 0 THEN created END
+        INTO prev_id, live_rev
+        FROM rine WHERE name = k ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        prev_id := 0;
+        live_rev := NULL;
+    END;
+    IF NVL(live_rev, -1) != NVL(expected, -1) THEN
+        ROLLBACK;
+        :fresh := 0;
+    ELSE
+        head_id := GREATEST(head_id, 1) + 1;
+        head_rev := GREATEST(head_rev, 1) + 1;
+        IF live_rev IS NOT NULL THEN
+            UPDATE rine SET deleted = head_id WHERE id = prev_id AND deleted = 0;
+        END IF;
+        INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision,
+                          lease, version, value)
+        VALUES (head_id, k, head_rev, 1, 0, prev_id, 0, 0, NULL);
+        :fresh := head_rev;
+        COMMIT WRITE IMMEDIATE WAIT;
+    END IF;
+END;";
+
 #[async_trait]
 impl SqlExecutor for OracleDb {
     async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
@@ -579,6 +625,29 @@ impl SqlExecutor for OracleDb {
                             &oracledb::DB_TYPE_NUMBER,
                         ],
                     )
+                    .and_then(|mut result| result.out_bind_data().get::<i64>(0));
+                if result.is_err() {
+                    conn.rollback()?;
+                }
+                result
+            })
+            .await?;
+        if fresh == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(Some(fresh))
+    }
+
+    async fn try_commit_delete(&self, event: &Event) -> Result<Option<Revision>> {
+        if !event.deleted || event.kv.is_some() {
+            return Ok(None);
+        }
+        let key = String::from_utf8_lossy(&event.key).into_owned();
+        let expected = event.prev_kv.as_ref().map(|kv| kv.mod_revision);
+        let fresh = self
+            .run_blocking(move |conn, _| {
+                let result = conn
+                    .execute(COMMIT_DEL, &[&key, &expected, &oracledb::DB_TYPE_NUMBER])
                     .and_then(|mut result| result.out_bind_data().get::<i64>(0));
                 if result.is_err() {
                     conn.rollback()?;

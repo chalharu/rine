@@ -63,8 +63,20 @@ impl Row {
 pub trait SqlExecutor: Send + Sync {
     /// Optional durable single-Put path. Defaults to `None` (unsupported):
     /// an implementation must validate the predecessor under the same
-    /// cross-node lock used by normal commits.
+    /// cross-node lock used by normal commits. A stale predecessor
+    /// (live revision moved since the caller fetched it) is a
+    /// [`crate::error::Error::Conflict`], exactly like the guarded path's
+    /// unique-index backstop.
     async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
+        Ok(None)
+    }
+
+    /// Optional durable single-delete path, mirroring
+    /// [`try_commit_put`](Self::try_commit_put): one commit unit that
+    /// validates the predecessor, marks the live row deleted, and appends
+    /// the tombstone. Defaults to `None` (unsupported); the guarded path
+    /// covers deletes then.
+    async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
         Ok(None)
     }
 

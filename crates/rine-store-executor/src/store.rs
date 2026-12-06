@@ -562,21 +562,25 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         out
     }
 
-    /// Previous solo-commit behavior, unchanged: the single-Put fast path
-    /// first, otherwise validation plus writes in one commit unit.
+    /// Previous solo-commit behavior, unchanged: the single-event fast paths
+    /// first (Put, then Delete), otherwise validation plus writes in one
+    /// commit unit.
     async fn commit_solo(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
         // The guarded path rides the same unit helper as the lease
         // read-modify-write cycles; publication follows the commit.
-        // (The helper takes the write lock itself, so the fast path below
-        // holds it directly instead of nesting the same mutex.)
+        // (The helper takes the write lock itself, so the fast paths below
+        // hold it directly instead of nesting the same mutex.)
         let guard = self.writes.clone().lock_owned().await;
         if let [event] = events.as_slice()
-            && !event.deleted
             && reads.ranges.is_empty()
             && reads.points.iter().all(|(key, revision)| {
                 *key == event.key && *revision == event.prev_kv.as_ref().map(|kv| kv.mod_revision)
             })
-            && let Some(fresh) = self.exec.try_commit_put(event).await?
+            && let Some(fresh) = if event.deleted {
+                self.exec.try_commit_delete(event).await?
+            } else {
+                self.exec.try_commit_put(event).await?
+            }
         {
             let _ = self.tx.send(vec![rebase(event.clone(), fresh)]);
             return Ok(fresh);

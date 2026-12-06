@@ -1047,6 +1047,17 @@ impl KvService {
             }
             PendingRpc::Txn(req, respond) => {
                 let mut batch = self.batch().await;
+                // Solo transaction: batch its point-key predecessor reads in
+                // one concurrent round instead of one backend round trip per
+                // op. A group build already prefetched above, so it reuses
+                // that map instead of reading twice.
+                let owned;
+                let pre = if pre.is_empty() {
+                    owned = self.prefetch_txn(&req).await;
+                    &owned
+                } else {
+                    pre
+                };
                 match self.do_txn(&req, 0, &mut batch, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Txn {
                         req,
@@ -1068,9 +1079,12 @@ impl KvService {
     const MAX_GROUP: usize = 128;
 
     /// Concurrently read the live predecessors of point keys the group is
-    /// likely to touch (top-level puts, single-key deletes, point compares).
-    /// One round trip wall-time instead of one per build; misses and
-    /// failures simply fall back to per-build reads.
+    /// likely to touch: top-level puts, single-key deletes, point gets, and
+    /// every point key under a transaction (compares plus all put/delete/get
+    /// keys in both branches, recursively). One round trip wall-time instead
+    /// of one per build; misses and failures simply fall back to per-build
+    /// reads. Range operations stay on the per-build path: they need
+    /// limit/order handling the point cache cannot serve.
     async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
         let mut keys = Vec::new();
         for job in jobs {
@@ -1079,24 +1093,66 @@ impl KvService {
                 PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
                     keys.push(Bytes::copy_from_slice(&req.key));
                 }
-                PendingRpc::Txn(req, _) => {
-                    for c in &req.compare {
-                        if c.range_end.is_empty() {
-                            keys.push(Bytes::copy_from_slice(&c.key));
-                        }
-                    }
-                }
+                PendingRpc::Txn(req, _) => Self::txn_point_keys(req, &mut keys),
                 _ => {}
             }
         }
-        keys.sort();
-        keys.dedup();
-        let mut out = HashMap::with_capacity(keys.len());
-        if keys.is_empty() {
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Point keys a transaction may read: point compares plus every point
+    /// put, single-key delete, and point get in both branches (nested
+    /// transactions included).
+    fn txn_point_keys(req: &TxnRequest, out: &mut Vec<Bytes>) {
+        for c in &req.compare {
+            if c.range_end.is_empty() {
+                out.push(Bytes::copy_from_slice(&c.key));
+            }
+        }
+        for op in req.success.iter().chain(&req.failure) {
+            Self::op_point_keys(op, out);
+        }
+    }
+
+    /// Point keys one transaction operation may read, if any.
+    fn op_point_keys(op: &RequestOp, out: &mut Vec<Bytes>) {
+        use crate::etcdserverpb::request_op::Request;
+        match op.request.as_ref() {
+            Some(Request::RequestPut(p)) => out.push(Bytes::copy_from_slice(&p.key)),
+            Some(Request::RequestDeleteRange(d)) if d.range_end.is_empty() => {
+                out.push(Bytes::copy_from_slice(&d.key));
+            }
+            Some(Request::RequestRange(r)) if r.range_end.is_empty() && r.revision <= 0 => {
+                out.push(Bytes::copy_from_slice(&r.key));
+            }
+            Some(Request::RequestTxn(t)) => Self::txn_point_keys(t, out),
+            _ => {}
+        }
+    }
+
+    /// One transaction's point-key predecessors in a single concurrent round.
+    /// Used for solo transactions, whose builds otherwise read one key per
+    /// backend round trip; group builds already prefetched above.
+    async fn prefetch_txn(&self, req: &TxnRequest) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut keys = Vec::new();
+        Self::txn_point_keys(req, &mut keys);
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Concurrently read the live predecessors of `keys` (deduped). Pooled
+    /// backends serve these in parallel; single-connection ones serialize
+    /// them, degenerating to the sequential cost. Either way a miss or a
+    /// failure simply falls back to the per-build read.
+    async fn prefetch_keys(&self, keys: &[Bytes]) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut sorted: Vec<Bytes> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let mut out = HashMap::with_capacity(sorted.len());
+        if sorted.is_empty() {
             return out;
         }
         let mut set = tokio::task::JoinSet::new();
-        for key in keys {
+        for key in sorted {
             let backend = self.backend.clone();
             set.spawn(async move {
                 let res = backend.list(&key, None, ListOptions::default()).await;
@@ -1591,6 +1647,80 @@ mod tests {
         batch.record_range(b"r", None, &ListOptions::default(), &[], 0);
         batch.record_range(b"r", None, &ListOptions::default(), &[], 0);
         assert_eq!(batch.reads.ranges.len(), 2);
+    }
+
+    #[test]
+    fn txn_point_keys_collects_points_recursively() {
+        use crate::etcdserverpb::{
+            Compare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
+            request_op::Request,
+        };
+        let op = |request: Request| RequestOp {
+            request: Some(request),
+        };
+        let req = TxnRequest {
+            compare: vec![
+                Compare {
+                    key: b"cmp-point".to_vec(),
+                    ..Default::default()
+                },
+                Compare {
+                    key: b"cmp-range".to_vec(),
+                    range_end: b"cmp-range0".to_vec(),
+                    ..Default::default()
+                },
+            ],
+            success: vec![
+                op(Request::RequestPut(PutRequest {
+                    key: b"put".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-range".to_vec(),
+                    range_end: vec![0],
+                    ..Default::default()
+                })),
+                op(Request::RequestRange(RangeRequest {
+                    key: b"get-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestTxn(TxnRequest {
+                    compare: vec![Compare {
+                        key: b"nested-cmp".to_vec(),
+                        ..Default::default()
+                    }],
+                    success: vec![op(Request::RequestPut(PutRequest {
+                        key: b"nested-put".to_vec(),
+                        ..Default::default()
+                    }))],
+                    ..Default::default()
+                })),
+            ],
+            failure: vec![op(Request::RequestRange(RangeRequest {
+                key: b"get-ranged".to_vec(),
+                range_end: b"z".to_vec(),
+                ..Default::default()
+            }))],
+        };
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&req, &mut keys);
+        let mut got: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                b"cmp-point".to_vec(),
+                b"del-point".to_vec(),
+                b"get-point".to_vec(),
+                b"nested-cmp".to_vec(),
+                b"nested-put".to_vec(),
+                b"put".to_vec(),
+            ]
+        );
     }
 
     #[test]
