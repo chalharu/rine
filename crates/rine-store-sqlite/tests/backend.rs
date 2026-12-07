@@ -7,8 +7,9 @@ use bytes::Bytes;
 use rine_etcd::backend::{Backend, Event, KeyValue, ListOptions, ReadSet};
 use rine_etcd::error::Error;
 use rine_store_conformance::{
-    commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud,
-    history_compact_events, kv_create, kv_delete, kv_get, kv_update, watch_stream,
+    commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud, delete_one_roundtrip,
+    history_compact_events, kv_create, kv_delete, kv_get, kv_update, put_one_roundtrip,
+    watch_stream,
 };
 use rine_store_executor::SqlExecutor;
 use rine_store_sqlite::{SqliteBackend, SqliteDb};
@@ -126,6 +127,16 @@ async fn sqlite_live_range_counts_only_visible_rows_before_limiting() {
         .unwrap();
     assert!(rows.is_empty());
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn conformance_put_one_roundtrip() {
+    put_one_roundtrip(&backend().await, "o").await;
+}
+
+#[tokio::test]
+async fn conformance_delete_one_roundtrip() {
+    delete_one_roundtrip(&backend().await, "o").await;
 }
 
 #[tokio::test]

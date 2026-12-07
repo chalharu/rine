@@ -409,6 +409,7 @@ impl Backend for MemoryBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{PutOneRequest, PutOneResponse};
 
     /// Test-only single-key writes over `commit`.
     pub(super) async fn put(b: &MemoryBackend, key: &[u8], value: &[u8]) -> Revision {
@@ -507,6 +508,47 @@ mod tests {
             .await
             .unwrap();
         (cur, rows.into_iter().next())
+    }
+
+    #[tokio::test]
+    async fn default_put_one_and_delete_one_roundtrip() {
+        // Exercises the trait-default put_one/delete_one composition
+        // (list + commit + lease ops) that pooled backends override.
+        let b = MemoryBackend::new();
+        let key = Bytes::from_static(b"one");
+        let put = |value: &[u8], want_prev: bool| PutOneRequest {
+            key: key.clone(),
+            value: Bytes::copy_from_slice(value),
+            lease: 0,
+            ignore_value: false,
+            ignore_lease: false,
+            want_prev_kv: want_prev,
+        };
+        let r1: PutOneResponse = b.put_one(put(b"v1", true)).await.unwrap();
+        assert!(r1.prev_kv.is_none());
+        let r2 = b.put_one(put(b"v2", true)).await.unwrap();
+        assert_eq!(r2.prev_kv.unwrap().value, Bytes::from_static(b"v1"));
+        let (_, kv) = get(&b, b"one", 0).await;
+        assert_eq!(kv.unwrap().version, 2);
+        // Unknown lease and ignore-on-missing are rejected; last write wins.
+        let err = b
+            .put_one(PutOneRequest {
+                lease: 4242,
+                ..put(b"x", false)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LeaseNotFound(4242)));
+        let missing = b
+            .delete_one(Bytes::from_static(b"missing"), false)
+            .await
+            .unwrap();
+        assert!(!missing.deleted);
+        let del = b.delete_one(key.clone(), true).await.unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.prev_kv.unwrap().value, Bytes::from_static(b"v2"));
+        let (_, kv) = get(&b, b"one", 0).await;
+        assert!(kv.is_none());
     }
 
     #[tokio::test]

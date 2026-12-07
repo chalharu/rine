@@ -3,10 +3,12 @@
 //! Shape reproduces what `etcdctl make-mirror` sends: a first run of
 //! sequential unconditional puts (fresh keys), a second run overwriting the
 //! same keys (existing-key path), single-key deletes, and the batched
-//! equivalents (one multi-event commit, [`Backend::commit_batch`]).
+//! equivalents (one multi-event commit, [`Backend::commit_batch`]). The
+//! single-round-trip [`Backend::put_one`] / [`delete_one`] path is measured
+//! alongside the fetch-then-commit path it replaces for solo writes.
 //!
-//! The tests always assert functional equivalence (same final rows whether
-//! solo or batched) and log wall-clock measurements (`--nocapture` to see
+//! The tests always assert functional equivalence (same final rows whichever
+//! path commits them) and log wall-clock measurements (`--nocapture` to see
 //! them). Timing budgets are opt-in via `RINE_MIRROR_PERF_BUDGET_MS`: when
 //! set, the batched phases must finish within that many milliseconds,
 //! otherwise the timing is log-only so shared CI runners never flake.
@@ -15,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use rine_etcd::backend::{Backend, Event, KeyValue, ListOptions, ReadSet};
+use rine_etcd::backend::{Backend, Event, KeyValue, ListOptions, PutOneRequest, ReadSet};
 use rine_store_sqlite::{SqliteBackend, SqliteDb};
 
 const KEYS: usize = 500;
@@ -93,6 +95,28 @@ async fn mirror_delete(b: &SqliteBackend, key: &[u8]) {
     )
     .await
     .unwrap();
+}
+
+/// Single-round-trip unconditional put over [`Backend::put_one`]: the
+/// fetch-then-commit above folded into one commit unit.
+async fn mirror_put_one(b: &SqliteBackend, key: &[u8], value: Bytes) {
+    b.put_one(PutOneRequest {
+        key: Bytes::copy_from_slice(key),
+        value,
+        lease: 0,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv: false,
+    })
+    .await
+    .unwrap();
+}
+
+/// Single-round-trip unconditional delete over [`Backend::delete_one`].
+async fn mirror_delete_one(b: &SqliteBackend, key: &[u8]) {
+    b.delete_one(Bytes::copy_from_slice(key), false)
+        .await
+        .unwrap();
 }
 
 async fn expect_live(b: &SqliteBackend, key: &[u8], value: &[u8], version: i64) {
@@ -321,4 +345,65 @@ async fn mirror_batching_on_durable_file() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn mirror_single_roundtrip_put_and_delete() {
+    // Same three phases as `mirror_second_run_overwrites_and_deletes`, but
+    // through the single-round-trip put_one/delete_one path. Revisions,
+    // versions, and tombstones must chain exactly like the fetch-then-commit
+    // path, including mixing the two APIs on one key.
+    let ks = keys("mirror/one", KEYS);
+    let b = mem_backend().await;
+
+    let start = Instant::now();
+    for (i, k) in ks.iter().enumerate() {
+        mirror_put_one(&b, k, value_1k(i)).await;
+    }
+    let fresh = start.elapsed();
+    println!(
+        "put_one fresh: {KEYS} x 1KiB in {fresh:?} ({:?}/op)",
+        fresh / KEYS as u32
+    );
+    expect_live(&b, &ks[0], &value_1k(0), 1).await;
+
+    let start = Instant::now();
+    for (i, k) in ks.iter().enumerate() {
+        mirror_put_one(&b, k, value_1k(i + KEYS)).await;
+    }
+    let overwrite = start.elapsed();
+    println!(
+        "put_one overwrite: {KEYS} x 1KiB in {overwrite:?} ({:?}/op, ratio {:.2}x)",
+        overwrite / KEYS as u32,
+        overwrite.as_secs_f64() / fresh.as_secs_f64(),
+    );
+    expect_live(&b, &ks[0], &value_1k(KEYS), 2).await;
+
+    // Mix APIs on one key: commit-path update sees put_one's version chain.
+    let (_, rows, _) = b.list(&ks[1], None, ListOptions::default()).await.unwrap();
+    let prev = rows.into_iter().next().unwrap();
+    assert_eq!(prev.version, 2);
+    mirror_put(&b, &ks[1], value_1k(KEYS + 1)).await;
+    expect_live(&b, &ks[1], &value_1k(KEYS + 1), 3).await;
+    let (_, rows, _) = b.list(&ks[1], None, ListOptions::default()).await.unwrap();
+    assert_eq!(
+        rows.into_iter().next().unwrap().create_revision,
+        prev.create_revision
+    );
+
+    let start = Instant::now();
+    for k in &ks {
+        mirror_delete_one(&b, k).await;
+    }
+    let dels = start.elapsed();
+    println!(
+        "delete_one: {KEYS} in {dels:?} ({:?}/op)",
+        dels / KEYS as u32
+    );
+    let (_, rows, count) = b.list(&ks[0], None, ListOptions::default()).await.unwrap();
+    assert!(rows.is_empty() && count == 0);
+    // Deleting again is a no-op at the same revision.
+    let cur = b.current_revision().await;
+    mirror_delete_one(&b, &ks[0]).await;
+    assert_eq!(b.current_revision().await, cur);
 }

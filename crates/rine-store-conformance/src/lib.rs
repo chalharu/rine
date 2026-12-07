@@ -11,7 +11,7 @@
 
 use bytes::Bytes;
 use rine_etcd::{
-    backend::{Backend, Event, KeyValue, LeaseId, ListOptions, ReadSet, Revision},
+    backend::{Backend, Event, KeyValue, LeaseId, ListOptions, PutOneRequest, ReadSet, Revision},
     error::{Error, Result},
 };
 
@@ -244,4 +244,230 @@ pub async fn commit_duplicate_events_conflict_atomically<B: Backend>(b: &B, ns: 
         watch.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
+}
+
+/// Unconditional single-key put over [`Backend::put_one`]: fresh create,
+/// overwrite (with and without the predecessor echo), ignore-flag
+/// resolution against a live key, their rejection on a missing key, unknown
+/// leases, and last-writer-wins (no read set, no conflicts).
+pub async fn put_one_roundtrip<B: Backend>(b: &B, ns: &str) {
+    let k = key(ns, "one");
+    let put = |value: &[u8], want_prev_kv: bool| PutOneRequest {
+        key: k.clone(),
+        value: Bytes::copy_from_slice(value),
+        lease: 0,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv,
+    };
+
+    // Fresh create: version 1, no predecessor echoed.
+    let r1 = b.put_one(put(b"v1", true)).await.unwrap();
+    assert!(r1.prev_kv.is_none());
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!(
+        (kv.value, kv.version, kv.mod_revision),
+        (val("v1"), 1, r1.revision)
+    );
+
+    // Overwrite echoes the predecessor when asked, stays silent otherwise.
+    let r2 = b.put_one(put(b"v2", true)).await.unwrap();
+    assert_eq!(r2.prev_kv.unwrap().value, val("v1"));
+    let r3 = b.put_one(put(b"v3", false)).await.unwrap();
+    assert!(r3.prev_kv.is_none());
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!(kv.value, val("v3"));
+    assert_eq!(kv.version, 3);
+    assert_eq!(kv.create_revision, r1.revision);
+
+    // ignore_value keeps the stored value while bumping the version.
+    let r4 = b
+        .put_one(PutOneRequest {
+            ignore_value: true,
+            ..put(b"ignored", false)
+        })
+        .await
+        .unwrap();
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!(
+        (kv.value, kv.version, kv.mod_revision),
+        (val("v3"), 4, r4.revision)
+    );
+
+    // ignore_* on a missing key is invalid (nothing to keep), as is an
+    // unknown lease.
+    let missing = key(ns, "missing-one");
+    let err = b
+        .put_one(PutOneRequest {
+            key: missing.clone(),
+            value: val("x"),
+            lease: 0,
+            ignore_value: true,
+            ignore_lease: false,
+            want_prev_kv: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    let err = b
+        .put_one(PutOneRequest {
+            key: missing,
+            value: val("x"),
+            lease: 999_199,
+            ignore_value: false,
+            ignore_lease: false,
+            want_prev_kv: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseNotFound(999_199)), "got {err:?}");
+
+    // Leased puts attach, rewrites move the attachment.
+    let lease = b.lease_grant(60, 0, 1_700_000_000_000).await.unwrap();
+    let lease2 = b.lease_grant(60, 0, 1_700_000_000_000).await.unwrap();
+    let lk = key(ns, "leased-one");
+    b.put_one(PutOneRequest {
+        key: lk.clone(),
+        value: val("l1"),
+        lease,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv: false,
+    })
+    .await
+    .unwrap();
+    assert!(
+        b.lease_lookup(lease)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&lk.to_vec())
+    );
+    b.put_one(PutOneRequest {
+        key: lk.clone(),
+        value: val("l2"),
+        lease: lease2,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv: false,
+    })
+    .await
+    .unwrap();
+    assert!(
+        !b.lease_lookup(lease)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&lk.to_vec())
+    );
+    assert!(
+        b.lease_lookup(lease2)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&lk.to_vec())
+    );
+    // ignore_lease keeps the previous attachment.
+    b.put_one(PutOneRequest {
+        key: lk.clone(),
+        value: val("l3"),
+        lease: 0,
+        ignore_value: false,
+        ignore_lease: true,
+        want_prev_kv: false,
+    })
+    .await
+    .unwrap();
+    let (_, kv) = kv_get(b, &lk, 0).await.unwrap();
+    assert_eq!(kv.unwrap().lease, lease2);
+    assert!(
+        b.lease_lookup(lease2)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&lk.to_vec())
+    );
+}
+
+/// Single-key delete over [`Backend::delete_one`]: missing keys no-op
+/// (reporting the current revision, storing nothing), live keys tombstone
+/// with an optional predecessor echo, and deletes detach the lease.
+pub async fn delete_one_roundtrip<B: Backend>(b: &B, ns: &str) {
+    let k = key(ns, "del-one");
+    let before = b.current_revision().await;
+
+    // Missing key: no-op, current revision, nothing stored or published.
+    let mut watch = b.subscribe();
+    let res = b.delete_one(k.clone(), true).await.unwrap();
+    assert!(!res.deleted);
+    assert!(res.prev_kv.is_none());
+    assert_eq!(res.revision, before);
+    assert!(matches!(
+        watch.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Live key: tombstone, predecessor echo on request, lease detached.
+    let lease = b.lease_grant(60, 0, 1_700_000_000_100).await.unwrap();
+    let created = b
+        .put_one(PutOneRequest {
+            key: k.clone(),
+            value: val("gone"),
+            lease,
+            ignore_value: false,
+            ignore_lease: false,
+            want_prev_kv: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        b.lease_lookup(lease)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&k.to_vec())
+    );
+    let res = b.delete_one(k.clone(), true).await.unwrap();
+    assert!(res.deleted);
+    assert_eq!(res.prev_kv.unwrap().value, val("gone"));
+    assert!(kv_get(b, &k, 0).await.unwrap().1.is_none());
+    assert!(
+        !b.lease_lookup(lease)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .contains(&k.to_vec())
+    );
+    // A second delete is a no-op on the tombstone: same outcome shape as a
+    // missing key, no new revision.
+    let second = b.delete_one(k.clone(), false).await.unwrap();
+    assert!(!second.deleted);
+    assert!(second.prev_kv.is_none());
+    assert_eq!(second.revision, res.revision);
+    // Re-create after delete starts over at version 1 with a fresh create
+    // revision, chaining across the put_one/delete_one APIs.
+    let r = b
+        .put_one(PutOneRequest {
+            key: k.clone(),
+            value: val("back"),
+            lease: 0,
+            ignore_value: false,
+            ignore_lease: false,
+            want_prev_kv: false,
+        })
+        .await
+        .unwrap();
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!((kv.version, kv.create_revision), (1, r.revision));
+    assert!(created.revision < r.revision);
 }
