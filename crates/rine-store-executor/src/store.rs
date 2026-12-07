@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rine_etcd::{
     backend::{
-        BROADCAST_CAP, Backend, Event, KeyValue, LeaseId, LeaseState, ListOptions, ObservedRange,
-        ReadSet, Revision, in_range,
+        BROADCAST_CAP, Backend, DeleteOneResponse, Event, KeyValue, LeaseId, LeaseState,
+        ListOptions, ObservedRange, PutOneRequest, PutOneResponse, ReadSet, Revision, in_range,
     },
     error::{Error, Result},
 };
@@ -19,7 +19,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
 use crate::{
     dialect::Dialect,
-    executor::{Row, SqlExecutor, SqlValue},
+    executor::{
+        PutOneIntent, Row, SqlExecutor, SqlValue, decode_lease_keys, encode_lease_keys, kv_from_row,
+    },
 };
 
 /// MVCC event log over the `rine` table.
@@ -154,7 +156,7 @@ enum GroupStep {
 /// larger batches run the same statement once per chunk and merge).
 const COMMIT_NAMES_PER_QUERY: usize = 1000;
 
-impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
+impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
     pub fn new(exec: Arc<E>) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         Self {
@@ -395,7 +397,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
                 .ok_or_else(|| Error::Backend("missing range result".into()))?;
             kvs.reserve(rows.len());
             for r in &rows {
-                kvs.push(row_to_kv(r)?);
+                kvs.push(kv_from_row(r)?);
             }
         }
         let total = if has_count {
@@ -429,7 +431,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let rows = self.exec.query_all(&sql, params).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            out.push(row_to_kv(r)?);
+            out.push(kv_from_row(r)?);
         }
         let count = out.len() as i64;
         if opts.count_only {
@@ -560,6 +562,92 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             });
         }
         out
+    }
+
+    /// Unconditional single-key put in one commit unit: the executor folds
+    /// predecessor resolution, validation, and the write into one unit, so
+    /// this costs one backend round trip instead of fetch-then-commit. Runs
+    /// detached (see [`Backend::put_one`]) and never conflicts. Lease
+    /// attach/detach rides separate units afterwards, exactly like the
+    /// guarded path's post-commit lease step; watchers receive the committed
+    /// event, with the predecessor value fetched only when a response or
+    /// watcher may need it.
+    async fn put_one_inner(&self, req: PutOneRequest) -> Result<PutOneResponse> {
+        let out = {
+            let _guard = self.writes.clone().lock_owned().await;
+            self.exec
+                .put_one(PutOneIntent {
+                    key: req.key.clone(),
+                    value: Some(req.value.clone()),
+                    deleted: false,
+                    lease: req.lease,
+                    ignore_value: req.ignore_value,
+                    ignore_lease: req.ignore_lease,
+                    want_prev: req.want_prev_kv,
+                    need_prev_value: req.want_prev_kv || self.tx.receiver_count() > 0,
+                })
+                .await?
+        };
+        // The guard is released before the lease units below: they take the
+        // write lock themselves, and the race with a concurrent lease
+        // revoke resolves exactly like today's apply_lease_vec (a missing
+        // attach is silently skipped).
+        if out.old_lease != 0 {
+            self.lease_detach(out.old_lease, &req.key).await?;
+        }
+        let new_lease = out.kv.as_ref().map_or(0, |kv| kv.lease);
+        if new_lease != 0 {
+            let _ = self.lease_attach(new_lease, req.key.to_vec()).await?;
+        }
+        let _ = self.tx.send(vec![Event {
+            revision: out.revision,
+            key: req.key.clone(),
+            deleted: false,
+            kv: out.kv.clone(),
+            prev_kv: out.prev_kv.clone(),
+        }]);
+        Ok(PutOneResponse {
+            revision: out.revision,
+            prev_kv: if req.want_prev_kv { out.prev_kv } else { None },
+        })
+    }
+
+    /// Unconditional single-key delete in one commit unit, mirroring
+    /// [`put_one_inner`](Self::put_one_inner). A missing key reports the
+    /// current revision with `deleted: false` and stores nothing.
+    async fn delete_one_inner(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
+        let out = {
+            let _guard = self.writes.clone().lock_owned().await;
+            self.exec
+                .put_one(PutOneIntent {
+                    key: key.clone(),
+                    value: None,
+                    deleted: true,
+                    lease: 0,
+                    ignore_value: false,
+                    ignore_lease: false,
+                    want_prev: want_prev_kv,
+                    need_prev_value: want_prev_kv || self.tx.receiver_count() > 0,
+                })
+                .await?
+        };
+        if out.old_lease != 0 {
+            self.lease_detach(out.old_lease, &key).await?;
+        }
+        if out.prev_existed {
+            let _ = self.tx.send(vec![Event {
+                revision: out.revision,
+                key: key.clone(),
+                deleted: true,
+                kv: None,
+                prev_kv: out.prev_kv.clone(),
+            }]);
+        }
+        Ok(DeleteOneResponse {
+            revision: out.revision,
+            deleted: out.prev_existed,
+            prev_kv: if want_prev_kv { out.prev_kv } else { None },
+        })
     }
 
     /// Previous solo-commit behavior, unchanged: the single-event fast paths
@@ -958,17 +1046,6 @@ fn key_str(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
 
-fn row_to_kv(row: &Row) -> Result<KeyValue> {
-    Ok(KeyValue {
-        key: Bytes::from(row.get_str(1)?.into_bytes()),
-        value: Bytes::from(row.get_bytes(8)?),
-        create_revision: row.get_int(4)?,
-        mod_revision: row.get_int(2)?,
-        version: row.get_int(7)?,
-        lease: row.get_int(6)?,
-    })
-}
-
 fn row_to_lease(row: &Row) -> Result<LeaseState> {
     let raw_expiry = row.get_int(1)?;
     Ok(LeaseState {
@@ -979,34 +1056,6 @@ fn row_to_lease(row: &Row) -> Result<LeaseState> {
     })
 }
 
-/// Length-prefixed key names (`u32 BE length` + bytes, concatenated):
-/// one BLOB column holds the attached set on both dialects.
-fn encode_lease_keys(keys: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for key in keys {
-        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
-        out.extend_from_slice(key);
-    }
-    out
-}
-
-fn decode_lease_keys(mut blob: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut keys = Vec::new();
-    while !blob.is_empty() {
-        if blob.len() < 4 {
-            return Err(Error::Backend("truncated lease keys".into()));
-        }
-        let len = u32::from_be_bytes(blob[..4].try_into().expect("sliced to 4")) as usize;
-        blob = &blob[4..];
-        if blob.len() < len {
-            return Err(Error::Backend("truncated lease keys".into()));
-        }
-        keys.push(blob[..len].to_vec());
-        blob = &blob[len..];
-    }
-    Ok(keys)
-}
-
 fn row_to_event(row: &Row) -> Result<Event> {
     // Only 1 is a tombstone; larger values link to the superseding row.
     let deleted = row.get_int(3)? == 1;
@@ -1015,7 +1064,11 @@ fn row_to_event(row: &Row) -> Result<Event> {
         revision: row.get_int(2)?,
         key,
         deleted,
-        kv: if deleted { None } else { Some(row_to_kv(row)?) },
+        kv: if deleted {
+            None
+        } else {
+            Some(kv_from_row(row)?)
+        },
         prev_kv: None,
     })
 }
@@ -1051,6 +1104,23 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         tokio::spawn(async move { this.commit_batch_inner(batches).await })
             .await
             .unwrap_or_default()
+    }
+
+    async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
+        // Same detachment as `commit`: the single unit below runs to
+        // completion even if the caller drops this future, so `put_one`
+        // stays cancel-safe.
+        let this = self.clone();
+        tokio::spawn(async move { this.put_one_inner(req).await })
+            .await
+            .map_err(|error| Error::Backend(error.into()))?
+    }
+
+    async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
+        let this = self.clone();
+        tokio::spawn(async move { this.delete_one_inner(key, want_prev_kv).await })
+            .await
+            .map_err(|error| Error::Backend(error.into()))?
     }
 
     async fn list(
@@ -1178,7 +1248,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
                 && let Some(prev) = prev_map.get(&parent)
                 && prev.get_int(3)? != 1
             {
-                ev.prev_kv = Some(row_to_kv(prev)?);
+                ev.prev_kv = Some(kv_from_row(prev)?);
             }
             out.push(ev);
         }
@@ -1306,6 +1376,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::PutOneOutcome;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Minimal dialect: only the schema path is real.
@@ -1402,6 +1473,9 @@ mod tests {
     impl SqlExecutor for RacyExec {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
             Ok(self.fast.then_some(7))
+        }
+        async fn put_one(&self, _req: PutOneIntent) -> Result<PutOneOutcome> {
+            Err(Error::Backend("put_one unsupported".into()))
         }
         async fn execute(&self, sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
             self.ddl_calls.fetch_add(1, Ordering::SeqCst);
@@ -1660,6 +1734,9 @@ mod tests {
 
     #[async_trait]
     impl SqlExecutor for GroupingExec {
+        async fn put_one(&self, _req: PutOneIntent) -> Result<PutOneOutcome> {
+            Err(Error::Backend("put_one unsupported".into()))
+        }
         async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
             Ok(1)
         }

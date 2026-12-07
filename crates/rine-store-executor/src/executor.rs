@@ -1,10 +1,42 @@
 //! SQL execution abstraction for one database session.
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use rine_etcd::{
-    backend::{Event, Revision},
+    backend::{Event, KeyValue, Revision},
     error::{Error, Result},
 };
+
+/// Length-prefixed key names (`u32 BE length` + bytes, concatenated):
+/// one BLOB column holds the attached set on both dialects. Shared by the
+/// executor backends (lease attach/detach inside commit units included).
+pub fn encode_lease_keys(keys: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for key in keys {
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+    }
+    out
+}
+
+/// Decode [`encode_lease_keys`]. A truncated blob is a backend error, never
+/// silently accepted.
+pub fn decode_lease_keys(mut blob: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    while !blob.is_empty() {
+        if blob.len() < 4 {
+            return Err(Error::Backend("truncated lease keys".into()));
+        }
+        let len = u32::from_be_bytes(blob[..4].try_into().expect("sliced to 4")) as usize;
+        blob = &blob[4..];
+        if blob.len() < len {
+            return Err(Error::Backend("truncated lease keys".into()));
+        }
+        keys.push(blob[..len].to_vec());
+        blob = &blob[len..];
+    }
+    Ok(keys)
+}
 
 /// Bound parameter values. Oracle NUMBER maps to `Int`, VARCHAR2 to `Str`,
 /// BLOB/RAW to `Bytes`.
@@ -14,6 +46,37 @@ pub enum SqlValue {
     Str(String),
     Bytes(Vec<u8>),
     Null,
+}
+
+/// Unconditional single-key write for [`SqlExecutor::put_one`]: puts carry
+/// `Some(value)`, deletes carry `None` with `deleted` set. The lease and
+/// ignore flags resolve against the in-unit predecessor; `need_prev_value`
+/// asks for the full predecessor row (response `--prev-kv` or live watchers
+/// needing `PrevKv`).
+#[derive(Debug, Clone)]
+pub struct PutOneIntent {
+    pub key: Bytes,
+    pub value: Option<Bytes>,
+    pub deleted: bool,
+    pub lease: i64,
+    pub ignore_value: bool,
+    pub ignore_lease: bool,
+    pub want_prev: bool,
+    pub need_prev_value: bool,
+}
+
+/// Outcome of [`SqlExecutor::put_one`]: the assigned revision (or the
+/// current one for a missing-key delete no-op), the full predecessor when it
+/// existed and its value was requested, whether it existed, its lease (for
+/// detach bookkeeping even when the value was not fetched), and the new row
+/// state (absent for tombstones).
+#[derive(Debug, Clone)]
+pub struct PutOneOutcome {
+    pub revision: Revision,
+    pub prev_kv: Option<KeyValue>,
+    pub prev_existed: bool,
+    pub old_lease: i64,
+    pub kv: Option<KeyValue>,
 }
 
 /// A result row: positional column values in SELECT order.
@@ -59,6 +122,21 @@ impl Row {
     }
 }
 
+/// Shared column mapping for the `rine` row layout (id, name, created,
+/// deleted, create_revision, prev_revision, lease, version, value): used by
+/// backends converting predecessor/event rows without duplicating the
+/// layout. Only live rows (deleted = 0) convert; tombstones carry no `kv`.
+pub fn kv_from_row(row: &Row) -> Result<KeyValue> {
+    Ok(KeyValue {
+        key: Bytes::from(row.get_str(1)?.into_bytes()),
+        value: Bytes::from(row.get_bytes(8)?),
+        create_revision: row.get_int(4)?,
+        mod_revision: row.get_int(2)?,
+        version: row.get_int(7)?,
+        lease: row.get_int(6)?,
+    })
+}
+
 #[async_trait]
 pub trait SqlExecutor: Send + Sync {
     /// Optional durable single-Put path. Defaults to `None` (unsupported):
@@ -79,6 +157,18 @@ pub trait SqlExecutor: Send + Sync {
     async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
         Ok(None)
     }
+
+    /// Durable unconditional single-key write in one commit unit: predecessor
+    /// lookup, ignore-flag resolution, lease existence check, link stamp, and
+    /// event row all resolve inside the unit. Backs
+    /// [`Backend::put_one`](rine_etcd::backend::Backend::put_one) /
+    /// [`delete_one`](rine_etcd::backend::Backend::delete_one) for SQL
+    /// backends (one `BEGIN..COMMIT`, one fsync). Lease attach/detach rides
+    /// separate units in the caller, like the guarded path. Deletes of
+    /// missing keys are no-ops reporting the current revision. Unconditional
+    /// writes never conflict: they link onto the latest state under the
+    /// unit's lock.
+    async fn put_one(&self, req: PutOneIntent) -> Result<PutOneOutcome>;
 
     /// Run INSERT/UPDATE/DELETE/MERGE. Returns affected rows.
     async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64>;
