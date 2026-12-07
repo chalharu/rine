@@ -10,6 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -17,8 +18,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::{
     backend::{
-        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, ReadSet,
-        Revision, header, in_range,
+        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, PutOneRequest,
+        ReadSet, Revision, header, in_range,
     },
     error::{Error, status_err},
     etcdserverpb::{
@@ -1167,21 +1168,118 @@ impl KvService {
         out
     }
 
-    /// Build the drained group sequentially, commit it in one backend unit,
-    /// and finish each request. Holds the commit lock throughout, so the
-    /// group is equivalent to the same RPCs run one after another.
+    /// Drain the group: solo unary Put / single-key DeleteRange commits in
+    /// one backend round trip each ([`Backend::put_one`] /
+    /// [`delete_one`](Backend::delete_one)) — but only while recent groups
+    /// show no contention at all (the same signal that disables the grouping
+    /// linger). Under contention every request batches as before, so joining
+    /// a group is never traded for a solo fast write; a sequential writer
+    /// skips the fetch it could never batch anyway. Holds the commit lock
+    /// throughout, so the group is equivalent to the same RPCs run one
+    /// after another.
     ///
-    /// After building everything queued, re-drains: requests that arrived
-    /// while builds ran join the same group instead of starting their own
-    /// unit. An idle write still commits alone with no added wait.
+    /// After each solo fast write, re-drains: requests that arrived while
+    /// it ran join the next round instead of starting their own unit — the
+    /// same coalescing the build path provides, without the extra fetch.
+    /// An idle write still commits alone with no added wait.
     async fn run_group(&self, jobs: Vec<PendingRpc>, _guard: OwnedMutexGuard<()>) {
-        let built = self.build_group_jobs(jobs).await;
-        if built.is_empty() {
+        let mut queued: VecDeque<PendingRpc> = jobs.into();
+        loop {
+            if queued.len() == 1
+                && self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE
+                && Self::fast_one_eligible(&queued[0])
+            {
+                let job = queued.pop_front().expect("length checked above");
+                self.finish_fast_one(job).await;
+                let more: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+                if more.is_empty() {
+                    return;
+                }
+                queued = more.into();
+                continue;
+            }
+            let built = self.build_group_jobs(queued.into_iter().collect()).await;
+            if built.is_empty() {
+                return;
+            }
+            self.track_contention(built.len());
+            let (results, leases, elapsed) = self.commit_built(built).await;
+            self.finish_built(results, leases, elapsed).await;
             return;
         }
-        self.track_contention(built.len());
-        let (results, leases, elapsed) = self.commit_built(built).await;
-        self.finish_built(results, leases, elapsed).await;
+    }
+
+    /// Whether a queued RPC can take the solo fast lane: unary Put
+    /// (all options resolve in-unit) and single-key DeleteRange. Empty keys
+    /// stay on the normal path so the missing-key `InvalidArgument` surfaces
+    /// exactly as before; Txn and range deletes keep the build-then-commit
+    /// path (compare/branch semantics, multi-key atomicity, range overlay).
+    fn fast_one_eligible(job: &PendingRpc) -> bool {
+        match job {
+            PendingRpc::Put(req, _) => !req.key.is_empty(),
+            PendingRpc::Delete(req, _) => !req.key.is_empty() && req.range_end.is_empty(),
+            PendingRpc::Txn(..) => false,
+        }
+    }
+
+    /// Commit one fast-lane request and answer it: the backend folds
+    /// predecessor fetch and write into one round trip, so this skips the
+    /// build plus group commit entirely. Accounting mirrors
+    /// [`finish_built`](Self::finish_built) for a solo request: latency
+    /// feeds the adaptive linger, the solo streak, and the commit metrics.
+    /// A hard failure answers only this request; joiners were already
+    /// re-drained by the caller.
+    async fn finish_fast_one(&self, job: PendingRpc) {
+        let start = Instant::now();
+        match job {
+            PendingRpc::Put(req, respond) => {
+                let result = self
+                    .backend
+                    .put_one(PutOneRequest {
+                        key: Bytes::copy_from_slice(&req.key),
+                        value: Bytes::copy_from_slice(&req.value),
+                        lease: req.lease,
+                        ignore_value: req.ignore_value,
+                        ignore_lease: req.ignore_lease,
+                        want_prev_kv: req.prev_kv,
+                    })
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(PutResponse {
+                        header: Some(header(out.revision)),
+                        prev_kv: out.prev_kv.map(to_proto_kv),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Delete(req, respond) => {
+                let result = self
+                    .backend
+                    .delete_one(Bytes::copy_from_slice(&req.key), req.prev_kv)
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(DeleteRangeResponse {
+                        header: Some(header(out.revision)),
+                        deleted: i64::from(out.deleted),
+                        prev_kvs: out.prev_kv.map(to_proto_kv).into_iter().collect(),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Txn(..) => {
+                unreachable!("Txn never takes the fast lane (see fast_one_eligible)")
+            }
+        }
     }
 
     /// Phase 1: build each request against the backend plus earlier staged
