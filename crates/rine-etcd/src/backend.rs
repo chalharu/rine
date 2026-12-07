@@ -83,6 +83,38 @@ pub struct Event {
     pub prev_kv: Option<KeyValue>,
 }
 
+/// Unconditional single-key put for [`Backend::put_one`]: everything the KV
+/// layer would otherwise fetch first (predecessor value/lease for the
+/// ignore flags, lease existence) is resolved inside the commit unit.
+#[derive(Debug, Clone)]
+pub struct PutOneRequest {
+    pub key: Bytes,
+    pub value: Bytes,
+    pub lease: LeaseId,
+    pub ignore_value: bool,
+    pub ignore_lease: bool,
+    /// Return the predecessor (for `Put --prev-kv` responses).
+    pub want_prev_kv: bool,
+}
+
+/// Outcome of [`Backend::put_one`]: the assigned revision plus the
+/// predecessor when requested (and present).
+#[derive(Debug, Clone)]
+pub struct PutOneResponse {
+    pub revision: Revision,
+    pub prev_kv: Option<KeyValue>,
+}
+
+/// Outcome of [`Backend::delete_one`]: the assigned (or current, when the
+/// key was missing) revision, whether a tombstone was stored, and the
+/// predecessor when requested (and present).
+#[derive(Debug, Clone)]
+pub struct DeleteOneResponse {
+    pub revision: Revision,
+    pub deleted: bool,
+    pub prev_kv: Option<KeyValue>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
     pub revision: Revision,
@@ -171,6 +203,110 @@ pub trait Backend: Send + Sync + 'static {
             out.push(self.commit(reads, events).await);
         }
         out
+    }
+
+    /// Unconditional single-key put in one commit unit: predecessor fetch,
+    /// validation, write, and lease transitions share the unit, so a WAN
+    /// round trip serves the whole RPC instead of one per step. Unconditional
+    /// means last-writer-wins: no read set is recorded and a concurrently
+    /// moved predecessor never conflicts (it links onto the latest state
+    /// instead), unlike [`commit`](Self::commit)'s optimistic guards.
+    /// Like `commit`, dropping the returned future never leaves storage or
+    /// watch publication incomplete. The default composes [`list`](Self::list),
+    /// [`commit`](Self::commit) and the lease primitives (same round trips as
+    /// the KV layer's fetch-then-commit flow); backends with a real commit
+    /// unit override this to fold everything into one unit.
+    async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
+        let (_, rows, _) = self.list(&req.key, None, ListOptions::default()).await?;
+        let prev = rows.into_iter().next();
+        let (value, lease) = match (req.ignore_value, req.ignore_lease) {
+            (false, false) => (req.value, req.lease),
+            _ => {
+                let Some(p) = &prev else {
+                    return Err(crate::error::Error::InvalidArgument(
+                        "etcdserver: ignore_value/ignore_lease on missing key".into(),
+                    ));
+                };
+                (
+                    if req.ignore_value {
+                        p.value.clone()
+                    } else {
+                        req.value
+                    },
+                    if req.ignore_lease { p.lease } else { req.lease },
+                )
+            }
+        };
+        if lease != 0 && self.lease_lookup(lease).await?.is_none() {
+            return Err(crate::error::Error::LeaseNotFound(lease));
+        }
+        let revision = self.current_revision().await + 1;
+        let key = req.key.clone();
+        let event = Event {
+            revision,
+            key: key.clone(),
+            deleted: false,
+            kv: Some(KeyValue {
+                key,
+                value,
+                lease,
+                mod_revision: revision,
+                create_revision: prev.as_ref().map_or(revision, |kv| kv.create_revision),
+                version: prev.as_ref().map_or(1, |kv| kv.version + 1),
+            }),
+            prev_kv: prev.clone(),
+        };
+        let old_lease = prev.as_ref().map_or(0, |kv| kv.lease);
+        let fresh = self.commit(ReadSet::default(), vec![event]).await?;
+        if old_lease != 0 {
+            self.lease_detach(old_lease, &req.key).await?;
+        }
+        if lease != 0 {
+            self.lease_attach(lease, req.key.to_vec()).await?;
+        }
+        Ok(PutOneResponse {
+            revision: fresh,
+            prev_kv: req.want_prev_kv.then_some(prev).flatten(),
+        })
+    }
+
+    /// Unconditional single-key delete in one commit unit, mirroring
+    /// [`put_one`](Self::put_one): predecessor fetch, tombstone write, and
+    /// lease detach share the unit. A missing key is a no-op reporting
+    /// `deleted: false` (no tombstone is stored), exactly like the
+    /// fetch-then-commit flow. The default composes the same primitives;
+    /// backends with a real commit unit override this to fold them into one.
+    async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
+        let (_, rows, _) = self.list(&key, None, ListOptions::default()).await?;
+        let Some(prev) = rows.into_iter().next() else {
+            return Ok(DeleteOneResponse {
+                revision: self.current_revision().await,
+                deleted: false,
+                prev_kv: None,
+            });
+        };
+        let revision = self.current_revision().await + 1;
+        let old_lease = prev.lease;
+        let fresh = self
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision,
+                    key: Bytes::copy_from_slice(&key),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(prev.clone()),
+                }],
+            )
+            .await?;
+        if old_lease != 0 {
+            self.lease_detach(old_lease, &key).await?;
+        }
+        Ok(DeleteOneResponse {
+            revision: fresh,
+            deleted: true,
+            prev_kv: want_prev_kv.then_some(prev),
+        })
     }
 
     /// Return keys in ascending key order and the full count before limiting.

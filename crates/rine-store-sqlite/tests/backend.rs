@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rine_etcd::backend::{Backend, ListOptions};
+use rine_etcd::backend::{Backend, Event, KeyValue, ListOptions, ReadSet};
+use rine_etcd::error::Error;
 use rine_store_conformance::{
-    commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud,
-    history_compact_events, kv_create, kv_delete, kv_get, kv_update, watch_stream,
+    commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud, delete_one_roundtrip,
+    history_compact_events, kv_create, kv_delete, kv_get, kv_update, put_one_roundtrip,
+    watch_stream,
 };
 use rine_store_executor::SqlExecutor;
 use rine_store_sqlite::{SqliteBackend, SqliteDb};
@@ -125,6 +127,100 @@ async fn sqlite_live_range_counts_only_visible_rows_before_limiting() {
         .unwrap();
     assert!(rows.is_empty());
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn conformance_put_one_roundtrip() {
+    put_one_roundtrip(&backend().await, "o").await;
+}
+
+#[tokio::test]
+async fn conformance_delete_one_roundtrip() {
+    delete_one_roundtrip(&backend().await, "o").await;
+}
+
+#[tokio::test]
+async fn sqlite_solo_fast_path_rejects_stale_predecessor() {
+    // Parity with the Oracle live `stale_point_read_is_conflict` test: the
+    // solo fast paths (put and delete) validate the fetched predecessor
+    // under the commit unit, so a moved key is a Conflict even for
+    // read-set-free (unconditional) commits.
+    let b = backend().await;
+    let key = Bytes::from("stale");
+    let r1 = kv_create(&b, key.clone(), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let (_, v1) = kv_get(&b, b"stale", 0).await.unwrap();
+    let v1 = v1.unwrap();
+    kv_update(&b, key.clone(), Bytes::from("v2"), 0, 0)
+        .await
+        .unwrap();
+
+    // Stale create shape (no predecessor) racing the live key.
+    let err = b
+        .commit(
+            ReadSet::default(),
+            vec![Event {
+                revision: r1,
+                key: key.clone(),
+                deleted: false,
+                kv: Some(KeyValue {
+                    key: key.clone(),
+                    value: Bytes::from("fresh"),
+                    create_revision: r1,
+                    mod_revision: r1,
+                    version: 1,
+                    lease: 0,
+                }),
+                prev_kv: None,
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict), "got {err:?}");
+
+    // Stale overwrite on the v1 predecessor.
+    let err = b
+        .commit(
+            ReadSet::default(),
+            vec![Event {
+                revision: r1,
+                key: key.clone(),
+                deleted: false,
+                kv: Some(KeyValue {
+                    key: key.clone(),
+                    value: Bytes::from("stale-write"),
+                    create_revision: v1.create_revision,
+                    mod_revision: r1,
+                    version: v1.version + 1,
+                    lease: 0,
+                }),
+                prev_kv: Some(v1.clone()),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict), "got {err:?}");
+
+    // Stale delete on the v1 predecessor.
+    let err = b
+        .commit(
+            ReadSet::default(),
+            vec![Event {
+                revision: r1,
+                key: key.clone(),
+                deleted: true,
+                kv: None,
+                prev_kv: Some(v1),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict), "got {err:?}");
+
+    // The live value survived all three races.
+    let (_, kv) = kv_get(&b, b"stale", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v2"));
 }
 
 #[tokio::test]
