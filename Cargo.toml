@@ -43,7 +43,7 @@ tokio-rustls = { default-features = false, features = [
   "tls12",
 ], version = "=0.26.6" }
 tokio-stream = { features = ["sync"], version = "=0.1.19" }
-tonic = { features = ["tls-ring", "transport"], version = "=0.14.9" }
+tonic = { features = ["tls-ring", "transport"], version = "=0.14.10" }
 tonic-health = "=0.14.9"
 tonic-prost = "=0.14.9"
 tonic-prost-build = "=0.14.9"
