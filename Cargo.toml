@@ -22,7 +22,7 @@ clap = { features = ["derive", "env"], version = "=4.6.10" }
 dotenvy = "=0.15.7"
 hpack-patched = "=0.3.0"
 http-body-util = "=0.1.5"
-hyper = { features = ["http1", "server"], version = "=1.13.0" }
+hyper = { features = ["http1", "server"], version = "=1.13.1" }
 hyper-util = { features = ["tokio"], version = "=0.1.21" }
 oracledb = "=26.0.0-beta.6"
 prometheus = { version = "=0.14.0" }
