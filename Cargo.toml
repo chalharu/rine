@@ -45,7 +45,7 @@ tokio-rustls = { default-features = false, features = [
 tokio-stream = { features = ["sync"], version = "=0.1.19" }
 tonic = { features = ["tls-ring", "transport"], version = "=0.14.9" }
 tonic-health = "=0.14.9"
-tonic-prost = "=0.14.9"
+tonic-prost = "=0.14.10"
 tonic-prost-build = "=0.14.9"
 tracing = "=0.1.44"
 tracing-subscriber = { features = ["env-filter"], version = "=0.3.23" }
