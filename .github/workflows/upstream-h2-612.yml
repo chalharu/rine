@@ -28,9 +28,10 @@ jobs:
             echo "h2#612 is still open; nothing to do."
             exit 0
           fi
-          if gh issue list --state open --json title \
-              --jq '.[] | select(.title | contains("hyperium/h2#612"))' \
-              | grep -q .; then
+          # grep -q on a pipe races under pipefail (shellcheck SC2337),
+          # so test the captured output directly instead of piping.
+          if [ -n "$(gh issue list --state open --json title \
+              --jq '.[] | select(.title | contains("hyperium/h2#612"))')" ]; then
             echo "Alert issue already open; nothing to do."
             exit 0
           fi
