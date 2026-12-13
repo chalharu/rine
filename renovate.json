@@ -35,6 +35,11 @@
     "minimumReleaseAgeBehaviour": "timestamp-required",
     "packageRules": [
         {
+            "description": "Group tonic crates together: released in lockstep from grpc/grpc-rust, must be updated as one.",
+            "matchPackageNames": ["tonic", "tonic-build", "tonic-health", "tonic-prost", "tonic-prost-build"],
+            "groupName": "tonic crates"
+        },
+        {
             "description": "Never rewrite the hyperium/h2#612 compatibility patch to plain master: it would drop the leniency old etcdctl needs. The merge ref is followed via weekly lockFileMaintenance instead. (Renovate currently ignores [patch] tables entirely; this rule is future-proofing in case that ever changes.)",
             "matchPackageNames": ["h2"],
             "matchUpdateTypes": ["digest", "pinDigest"],
