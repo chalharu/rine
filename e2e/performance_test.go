@@ -66,8 +66,8 @@ func perfBudgetsFromEnv(t *testing.T) perfBudgets {
 	return b
 }
 
-// Shared load-test fixture: 1000 keys, one 1KiB value, and a helper that
-// runs one op over all keys and checks the budgets.
+// Shared load-test fixture: 1000 keys, 1KiB fresh and overwrite values,
+// and helpers that run one op over all keys and check the budgets.
 type perfFixture struct {
 	t        *testing.T
 	c        *clientv3.Client
@@ -76,6 +76,7 @@ type perfFixture struct {
 	requests int
 	workers  int
 	value    string
+	updated  string
 	keys     []string
 }
 
@@ -83,11 +84,12 @@ func newPerfFixture(t *testing.T, c *clientv3.Client, p string, budgets perfBudg
 	t.Helper()
 	const requests, workers = 1000, 8
 	value := strings.Repeat("x", 1024)
+	updated := strings.Repeat("y", 1024)
 	keys := make([]string, requests)
 	for i := range keys {
 		keys[i] = p + strconv.Itoa(i)
 	}
-	return &perfFixture{t: t, c: c, p: p, budgets: budgets, requests: requests, workers: workers, value: value, keys: keys}
+	return &perfFixture{t: t, c: c, p: p, budgets: budgets, requests: requests, workers: workers, value: value, updated: updated, keys: keys}
 }
 
 func (f *perfFixture) run(op func(context.Context, string) error) {
@@ -96,6 +98,11 @@ func (f *perfFixture) run(op func(context.Context, string) error) {
 	noError(f.t, err)
 	f.t.Logf("%d requests, %d workers: %.1f ops/s, p50=%v p95=%v p99=%v",
 		f.requests, f.workers, rate, p50, p95, p99)
+	f.checkBudgets(p99, rate)
+}
+
+func (f *perfFixture) checkBudgets(p99 time.Duration, rate float64) {
+	f.t.Helper()
 	if f.budgets.maxP99 > 0 && p99 > f.budgets.maxP99 {
 		f.t.Errorf("p99 %v exceeds budget %v", p99, f.budgets.maxP99)
 	}
@@ -151,11 +158,98 @@ func (f *perfFixture) getPhase() {
 			if err != nil {
 				return err
 			}
-			if len(r.Kvs) != 1 || string(r.Kvs[0].Key) != key || string(r.Kvs[0].Value) != f.value {
+			// Keys hold the overwrite from updatePhase by this point.
+			if len(r.Kvs) != 1 || string(r.Kvs[0].Key) != key || string(r.Kvs[0].Value) != f.updated {
 				return fmt.Errorf("incorrect Get result for %q", key)
 			}
 			return nil
 		})
+	})
+}
+
+func (f *perfFixture) updatePhase() {
+	f.t.Helper()
+	// Mirror second run: overwrite the keys created by putPhase with a
+	// distinct value. Exercises the existing-key path (predecessor link
+	// stamp plus event row) instead of the fresh-insert path. The new
+	// values are verified for every key by the following getPhase.
+	f.t.Run("Update", func(t *testing.T) {
+		f.run(func(ctx context.Context, key string) error {
+			_, err := f.c.Put(ctx, key, f.updated)
+			return err
+		})
+	})
+}
+
+func (f *perfFixture) deletePhase() {
+	f.t.Helper()
+	f.t.Run("Delete", func(t *testing.T) {
+		f.run(func(ctx context.Context, key string) error {
+			r, err := f.c.Delete(ctx, key)
+			if err != nil {
+				return err
+			}
+			if r.Deleted != 1 {
+				return fmt.Errorf("delete of %q removed %d keys, want 1", key, r.Deleted)
+			}
+			return nil
+		})
+		// Later phases use their own sub-prefixes, so nothing under the
+		// fixture prefix may remain at this point.
+		r, err := f.c.Get(t.Context(), f.p, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		noError(t, err)
+		if r.Count != 0 {
+			t.Fatalf("%d keys remain under %q after delete", r.Count, f.p)
+		}
+	})
+}
+
+func (f *perfFixture) mixedPhase() {
+	f.t.Helper()
+	// Mixed churn on a dedicated prefix: per key, fresh put, overwrite,
+	// read-back, delete. Workers interleave the four op kinds across keys,
+	// so fresh inserts, overwrites, reads, and tombstones contend and batch
+	// together — the closest analog to a mirror/update storm in one phase.
+	// The sequence is the workload unit here, so budget rates below apply
+	// to sequences/s (one sequence is four ops).
+	f.t.Run("Mixed", func(t *testing.T) {
+		ids := make([]string, f.requests)
+		for i := range ids {
+			ids[i] = f.p + "m/" + strconv.Itoa(i)
+		}
+		p50, p95, p99, rate, err := measure(t.Context(), f.workers, ids, func(ctx context.Context, key string) error {
+			if _, err := f.c.Put(ctx, key, f.value); err != nil {
+				return err
+			}
+			if _, err := f.c.Put(ctx, key, f.updated); err != nil {
+				return err
+			}
+			r, err := f.c.Get(ctx, key)
+			if err != nil {
+				return err
+			}
+			if len(r.Kvs) != 1 || string(r.Kvs[0].Value) != f.updated {
+				return fmt.Errorf("incorrect mixed Get result for %q", key)
+			}
+			d, err := f.c.Delete(ctx, key)
+			if err != nil {
+				return err
+			}
+			if d.Deleted != 1 {
+				return fmt.Errorf("mixed delete of %q removed %d keys, want 1", key, d.Deleted)
+			}
+			return nil
+		}, f.budgets)
+		noError(t, err)
+		t.Logf("%d sequences, %d workers: %.1f sequences/s (%.1f ops/s), p50=%v p95=%v p99=%v",
+			len(ids), f.workers, rate, rate*4, p50, p95, p99)
+		f.checkBudgets(p99, rate)
+		// Every churn key ends deleted; nothing may leak.
+		r, err := f.c.Get(t.Context(), f.p+"m/", clientv3.WithPrefix(), clientv3.WithCountOnly())
+		noError(t, err)
+		if r.Count != 0 {
+			t.Fatalf("%d mixed keys remain under %q", r.Count, f.p+"m/")
+		}
 	})
 }
 
@@ -305,8 +399,11 @@ func TestPerformance(t *testing.T) {
 		if !f.putPhase() {
 			return
 		}
-		f.txnPhase()
+		f.updatePhase()
 		f.getPhase()
+		f.deletePhase()
+		f.txnPhase()
+		f.mixedPhase()
 		f.rangePhase()
 		f.watchPhase()
 		f.leaseExpiryPhase()

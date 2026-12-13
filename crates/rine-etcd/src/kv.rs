@@ -10,6 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -17,8 +18,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::{
     backend::{
-        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, ReadSet,
-        Revision, header, in_range,
+        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, PutOneRequest,
+        ReadSet, Revision, header, in_range,
     },
     error::{Error, status_err},
     etcdserverpb::{
@@ -1047,6 +1048,17 @@ impl KvService {
             }
             PendingRpc::Txn(req, respond) => {
                 let mut batch = self.batch().await;
+                // Solo transaction: batch its point-key predecessor reads in
+                // one concurrent round instead of one backend round trip per
+                // op. A group build already prefetched above, so it reuses
+                // that map instead of reading twice.
+                let owned;
+                let pre = if pre.is_empty() {
+                    owned = self.prefetch_txn(&req).await;
+                    &owned
+                } else {
+                    pre
+                };
                 match self.do_txn(&req, 0, &mut batch, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Txn {
                         req,
@@ -1068,9 +1080,12 @@ impl KvService {
     const MAX_GROUP: usize = 128;
 
     /// Concurrently read the live predecessors of point keys the group is
-    /// likely to touch (top-level puts, single-key deletes, point compares).
-    /// One round trip wall-time instead of one per build; misses and
-    /// failures simply fall back to per-build reads.
+    /// likely to touch: top-level puts, single-key deletes, point gets, and
+    /// every point key under a transaction (compares plus all put/delete/get
+    /// keys in both branches, recursively). One round trip wall-time instead
+    /// of one per build; misses and failures simply fall back to per-build
+    /// reads. Range operations stay on the per-build path: they need
+    /// limit/order handling the point cache cannot serve.
     async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
         let mut keys = Vec::new();
         for job in jobs {
@@ -1079,24 +1094,66 @@ impl KvService {
                 PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
                     keys.push(Bytes::copy_from_slice(&req.key));
                 }
-                PendingRpc::Txn(req, _) => {
-                    for c in &req.compare {
-                        if c.range_end.is_empty() {
-                            keys.push(Bytes::copy_from_slice(&c.key));
-                        }
-                    }
-                }
+                PendingRpc::Txn(req, _) => Self::txn_point_keys(req, &mut keys),
                 _ => {}
             }
         }
-        keys.sort();
-        keys.dedup();
-        let mut out = HashMap::with_capacity(keys.len());
-        if keys.is_empty() {
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Point keys a transaction may read: point compares plus every point
+    /// put, single-key delete, and point get in both branches (nested
+    /// transactions included).
+    fn txn_point_keys(req: &TxnRequest, out: &mut Vec<Bytes>) {
+        for c in &req.compare {
+            if c.range_end.is_empty() {
+                out.push(Bytes::copy_from_slice(&c.key));
+            }
+        }
+        for op in req.success.iter().chain(&req.failure) {
+            Self::op_point_keys(op, out);
+        }
+    }
+
+    /// Point keys one transaction operation may read, if any.
+    fn op_point_keys(op: &RequestOp, out: &mut Vec<Bytes>) {
+        use crate::etcdserverpb::request_op::Request;
+        match op.request.as_ref() {
+            Some(Request::RequestPut(p)) => out.push(Bytes::copy_from_slice(&p.key)),
+            Some(Request::RequestDeleteRange(d)) if d.range_end.is_empty() => {
+                out.push(Bytes::copy_from_slice(&d.key));
+            }
+            Some(Request::RequestRange(r)) if r.range_end.is_empty() && r.revision <= 0 => {
+                out.push(Bytes::copy_from_slice(&r.key));
+            }
+            Some(Request::RequestTxn(t)) => Self::txn_point_keys(t, out),
+            _ => {}
+        }
+    }
+
+    /// One transaction's point-key predecessors in a single concurrent round.
+    /// Used for solo transactions, whose builds otherwise read one key per
+    /// backend round trip; group builds already prefetched above.
+    async fn prefetch_txn(&self, req: &TxnRequest) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut keys = Vec::new();
+        Self::txn_point_keys(req, &mut keys);
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Concurrently read the live predecessors of `keys` (deduped). Pooled
+    /// backends serve these in parallel; single-connection ones serialize
+    /// them, degenerating to the sequential cost. Either way a miss or a
+    /// failure simply falls back to the per-build read.
+    async fn prefetch_keys(&self, keys: &[Bytes]) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut sorted: Vec<Bytes> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        let mut out = HashMap::with_capacity(sorted.len());
+        if sorted.is_empty() {
             return out;
         }
         let mut set = tokio::task::JoinSet::new();
-        for key in keys {
+        for key in sorted {
             let backend = self.backend.clone();
             set.spawn(async move {
                 let res = backend.list(&key, None, ListOptions::default()).await;
@@ -1111,21 +1168,118 @@ impl KvService {
         out
     }
 
-    /// Build the drained group sequentially, commit it in one backend unit,
-    /// and finish each request. Holds the commit lock throughout, so the
-    /// group is equivalent to the same RPCs run one after another.
+    /// Drain the group: solo unary Put / single-key DeleteRange commits in
+    /// one backend round trip each ([`Backend::put_one`] /
+    /// [`delete_one`](Backend::delete_one)) — but only while recent groups
+    /// show no contention at all (the same signal that disables the grouping
+    /// linger). Under contention every request batches as before, so joining
+    /// a group is never traded for a solo fast write; a sequential writer
+    /// skips the fetch it could never batch anyway. Holds the commit lock
+    /// throughout, so the group is equivalent to the same RPCs run one
+    /// after another.
     ///
-    /// After building everything queued, re-drains: requests that arrived
-    /// while builds ran join the same group instead of starting their own
-    /// unit. An idle write still commits alone with no added wait.
+    /// After each solo fast write, re-drains: requests that arrived while
+    /// it ran join the next round instead of starting their own unit — the
+    /// same coalescing the build path provides, without the extra fetch.
+    /// An idle write still commits alone with no added wait.
     async fn run_group(&self, jobs: Vec<PendingRpc>, _guard: OwnedMutexGuard<()>) {
-        let built = self.build_group_jobs(jobs).await;
-        if built.is_empty() {
+        let mut queued: VecDeque<PendingRpc> = jobs.into();
+        loop {
+            if queued.len() == 1
+                && self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE
+                && Self::fast_one_eligible(&queued[0])
+            {
+                let job = queued.pop_front().expect("length checked above");
+                self.finish_fast_one(job).await;
+                let more: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+                if more.is_empty() {
+                    return;
+                }
+                queued = more.into();
+                continue;
+            }
+            let built = self.build_group_jobs(queued.into_iter().collect()).await;
+            if built.is_empty() {
+                return;
+            }
+            self.track_contention(built.len());
+            let (results, leases, elapsed) = self.commit_built(built).await;
+            self.finish_built(results, leases, elapsed).await;
             return;
         }
-        self.track_contention(built.len());
-        let (results, leases, elapsed) = self.commit_built(built).await;
-        self.finish_built(results, leases, elapsed).await;
+    }
+
+    /// Whether a queued RPC can take the solo fast lane: unary Put
+    /// (all options resolve in-unit) and single-key DeleteRange. Empty keys
+    /// stay on the normal path so the missing-key `InvalidArgument` surfaces
+    /// exactly as before; Txn and range deletes keep the build-then-commit
+    /// path (compare/branch semantics, multi-key atomicity, range overlay).
+    fn fast_one_eligible(job: &PendingRpc) -> bool {
+        match job {
+            PendingRpc::Put(req, _) => !req.key.is_empty(),
+            PendingRpc::Delete(req, _) => !req.key.is_empty() && req.range_end.is_empty(),
+            PendingRpc::Txn(..) => false,
+        }
+    }
+
+    /// Commit one fast-lane request and answer it: the backend folds
+    /// predecessor fetch and write into one round trip, so this skips the
+    /// build plus group commit entirely. Accounting mirrors
+    /// [`finish_built`](Self::finish_built) for a solo request: latency
+    /// feeds the adaptive linger, the solo streak, and the commit metrics.
+    /// A hard failure answers only this request; joiners were already
+    /// re-drained by the caller.
+    async fn finish_fast_one(&self, job: PendingRpc) {
+        let start = Instant::now();
+        match job {
+            PendingRpc::Put(req, respond) => {
+                let result = self
+                    .backend
+                    .put_one(PutOneRequest {
+                        key: Bytes::copy_from_slice(&req.key),
+                        value: Bytes::copy_from_slice(&req.value),
+                        lease: req.lease,
+                        ignore_value: req.ignore_value,
+                        ignore_lease: req.ignore_lease,
+                        want_prev_kv: req.prev_kv,
+                    })
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(PutResponse {
+                        header: Some(header(out.revision)),
+                        prev_kv: out.prev_kv.map(to_proto_kv),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Delete(req, respond) => {
+                let result = self
+                    .backend
+                    .delete_one(Bytes::copy_from_slice(&req.key), req.prev_kv)
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(DeleteRangeResponse {
+                        header: Some(header(out.revision)),
+                        deleted: i64::from(out.deleted),
+                        prev_kvs: out.prev_kv.map(to_proto_kv).into_iter().collect(),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Txn(..) => {
+                unreachable!("Txn never takes the fast lane (see fast_one_eligible)")
+            }
+        }
     }
 
     /// Phase 1: build each request against the backend plus earlier staged
@@ -1591,6 +1745,80 @@ mod tests {
         batch.record_range(b"r", None, &ListOptions::default(), &[], 0);
         batch.record_range(b"r", None, &ListOptions::default(), &[], 0);
         assert_eq!(batch.reads.ranges.len(), 2);
+    }
+
+    #[test]
+    fn txn_point_keys_collects_points_recursively() {
+        use crate::etcdserverpb::{
+            Compare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
+            request_op::Request,
+        };
+        let op = |request: Request| RequestOp {
+            request: Some(request),
+        };
+        let req = TxnRequest {
+            compare: vec![
+                Compare {
+                    key: b"cmp-point".to_vec(),
+                    ..Default::default()
+                },
+                Compare {
+                    key: b"cmp-range".to_vec(),
+                    range_end: b"cmp-range0".to_vec(),
+                    ..Default::default()
+                },
+            ],
+            success: vec![
+                op(Request::RequestPut(PutRequest {
+                    key: b"put".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-range".to_vec(),
+                    range_end: vec![0],
+                    ..Default::default()
+                })),
+                op(Request::RequestRange(RangeRequest {
+                    key: b"get-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestTxn(TxnRequest {
+                    compare: vec![Compare {
+                        key: b"nested-cmp".to_vec(),
+                        ..Default::default()
+                    }],
+                    success: vec![op(Request::RequestPut(PutRequest {
+                        key: b"nested-put".to_vec(),
+                        ..Default::default()
+                    }))],
+                    ..Default::default()
+                })),
+            ],
+            failure: vec![op(Request::RequestRange(RangeRequest {
+                key: b"get-ranged".to_vec(),
+                range_end: b"z".to_vec(),
+                ..Default::default()
+            }))],
+        };
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&req, &mut keys);
+        let mut got: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                b"cmp-point".to_vec(),
+                b"del-point".to_vec(),
+                b"get-point".to_vec(),
+                b"nested-cmp".to_vec(),
+                b"nested-put".to_vec(),
+                b"put".to_vec(),
+            ]
+        );
     }
 
     #[test]

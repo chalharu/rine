@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::backend::LeaseId;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("revision compacted: requested {requested}, compacted {compacted}")]
@@ -24,6 +26,14 @@ pub enum Error {
     /// (worth a bounded retry).
     #[error("lock contention: {0}")]
     LockContention(String),
+    /// Single-key write named an unknown lease. Maps to
+    /// `FailedPrecondition`, like the KV layer's lease check.
+    #[error("requested lease not found: {0}")]
+    LeaseNotFound(LeaseId),
+    /// Single-key write with an unusable argument combination (e.g.
+    /// `ignore_value` on a missing key). Maps to `InvalidArgument`.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -39,6 +49,10 @@ pub fn status_err(e: Error) -> tonic::Status {
             tonic::Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
         }
         Error::Conflict => tonic::Status::aborted("storage revision changed during transaction"),
+        Error::LeaseNotFound(_) => {
+            tonic::Status::failed_precondition("etcdserver: requested lease not found")
+        }
+        Error::InvalidArgument(s) => tonic::Status::invalid_argument(s),
         Error::Backend(s) => tonic::Status::internal(s.to_string()),
         Error::TableMissing(s) | Error::AlreadyExists(s) | Error::LockContention(s) => {
             tonic::Status::internal(s)
@@ -61,6 +75,14 @@ mod status_tests {
             tonic::Code::OutOfRange
         );
         assert_eq!(status_err(Error::Conflict).code(), tonic::Code::Aborted);
+        assert_eq!(
+            status_err(Error::LeaseNotFound(7)).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            status_err(Error::InvalidArgument("bad".into())).code(),
+            tonic::Code::InvalidArgument
+        );
         assert_eq!(
             status_err(Error::Backend("x".into())).code(),
             tonic::Code::Internal

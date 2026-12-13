@@ -30,6 +30,17 @@ pub struct EtcdServer {
     backend: Arc<dyn Backend>,
 }
 
+/// Install the process-wide rustls provider: rustls 0.23 leaves provider
+/// selection to the application, and without this every TLS handshake
+/// panics.
+///
+/// Uses `aws-lc-rs`: it supports post-quantum key exchange (which the
+/// `ring` provider lacks — `ring::default_provider` is deprecated as of
+/// rustls 0.23.48) and is rustls's recommended default.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Loaded TLS identity for one `https://` listener: PEM-encoded server
 /// certificate chain, private key, and the optional client CA root (mTLS).
 /// Bytes only — no file paths: loading them is the binary's job.
@@ -58,9 +69,7 @@ impl EtcdServer {
         if listeners.is_empty() {
             anyhow::bail!("no listen addresses");
         }
-        // rustls 0.23 leaves process-wide provider selection to the
-        // application; without this every TLS handshake panics.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
         let writes: crate::backend::CommitLock = Arc::new(tokio::sync::Mutex::new(()));
         // One metrics registry for every listener: per-listener state would
         // multiply the process collector and gauge sets by listener count.

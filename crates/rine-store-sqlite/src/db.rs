@@ -11,13 +11,16 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use rine_etcd::{
-    backend::BackendFactory,
+    backend::{BackendFactory, Event, KeyValue, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue};
-use rusqlite::{ToSql, types::ToSqlOutput};
+use rine_store_executor::{Dialect as _, PutOneIntent, PutOneOutcome, Row, SqlExecutor, SqlValue};
+use rusqlite::{OptionalExtension as _, ToSql, types::ToSqlOutput};
 use tokio::sync::Mutex;
+
+use super::dialect::SqliteDialect;
 
 /// Live SQLite connection. `Clone` shares the same underlying connection.
 #[derive(Clone)]
@@ -115,6 +118,45 @@ impl SqliteDb {
     {
         let guard = self.conn.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || op(&guard).map_err(cvt_error))
+            .await
+            .map_err(|e| Error::Backend(e.into()))?
+    }
+
+    /// Run [`commit_one`] for a single put or tombstone event. Reads the
+    /// event's staged fields (value, create revision, lease, version) and
+    /// its fetched predecessor; validation under the unit's write lock
+    /// decides between the new revision and [`Error::Conflict`].
+    /// Returns `None` without touching the database when a commit unit is
+    /// already open: the group path stages there instead.
+    async fn fast_commit_one(&self, event: &Event) -> Result<Option<Revision>> {
+        if self.unit_guard.lock().unwrap().is_some() {
+            return Ok(None);
+        }
+        let commit = match &event.kv {
+            Some(kv) => SingleCommit {
+                key: String::from_utf8_lossy(&event.key).into_owned(),
+                value: Some(kv.value.to_vec()),
+                deleted: event.deleted,
+                expected: event.prev_kv.as_ref().map(|kv| kv.mod_revision),
+                create: (kv.create_revision != event.revision).then_some(kv.create_revision),
+                lease: kv.lease,
+                version: kv.version,
+            },
+            None => SingleCommit {
+                key: String::from_utf8_lossy(&event.key).into_owned(),
+                value: None,
+                deleted: event.deleted,
+                expected: event.prev_kv.as_ref().map(|kv| kv.mod_revision),
+                create: Some(0),
+                lease: 0,
+                version: 0,
+            },
+        };
+        // Claim the scope first, like the implicit-batch path: a rival unit
+        // cannot open between our check above and the unit's BEGIN.
+        let _scope = self.tx.clone().lock_owned().await;
+        let guard = self.conn.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || commit_one(&guard, &commit).map(Some))
             .await
             .map_err(|e| Error::Backend(e.into()))?
     }
@@ -296,8 +338,360 @@ fn read_col(row: &rusqlite::Row, idx: usize) -> Result<SqlValue, rusqlite::Error
     }
 }
 
+/// One solo-commit event staged for [`commit_one`]: the key, the tombstone
+/// flag (deletes carry no value and zeroed bookkeeping), the fetched
+/// predecessor revision to validate, and the staged row fields.
+struct SingleCommit {
+    key: String,
+    value: Option<Vec<u8>>,
+    deleted: bool,
+    expected: Option<i64>,
+    create: Option<i64>,
+    lease: i64,
+    version: i64,
+}
+
+/// Full predecessor row: physical id, live created revision (`None` for
+/// tombstones), create revision, lease, version, and value (`None` for
+/// tombstones).
+type FullPrev = (i64, Option<i64>, i64, i64, i64, Option<Vec<u8>>);
+
+/// Single-event commit unit for the solo fast paths: head plus predecessor
+/// lookup, expected-revision validation, predecessor link stamp, and the
+/// event row — all in one `BEGIN IMMEDIATE` unit (one fsync) instead of the
+/// snapshot lookup plus batched write the guarded path needs.
+///
+/// Validation mirrors the Oracle `COMMIT_PUT` fast path: a predecessor that
+/// moved since the caller fetched it is a [`Error::Conflict`], exactly like
+/// the guarded path's unique-index backstop. Tombstones (deletes) carry no
+/// value and zeroed revision bookkeeping, like `stage_events`.
+fn commit_one(conn: &rusqlite::Connection, commit: &SingleCommit) -> Result<Revision> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(cvt_error)?;
+    let r = (|| {
+        let (head_rev, head_id): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT created, id FROM rine ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(cvt_error)?
+            .unwrap_or((None, None));
+        let prev: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, CASE WHEN deleted = 0 THEN created END \
+                 FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+                [&commit.key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(cvt_error)?;
+        let live = prev.and_then(|(_, live)| live);
+        if live != commit.expected {
+            return Err(Error::Conflict);
+        }
+        let fresh = head_rev.unwrap_or(1).max(1) + 1;
+        let new_id = head_id.unwrap_or(1).max(1) + 1;
+        let previous = prev.map_or(0, |(id, _)| id);
+        if prev.is_some() {
+            conn.execute(SqliteDialect::set_deleted_by_id_sql(), (new_id, previous))
+                .map_err(cvt_error)?;
+        }
+        conn.execute(
+            SqliteDialect::insert_event_sql().as_str(),
+            rusqlite::params![
+                new_id,
+                commit.key,
+                fresh,
+                i64::from(commit.deleted),
+                commit.create.unwrap_or(fresh),
+                previous,
+                commit.lease,
+                commit.version,
+                commit.value.as_deref(),
+            ],
+        )
+        .map_err(cvt_error)?;
+        Ok(fresh)
+    })();
+    match r {
+        Ok(fresh) => {
+            conn.execute_batch("COMMIT").map_err(cvt_error)?;
+            Ok(fresh)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Read one lease row for in-unit attach/detach. `None` for unknown leases.
+fn lease_row_blocking(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> Result<Option<(i64, i64, Vec<u8>)>, rusqlite::Error> {
+    conn.query_row(SqliteDialect::lease_select_sql().as_str(), [id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .optional()
+}
+
+/// Unconditional single-key write in one `BEGIN IMMEDIATE` unit: full
+/// predecessor read, ignore-flag resolution, lease existence check, link
+/// stamp, and the event row. Counterpart to [`Backend::put_one`]: one
+/// blocking call, one fsync — the fetch-then-commit round trips of the
+/// guarded path folded together. Lease attach/detach rides separate units
+/// in the caller, exactly like the guarded path.
+///
+/// A missing key on delete is a no-op reporting the current revision (no
+/// tombstone, like the KV layer's empty delete batch). Unconditional writes
+/// link onto the latest state under the unit's lock and never conflict.
+fn put_one_blocking(conn: &rusqlite::Connection, req: &PutOneIntent) -> Result<PutOneOutcome> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(cvt_error)?;
+    let r = (|| {
+        let (head_rev, head_id): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT created, id FROM rine ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(cvt_error)?
+            .unwrap_or((None, None));
+        let key = String::from_utf8_lossy(&req.key).into_owned();
+        let prev: Option<FullPrev> = conn
+            .query_row(
+                "SELECT id, CASE WHEN deleted = 0 THEN created END, create_revision, \
+                 lease, version, value FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+                [&key],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(cvt_error)?;
+        let live = prev.as_ref().filter(|(_, live, ..)| live.is_some());
+        if req.deleted {
+            return delete_one_blocking(conn, &key, head_rev, head_id, &prev, live, req);
+        }
+        let (value, lease) = match (req.ignore_value, req.ignore_lease) {
+            (false, false) => (
+                req.value.clone().map(|v| v.to_vec()).unwrap_or_default(),
+                req.lease,
+            ),
+            _ => {
+                let Some((_, _, _, prev_lease, _, prev_value)) = live else {
+                    return Err(Error::InvalidArgument(
+                        "etcdserver: ignore_value/ignore_lease on missing key".into(),
+                    ));
+                };
+                (
+                    if req.ignore_value {
+                        prev_value.clone().unwrap_or_default()
+                    } else {
+                        req.value.clone().map(|v| v.to_vec()).unwrap_or_default()
+                    },
+                    if req.ignore_lease {
+                        *prev_lease
+                    } else {
+                        req.lease
+                    },
+                )
+            }
+        };
+        // Lease attach/detach rides separate units in the caller (same as the
+        // guarded path); only existence is validated here.
+        if lease != 0
+            && lease_row_blocking(conn, lease)
+                .map_err(cvt_error)?
+                .is_none()
+        {
+            return Err(Error::LeaseNotFound(lease));
+        }
+        let fresh = head_rev.unwrap_or(1).max(1) + 1;
+        let new_id = head_id.unwrap_or(1).max(1) + 1;
+        let previous = prev.as_ref().map_or(0, |(id, ..)| *id);
+        let (create_revision, version) = match live {
+            Some((_, _, prev_create, _, prev_version, _)) => (*prev_create, prev_version + 1),
+            None => (fresh, 1),
+        };
+        if prev.as_ref().is_some() {
+            conn.execute(SqliteDialect::set_deleted_by_id_sql(), (new_id, previous))
+                .map_err(cvt_error)?;
+        }
+        conn.execute(
+            SqliteDialect::insert_event_sql().as_str(),
+            rusqlite::params![
+                new_id,
+                key,
+                fresh,
+                0,
+                create_revision,
+                previous,
+                lease,
+                version,
+                value,
+            ],
+        )
+        .map_err(cvt_error)?;
+        let prev_kv = live.map(
+            |(_, _, prev_create, prev_lease, prev_version, prev_value)| {
+                prev_kv(
+                    &req.key,
+                    prev_value.clone().unwrap_or_default(),
+                    *prev_create,
+                    live_rev(live),
+                    *prev_version,
+                    *prev_lease,
+                )
+            },
+        );
+        Ok(PutOneOutcome {
+            revision: fresh,
+            prev_kv: req.need_prev_value.then_some(prev_kv).flatten(),
+            prev_existed: live.is_some(),
+            old_lease: live.map_or(0, |(_, _, _, l, _, _)| *l),
+            kv: Some(KeyValue {
+                key: Bytes::copy_from_slice(&req.key),
+                value: Bytes::from(value),
+                create_revision,
+                mod_revision: fresh,
+                version,
+                lease,
+            }),
+        })
+    })();
+    match r {
+        Ok(outcome) => {
+            conn.execute_batch("COMMIT").map_err(cvt_error)?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Live revision of a filtered predecessor row.
+fn live_rev(live: Option<&FullPrev>) -> i64 {
+    live.and_then(|(_, rev, ..)| *rev).unwrap_or(0)
+}
+
+/// Build the predecessor [`KeyValue`] for responses and watch publication.
+fn prev_kv(
+    key: &[u8],
+    value: Vec<u8>,
+    create_revision: i64,
+    mod_revision: i64,
+    version: i64,
+    lease: i64,
+) -> KeyValue {
+    KeyValue {
+        key: Bytes::copy_from_slice(key),
+        value: Bytes::from(value),
+        create_revision,
+        mod_revision,
+        version,
+        lease,
+    }
+}
+
+/// Missing-key delete no-op, or tombstone write for a live predecessor.
+fn delete_one_blocking(
+    conn: &rusqlite::Connection,
+    key: &str,
+    head_rev: Option<i64>,
+    head_id: Option<i64>,
+    prev: &Option<FullPrev>,
+    live: Option<&FullPrev>,
+    req: &PutOneIntent,
+) -> Result<PutOneOutcome> {
+    if live.is_none() {
+        return Ok(PutOneOutcome {
+            revision: head_rev.unwrap_or(1).max(1),
+            prev_kv: None,
+            prev_existed: false,
+            old_lease: 0,
+            kv: None,
+        });
+    };
+    let fresh = head_rev.unwrap_or(1).max(1) + 1;
+    let new_id = head_id.unwrap_or(1).max(1) + 1;
+    let previous = prev.as_ref().map_or(0, |(id, ..)| *id);
+    conn.execute(SqliteDialect::set_deleted_by_id_sql(), (new_id, previous))
+        .map_err(cvt_error)?;
+    conn.execute(
+        SqliteDialect::insert_event_sql().as_str(),
+        rusqlite::params![
+            new_id,
+            key,
+            fresh,
+            1,
+            0,
+            previous,
+            0,
+            0,
+            Option::<&[u8]>::None
+        ],
+    )
+    .map_err(cvt_error)?;
+    let prev_kv = live.map(|(_, _, prev_create, pl, pv, pval)| {
+        prev_kv(
+            &req.key,
+            pval.clone().unwrap_or_default(),
+            *prev_create,
+            live_rev(live),
+            *pv,
+            *pl,
+        )
+    });
+    Ok(PutOneOutcome {
+        revision: fresh,
+        prev_kv: req.need_prev_value.then_some(prev_kv).flatten(),
+        prev_existed: true,
+        old_lease: live.map_or(0, |(_, _, _, l, _, _)| *l),
+        kv: None,
+    })
+}
+
 #[async_trait]
 impl SqlExecutor for SqliteDb {
+    async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
+        if event.deleted || event.kv.is_none() {
+            return Ok(None);
+        }
+        self.fast_commit_one(event).await
+    }
+
+    async fn try_commit_delete(&self, event: &Event) -> Result<Option<Revision>> {
+        if !event.deleted || event.kv.is_some() {
+            return Ok(None);
+        }
+        self.fast_commit_one(event).await
+    }
+
+    async fn put_one(&self, req: PutOneIntent) -> Result<PutOneOutcome> {
+        if self.unit_guard.lock().unwrap().is_some() {
+            return Err(Error::Backend("put_one inside a commit unit".into()));
+        }
+        // Serialize against units like the implicit-batch path; the whole
+        // predecessor read plus write runs in one blocking unit below.
+        let _scope = self.tx.clone().lock_owned().await;
+        let guard = self.conn.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || put_one_blocking(&guard, &req))
+            .await
+            .map_err(|e| Error::Backend(e.into()))?
+    }
+
     async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
         // Inside a commit unit the connection already holds BEGIN IMMEDIATE;
         // run the statements directly instead of nesting a second transaction.

@@ -15,7 +15,10 @@ use rine_etcd::{
     backend::{Backend, Event, ListOptions, ReadSet},
     error::Error,
 };
-use rine_store_conformance::{crud, history_compact_events, kv_create, kv_get, kv_update};
+use rine_store_conformance::{
+    crud, delete_one_roundtrip, history_compact_events, kv_create, kv_get, kv_update,
+    put_one_roundtrip,
+};
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
 
@@ -102,6 +105,10 @@ async fn live_backend_crud_and_compact() {
     let ns = format!("live-p{}-{}", std::process::id(), run_nanos());
     crud(&backend, &ns).await;
     history_compact_events(&backend, &ns).await;
+    // Single-key put/delete fast path (exercises COMMIT_PUT_ONE /
+    // COMMIT_DEL_ONE when the backend routes there).
+    put_one_roundtrip(&backend, &ns).await;
+    delete_one_roundtrip(&backend, &ns).await;
 
     // Segment accounting must hold at least the bytes just stored (a 1MiB
     // value exercises the out-of-line LOB segment branch). Global to the

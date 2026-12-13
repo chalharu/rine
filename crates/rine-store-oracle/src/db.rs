@@ -27,12 +27,15 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use oracledb::ToDbValue;
 use rine_etcd::{
-    backend::{BackendFactory, Event, Revision},
+    backend::{BackendFactory, Event, KeyValue, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue};
+use rine_store_executor::{Dialect as _, PutOneIntent, PutOneOutcome, Row, SqlExecutor, SqlValue};
+
+use super::dialect::OracleDialect;
 
 /// At most this many concurrent Oracle sessions (small-XE friendly);
 /// extra checkouts wait instead of failing, which backpressures bursts.
@@ -338,6 +341,308 @@ impl OracleDb {
         .await
         .map_err(|e| Error::Backend(e.into()))?
     }
+
+    /// Predecessor row by physical id for [`SqlExecutor::put_one`]
+    /// follow-ups (watch `--prev-kv` / `PrevKv` responses). Runs on a pooled
+    /// session outside any unit: the row is durable by the time its id is
+    /// known, and only its superseded-or-not flag could have moved, which
+    /// does not affect the returned content.
+    async fn prev_by_id(&self, id: i64) -> Result<Option<KeyValue>> {
+        use rine_store_executor::kv_from_row;
+        let rows = self
+            .query_all(
+                &OracleDialect::predecessor_set_sql(1),
+                vec![SqlValue::Int(id)],
+            )
+            .await?;
+        rows.into_iter()
+            .next()
+            .map(|row| kv_from_row(&row))
+            .transpose()
+    }
+
+    /// Single-statement unconditional put: one `COMMIT_PUT_ONE` round trip
+    /// for the whole write. The predecessor value is fetched only when a
+    /// response or watcher needs it (`need_prev_value`); its metadata rides
+    /// the OUT binds.
+    async fn put_one_fast(&self, req: PutOneIntent) -> Result<PutOneOutcome> {
+        let key = String::from_utf8_lossy(&req.key).into_owned();
+        // Bytes come in as [`bytes::Bytes`]; the RAW bind below takes the
+        // plain vector, mirroring the existing `COMMIT_PUT` call shape.
+        // Cloned once for the bind; the fast path is limited to small values.
+        let value_vec: Vec<u8> = req.value.clone().map(|v| v.to_vec()).unwrap_or_default();
+        let value_for_bind = value_vec.clone();
+        let lease = req.lease;
+        let need_prev = req.need_prev_value;
+        let (fresh, prev_id, prev_live, prev_create, prev_version, prev_lease, errcode): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = self
+            .run_blocking(move |conn, _| {
+                let result = conn
+                    .execute(
+                        COMMIT_PUT_ONE,
+                        &[
+                            &key,
+                            &value_for_bind,
+                            &lease,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                        ],
+                    )
+                    .and_then(|mut result| {
+                        let out = result.out_bind_data();
+                        Ok((
+                            out.get::<i64>(0)?,
+                            out.get::<i64>(1)?,
+                            out.get::<i64>(2)?,
+                            out.get::<i64>(3)?,
+                            out.get::<i64>(4)?,
+                            out.get::<i64>(5)?,
+                            out.get::<i64>(6)?,
+                        ))
+                    });
+                if result.is_err() {
+                    conn.rollback()?;
+                }
+                result
+            })
+            .await?;
+        if errcode == 1 {
+            return Err(Error::LeaseNotFound(lease));
+        }
+        if errcode != 0 {
+            return Err(Error::Backend(
+                format!("put_one unexpected errcode: {errcode}").into(),
+            ));
+        }
+        let prev_kv = if need_prev && prev_live != 0 && prev_id != 0 {
+            self.prev_by_id(prev_id).await?
+        } else {
+            None
+        };
+        let (create_revision, version) = if prev_live != 0 {
+            (prev_create, prev_version + 1)
+        } else {
+            (fresh, 1)
+        };
+        Ok(PutOneOutcome {
+            revision: fresh,
+            prev_kv,
+            prev_existed: prev_live != 0,
+            old_lease: prev_lease,
+            kv: Some(KeyValue {
+                key: Bytes::copy_from_slice(&req.key),
+                value: Bytes::from(value_vec),
+                create_revision,
+                mod_revision: fresh,
+                version,
+                lease,
+            }),
+        })
+    }
+
+    /// Single-statement unconditional delete: one `COMMIT_DEL_ONE` round
+    /// trip. A missing key is a no-op reporting the current revision.
+    async fn put_one_delete(&self, req: PutOneIntent) -> Result<PutOneOutcome> {
+        let key = String::from_utf8_lossy(&req.key).into_owned();
+        let need_prev = req.need_prev_value;
+        // OUT order: fresh, prev_id, prev_live, prev_lease.
+        let (fresh, prev_id, prev_live, prev_lease): (i64, i64, i64, i64) = self
+            .run_blocking(move |conn, _| {
+                let result = conn
+                    .execute(
+                        COMMIT_DEL_ONE,
+                        &[
+                            &key,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                            &oracledb::DB_TYPE_NUMBER,
+                        ],
+                    )
+                    .and_then(|mut result| {
+                        let out = result.out_bind_data();
+                        Ok((
+                            out.get::<i64>(0)?,
+                            out.get::<i64>(1)?,
+                            out.get::<i64>(2)?,
+                            out.get::<i64>(3)?,
+                        ))
+                    });
+                if result.is_err() {
+                    conn.rollback()?;
+                }
+                result
+            })
+            .await?;
+        let prev_kv = if need_prev && prev_live != 0 && prev_id != 0 {
+            self.prev_by_id(prev_id).await?
+        } else {
+            None
+        };
+        Ok(PutOneOutcome {
+            revision: fresh,
+            prev_kv,
+            prev_existed: prev_live != 0,
+            old_lease: prev_lease,
+            kv: None,
+        })
+    }
+
+    /// Composed fallback for puts the single-statement shape cannot serve:
+    /// ignore flags (need the predecessor value in Rust), empty values, and
+    /// values larger than `RAW(2000)`. Same unit discipline as the guarded
+    /// path (one `begin_unit`/`end_unit` pair, lease ops left to the caller),
+    /// with identical semantics to the SQLite fast path.
+    async fn put_one_fallback(&self, req: PutOneIntent) -> Result<PutOneOutcome> {
+        self.begin_unit().await?;
+        let r = self.put_one_fallback_inner(&req).await;
+        match r {
+            Ok(outcome) => self.end_unit(true).await.map(|()| outcome),
+            Err(e) => {
+                let _ = self.end_unit(false).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn put_one_fallback_inner(&self, req: &PutOneIntent) -> Result<PutOneOutcome> {
+        let key = String::from_utf8_lossy(&req.key).into_owned();
+        let head: Option<Row> = self
+            .query_row(
+                "SELECT created, id FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY",
+                vec![],
+            )
+            .await?;
+        let (head_rev, head_id) = match head {
+            Some(row) => (row.get_int(0)?.max(1), row.get_int(1)?.max(1)),
+            None => (1, 1),
+        };
+        // Full predecessor row, including the value for ignore resolution.
+        let prev_sql = format!(
+            "SELECT id, CASE WHEN deleted = 0 THEN created END, create_revision, \
+             lease, version, value FROM rine WHERE name = {} ORDER BY id DESC \
+             FETCH FIRST 1 ROWS ONLY",
+            OracleDialect::bind(1),
+        );
+        let prev: Option<FallbackPrev> = self
+            .query_row(&prev_sql, vec![SqlValue::Str(key.clone())])
+            .await?
+            .map(|row| {
+                Ok((
+                    row.get_int(0)?,
+                    row.get_int(1).ok(),
+                    row.get_int(2)?,
+                    row.get_int(3)?,
+                    row.get_int(4)?,
+                    row.get_bytes(5)?,
+                ))
+            })
+            .transpose()?;
+        // Tombstones read as missing: only the live row counts, mirroring
+        // the KV layer's point reads.
+        let live = prev.as_ref().filter(|(_, live, ..)| live.is_some());
+        let (value, lease) = match (req.ignore_value, req.ignore_lease) {
+            (false, false) => (
+                req.value.clone().map(|v| v.to_vec()).unwrap_or_default(),
+                req.lease,
+            ),
+            _ => {
+                let Some((_, _, _, prev_lease, _, prev_value)) = live else {
+                    return Err(Error::InvalidArgument(
+                        "etcdserver: ignore_value/ignore_lease on missing key".into(),
+                    ));
+                };
+                (
+                    if req.ignore_value {
+                        prev_value.clone()
+                    } else {
+                        req.value.clone().map(|v| v.to_vec()).unwrap_or_default()
+                    },
+                    if req.ignore_lease {
+                        *prev_lease
+                    } else {
+                        req.lease
+                    },
+                )
+            }
+        };
+        if lease != 0
+            && self
+                .query_row(
+                    &OracleDialect::lease_select_sql(),
+                    vec![SqlValue::Int(lease)],
+                )
+                .await?
+                .is_none()
+        {
+            return Err(Error::LeaseNotFound(lease));
+        }
+        let fresh = head_rev + 1;
+        let new_id = head_id + 1;
+        let previous = prev.as_ref().map_or(0, |(id, ..)| *id);
+        let (create_revision, version) = match live {
+            Some((_, _, prev_create, _, prev_version, _)) => (*prev_create, prev_version + 1),
+            None => (fresh, 1),
+        };
+        let mut statements = Vec::with_capacity(2);
+        if prev.is_some() {
+            statements.push((
+                OracleDialect::set_deleted_by_id_sql().into(),
+                vec![SqlValue::Int(new_id), SqlValue::Int(previous)],
+            ));
+        }
+        statements.push((
+            OracleDialect::insert_event_sql(),
+            vec![
+                SqlValue::Int(new_id),
+                SqlValue::Str(key),
+                SqlValue::Int(fresh),
+                SqlValue::Int(0),
+                SqlValue::Int(create_revision),
+                SqlValue::Int(previous),
+                SqlValue::Int(lease),
+                SqlValue::Int(version),
+                SqlValue::Bytes(value.clone()),
+            ],
+        ));
+        self.execute_batch(statements).await?;
+        let prev_kv = live.map(
+            |(_, _, prev_create, prev_lease, prev_version, prev_value)| KeyValue {
+                key: Bytes::copy_from_slice(&req.key),
+                value: Bytes::from(prev_value.clone()),
+                create_revision: *prev_create,
+                mod_revision: live.and_then(|(_, rev, ..)| *rev).unwrap_or(fresh),
+                version: *prev_version,
+                lease: *prev_lease,
+            },
+        );
+        Ok(PutOneOutcome {
+            revision: fresh,
+            prev_kv: req.need_prev_value.then_some(prev_kv).flatten(),
+            prev_existed: live.is_some(),
+            old_lease: live.map_or(0, |(_, _, _, l, _, _)| *l),
+            kv: Some(KeyValue {
+                key: Bytes::copy_from_slice(&req.key),
+                value: Bytes::from(value),
+                create_revision,
+                mod_revision: fresh,
+                version,
+                lease,
+            }),
+        })
+    }
 }
 
 /// Classify driver errors at the boundary, where the typed `oracledb::Error`
@@ -549,6 +854,180 @@ BEGIN
     END IF;
 END;";
 
+// Unconditional single-key put in one unit: same lock and head/predecessor
+// lookup as [`COMMIT_PUT`], but the predecessor is linked onto instead of
+// validated (last-writer-wins) and an unknown non-zero lease aborts. The
+// ignore flags are resolved by the caller selecting the composed fallback
+// (they are rare; the fast path stays branch-free). OUT binds are all
+// NUMBERs: the predecessor value is only needed for `--prev-kv` responses
+// and watching `PrevKv`, which the caller fetches by `prev_id` when it
+// asked for it. `errcode` is 0 on write, 1 on unknown lease.
+const COMMIT_PUT_ONE: &str = r"
+DECLARE
+    k rine.name%TYPE := :key;
+    v RAW(2000) := :value;
+    req_lease NUMBER := :lease;
+    head_id NUMBER := 1;
+    head_rev NUMBER := 1;
+    prev_id NUMBER := 0;
+    prev_live_rev NUMBER;
+    prev_create NUMBER := 0;
+    prev_ver NUMBER := 0;
+    prev_lease NUMBER := 0;
+    lease_ok NUMBER := 1;
+BEGIN
+    LOCK TABLE rine IN EXCLUSIVE MODE;
+    BEGIN
+        SELECT id, created INTO head_id, head_rev
+        FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        head_id := 1;
+        head_rev := 1;
+    END;
+    BEGIN
+        SELECT id, CASE WHEN deleted = 0 THEN created END, create_revision, lease, version
+        INTO prev_id, prev_live_rev, prev_create, prev_lease, prev_ver
+        FROM rine WHERE name = k ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        prev_id := 0;
+        prev_live_rev := NULL;
+    END;
+    IF req_lease != 0 THEN
+        BEGIN
+            SELECT 1 INTO lease_ok FROM rine_leases WHERE id = req_lease;
+        EXCEPTION WHEN NO_DATA_FOUND THEN
+            lease_ok := 0;
+        END;
+    END IF;
+    IF lease_ok = 0 THEN
+        ROLLBACK;
+        :fresh := 0;
+        :prev_id := 0;
+        :prev_live := 0;
+        :prev_create := 0;
+        :prev_version := 0;
+        :prev_lease := 0;
+        :errcode := 1;
+    ELSE
+        head_id := GREATEST(head_id, 1) + 1;
+        head_rev := GREATEST(head_rev, 1) + 1;
+        IF prev_live_rev IS NOT NULL THEN
+            UPDATE rine SET deleted = head_id WHERE id = prev_id AND deleted = 0;
+        END IF;
+        INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision,
+                          lease, version, value)
+        VALUES (head_id, k, head_rev, 0, CASE WHEN prev_live_rev IS NULL THEN head_rev ELSE prev_create END,
+                prev_id, req_lease, CASE WHEN prev_live_rev IS NULL THEN 1 ELSE prev_ver + 1 END, TO_BLOB(v));
+        :fresh := head_rev;
+        :prev_id := prev_id;
+        :prev_live := CASE WHEN prev_live_rev IS NULL THEN 0 ELSE 1 END;
+        :prev_create := prev_create;
+        :prev_version := prev_ver;
+        :prev_lease := prev_lease;
+        :errcode := 0;
+        COMMIT WRITE IMMEDIATE WAIT;
+    END IF;
+END;";
+
+// Unconditional single-key delete in one unit: the tombstone twin of
+// [`COMMIT_PUT_ONE`]. A missing key is a no-op reporting the current
+// revision (no tombstone). No value or lease binds are needed.
+const COMMIT_DEL_ONE: &str = r"
+DECLARE
+    k rine.name%TYPE := :key;
+    head_id NUMBER := 1;
+    head_rev NUMBER := 1;
+    prev_id NUMBER := 0;
+    prev_live_rev NUMBER;
+    prev_lease NUMBER := 0;
+BEGIN
+    LOCK TABLE rine IN EXCLUSIVE MODE;
+    BEGIN
+        SELECT id, created INTO head_id, head_rev
+        FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        head_id := 1;
+        head_rev := 1;
+    END;
+    BEGIN
+        SELECT id, CASE WHEN deleted = 0 THEN created END, lease
+        INTO prev_id, prev_live_rev, prev_lease
+        FROM rine WHERE name = k ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        prev_id := 0;
+        prev_live_rev := NULL;
+    END;
+    IF prev_live_rev IS NULL THEN
+        :fresh := GREATEST(head_rev, 1);
+        :prev_id := 0;
+        :prev_live := 0;
+        :prev_lease := 0;
+        ROLLBACK;
+    ELSE
+        head_id := GREATEST(head_id, 1) + 1;
+        head_rev := GREATEST(head_rev, 1) + 1;
+        UPDATE rine SET deleted = head_id WHERE id = prev_id AND deleted = 0;
+        INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision,
+                          lease, version, value)
+        VALUES (head_id, k, head_rev, 1, 0, prev_id, 0, 0, NULL);
+        :fresh := head_rev;
+        :prev_id := prev_id;
+        :prev_live := 1;
+        :prev_lease := prev_lease;
+        COMMIT WRITE IMMEDIATE WAIT;
+    END IF;
+END;";
+
+// Tombstone twin of [`COMMIT_PUT`]: same lock, same head/predecessor
+// lookup, same expected-revision validation, but the event row is a
+// tombstone (`deleted = 1`, zeroed create revision, no lease, version 0,
+// NULL value) and no value bind is needed.
+const COMMIT_DEL: &str = r"
+DECLARE
+    k rine.name%TYPE := :key;
+    expected NUMBER := :expected;
+    head_id NUMBER := 1;
+    head_rev NUMBER := 1;
+    prev_id NUMBER := 0;
+    live_rev NUMBER;
+BEGIN
+    LOCK TABLE rine IN EXCLUSIVE MODE;
+    BEGIN
+        SELECT id, created INTO head_id, head_rev
+        FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        head_id := 1;
+        head_rev := 1;
+    END;
+    BEGIN
+        SELECT id, CASE WHEN deleted = 0 THEN created END
+        INTO prev_id, live_rev
+        FROM rine WHERE name = k ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        prev_id := 0;
+        live_rev := NULL;
+    END;
+    IF NVL(live_rev, -1) != NVL(expected, -1) THEN
+        ROLLBACK;
+        :fresh := 0;
+    ELSE
+        head_id := GREATEST(head_id, 1) + 1;
+        head_rev := GREATEST(head_rev, 1) + 1;
+        IF live_rev IS NOT NULL THEN
+            UPDATE rine SET deleted = head_id WHERE id = prev_id AND deleted = 0;
+        END IF;
+        INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision,
+                          lease, version, value)
+        VALUES (head_id, k, head_rev, 1, 0, prev_id, 0, 0, NULL);
+        :fresh := head_rev;
+        COMMIT WRITE IMMEDIATE WAIT;
+    END IF;
+END;";
+
+// Full predecessor row for the composed fallback: physical id, live created
+// revision (`None` for tombstones), create revision, lease, version, value.
+type FallbackPrev = (i64, Option<i64>, i64, i64, i64, Vec<u8>);
+
 #[async_trait]
 impl SqlExecutor for OracleDb {
     async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
@@ -590,6 +1069,45 @@ impl SqlExecutor for OracleDb {
             return Err(Error::Conflict);
         }
         Ok(Some(fresh))
+    }
+
+    async fn try_commit_delete(&self, event: &Event) -> Result<Option<Revision>> {
+        if !event.deleted || event.kv.is_some() {
+            return Ok(None);
+        }
+        let key = String::from_utf8_lossy(&event.key).into_owned();
+        let expected = event.prev_kv.as_ref().map(|kv| kv.mod_revision);
+        let fresh = self
+            .run_blocking(move |conn, _| {
+                let result = conn
+                    .execute(COMMIT_DEL, &[&key, &expected, &oracledb::DB_TYPE_NUMBER])
+                    .and_then(|mut result| result.out_bind_data().get::<i64>(0));
+                if result.is_err() {
+                    conn.rollback()?;
+                }
+                result
+            })
+            .await?;
+        if fresh == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(Some(fresh))
+    }
+
+    async fn put_one(&self, req: PutOneIntent) -> Result<PutOneOutcome> {
+        if req.deleted {
+            return self.put_one_delete(req).await;
+        }
+        // Single-statement fast path for ordinary small values (mirrors the
+        // 1..=2000 RAW bound of `try_commit_put`): the exception paths below
+        // run a composed unit instead, with identical semantics.
+        let fast = matches!(req.value.as_deref(), Some(v) if (1..=2000).contains(&v.len()))
+            && !req.ignore_value
+            && !req.ignore_lease;
+        if fast {
+            return self.put_one_fast(req).await;
+        }
+        self.put_one_fallback(req).await
     }
 
     async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
