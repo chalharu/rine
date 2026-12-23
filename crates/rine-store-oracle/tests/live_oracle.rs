@@ -406,13 +406,14 @@ async fn live_key_order_matches_byte_order() {
     }
     keys.sort();
     let prefix = format!("{ns}/");
-    // `[0]`-style open end would also match later keyspaces; bound it.
-    let mut end = prefix.clone().into_bytes();
-    end.push(0xff);
+    // Bound the scan with valid UTF-8 (`/` < `0`): an open `[0]` end would
+    // also match later keyspaces, and a 0xFF byte is not valid UTF-8 (the
+    // backend must reject it — see the invalid-key test below).
+    let end = format!("{ns}0");
     let (_, rows, count) = backend
         .list(
             prefix.as_bytes(),
-            Some(end.as_slice()),
+            Some(end.as_bytes()),
             ListOptions::default(),
         )
         .await
