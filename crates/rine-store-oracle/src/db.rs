@@ -445,6 +445,11 @@ fn query_all_on(
 /// A failed close discards the session (no `push_idle`); a failed query
 /// with a clean rollback returns the session, otherwise it is dropped as
 /// well so no dirty session ever re-enters the pool.
+///
+/// ORA-01466 (DDL committed inside the snapshot window — e.g. a parallel
+/// test runner's DROP/CREATE, or a rolling upgrade adding an index) is
+/// retried on a fresh snapshot up to three attempts, which is Oracle's
+/// documented recovery. Anything else fails fast.
 fn query_batch_snapshot_blocking(
     pool: &SessionPool,
     claim: Claim,
@@ -452,27 +457,43 @@ fn query_batch_snapshot_blocking(
 ) -> Result<Vec<Vec<Row>>> {
     let (conn, permit) = pool.establish(claim)?;
     let empty: Vec<&dyn ToDbValue> = Vec::new();
-    if let Err(e) = conn.execute("SET TRANSACTION READ ONLY", &empty) {
-        return pool.settle(conn, permit, Err(e));
-    }
-    let mut out = Vec::with_capacity(statements.len());
-    for (sql, params) in &statements {
-        match query_all_on(&conn, sql, params) {
-            Ok(rows) => out.push(rows),
-            Err(query_err) => {
+    for attempt in 1..=3u8 {
+        if let Err(e) = conn.execute("SET TRANSACTION READ ONLY", &empty) {
+            return pool.settle(conn, permit, Err(e));
+        }
+        let mut out = Vec::with_capacity(statements.len());
+        let mut failed = None;
+        for (sql, params) in &statements {
+            match query_all_on(&conn, sql, params) {
+                Ok(rows) => out.push(rows),
+                Err(query_err) => {
+                    failed = Some(query_err);
+                    break;
+                }
+            }
+        }
+        match failed {
+            None => {
+                if let Err(end_err) = conn.rollback() {
+                    return Err(cvt_error(end_err));
+                }
+                pool.push_idle(conn, permit);
+                return Ok(out);
+            }
+            Some(query_err) => {
+                let retryable = query_err.db_error_code() == Some(1466) && attempt < 3;
                 if conn.rollback().is_err() {
                     return Err(cvt_error(query_err));
+                }
+                if retryable {
+                    continue;
                 }
                 pool.push_idle(conn, permit);
                 return Err(cvt_error(query_err));
             }
         }
     }
-    if let Err(end_err) = conn.rollback() {
-        return Err(cvt_error(end_err));
-    }
-    pool.push_idle(conn, permit);
-    Ok(out)
+    unreachable!("bounded snapshot attempts always return");
 }
 
 /// Group statements by SQL text, preserving first-appearance order, so each
