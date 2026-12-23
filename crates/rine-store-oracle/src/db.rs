@@ -438,72 +438,33 @@ fn query_all_on(
     Ok(out)
 }
 
-/// One consistent read-only snapshot for `query_batch` (blocking).
-///
-/// Opens `SET TRANSACTION READ ONLY` on an established pooled session,
-/// runs every statement, then rolls back. All statements share one SCN.
-/// A failed close discards the session (no `push_idle`); a failed query
-/// with a clean rollback returns the session, otherwise it is dropped as
-/// well so no dirty session ever re-enters the pool.
-///
-/// ORA-01466 (DDL committed inside the snapshot window — e.g. a parallel
-/// test runner's DROP/CREATE, or a rolling upgrade adding an index) is
-/// retried on a fresh snapshot up to three attempts, which is Oracle's
-/// documented recovery. Anything else fails fast.
-fn query_batch_snapshot_blocking(
+/// One pooled session for `query_batch` (blocking): every statement runs
+/// back-to-back on the same connection. No read transaction is opened on
+/// purpose — on Oracle XE a `SET TRANSACTION READ ONLY` snapshot
+/// deterministically fails with ORA-01466 for seconds after neighbouring
+/// DDL (DROP/CREATE churn, rolling-upgrade index adds), while
+/// statement-level reads ride through it. Mutual consistency of a batch
+/// comes from the
+/// caller holding the commit exclusion (`SqlBackend.writes`) for the whole
+/// batch on a single node: no commit or compaction watermark can land
+/// between the statements. A shared database with rival nodes would need a
+/// real snapshot mechanism; that HA setup is explicitly unverified
+/// (see README) and out of scope here.
+fn query_batch_blocking(
     pool: &SessionPool,
     claim: Claim,
     statements: Vec<(String, Vec<SqlValue>)>,
 ) -> Result<Vec<Vec<Row>>> {
     let (conn, permit) = pool.establish(claim)?;
-    let empty: Vec<&dyn ToDbValue> = Vec::new();
-    for attempt in 1..=3u8 {
-        // TEMPORARY DIAGNOSTIC (remove after ORA-01466 root-cause): trace
-        // snapshot attempts so the CI log shows the failing statement and
-        // whether the error carries a code.
-        eprintln!("rine-diag: snapshot attempt {attempt} over {} statements", statements.len());
-        if let Err(e) = conn.execute("SET TRANSACTION READ ONLY", &empty) {
-            eprintln!("rine-diag: SET failed: code={:?} err={e}", e.db_error_code());
-            return pool.settle(conn, permit, Err(e));
-        }
-        let mut out = Vec::with_capacity(statements.len());
-        let mut failed = None;
-        for (idx, (sql, params)) in statements.iter().enumerate() {
-            match query_all_on(&conn, sql, params) {
-                Ok(rows) => out.push(rows),
-                Err(query_err) => {
-                    eprintln!(
-                        "rine-diag: stmt {idx} failed: code={:?} err={query_err}",
-                        query_err.db_error_code()
-                    );
-                    failed = Some(query_err);
-                    break;
-                }
-            }
-        }
-        match failed {
-            None => {
-                if let Err(end_err) = conn.rollback() {
-                    return Err(cvt_error(end_err));
-                }
-                pool.push_idle(conn, permit);
-                return Ok(out);
-            }
-            Some(query_err) => {
-                let retryable = query_err.db_error_code() == Some(1466) && attempt < 3;
-                eprintln!("rine-diag: failed attempt {attempt}, retryable={retryable}");
-                if conn.rollback().is_err() {
-                    return Err(cvt_error(query_err));
-                }
-                if retryable {
-                    continue;
-                }
-                pool.push_idle(conn, permit);
-                return Err(cvt_error(query_err));
-            }
+    let mut out = Vec::with_capacity(statements.len());
+    for (sql, params) in &statements {
+        match query_all_on(&conn, sql, params) {
+            Ok(rows) => out.push(rows),
+            Err(e) => return pool.settle(conn, permit, Err(e)),
         }
     }
-    unreachable!("bounded snapshot attempts always return");
+    pool.push_idle(conn, permit);
+    Ok(out)
 }
 
 /// Group statements by SQL text, preserving first-appearance order, so each
@@ -714,17 +675,18 @@ impl SqlExecutor for OracleDb {
             .await
     }
 
-    /// Run related reads on one consistent snapshot.
+    /// Run related reads back-to-back on one pooled session.
     ///
-    /// Outside a commit unit this opens `SET TRANSACTION READ ONLY` on a
-    /// single pooled session, runs every statement, then rolls the
-    /// read-only transaction back. All statements therefore observe the
-    /// same SCN; statements can no longer straddle a concurrent commit.
-    /// Inside a commit unit the call rides the unit-pinned session instead:
-    /// the unit holds `LOCK TABLE rine IN EXCLUSIVE MODE`, so no rival
-    /// writer exists and statement-level reads are already mutually
-    /// consistent. A failed snapshot close discards the session instead of
-    /// returning it to the pool.
+    /// No read transaction is opened (a `SET TRANSACTION READ ONLY`
+    /// snapshot deterministically raises ORA-01466 on XE for seconds after
+    /// neighbouring DDL). Mutual consistency of the batch comes from the
+    /// caller: `SqlBackend` holds its commit exclusion for the whole batch,
+    /// so on a single node no commit or compaction watermark can land
+    /// between the statements. Inside a commit unit the call rides the
+    /// unit-pinned session instead: the unit holds
+    /// `LOCK TABLE rine IN EXCLUSIVE MODE`, so no rival writer exists at
+    /// all. A shared database with rival nodes would need a real snapshot
+    /// mechanism; that HA setup is explicitly unverified (see README).
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>> {
         if statements.is_empty() {
             return Ok(Vec::new());
@@ -733,7 +695,7 @@ impl SqlExecutor for OracleDb {
             let pool = Arc::clone(&self.pool);
             let claim = pool.claim().await?;
             return tokio::task::spawn_blocking(move || {
-                query_batch_snapshot_blocking(&pool, claim, statements)
+                query_batch_blocking(&pool, claim, statements)
             })
             .await
             .map_err(|e| Error::Backend(e.into()))?;
@@ -763,7 +725,7 @@ impl SqlExecutor for OracleDb {
                     .map_err(cvt_error);
             }
             drop(guard);
-            query_batch_snapshot_blocking(&pool, claim, statements)
+            query_batch_blocking(&pool, claim, statements)
         })
         .await
         .map_err(|e| Error::Backend(e.into()))?

@@ -347,10 +347,12 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     }
 
     async fn check_rev(&self, rev: Revision) -> Result<Revision> {
-        // Both watermarks in one `query_batch`, i.e. one read-only snapshot:
-        // current revision and compaction watermark can never straddle a
-        // concurrent commit (Oracle: SET TRANSACTION READ ONLY; SQLite: one
-        // read transaction; inside a commit unit: the table lock).
+        // Both watermarks in one `query_batch` under the caller's write
+        // exclusion (`Backend::list` holds it): on a single node no commit
+        // or compaction watermark can land between the two statements, so
+        // the FutureRev/Compacted bounds and the returned revision are
+        // mutually consistent. (SQLite additionally wraps the batch in one
+        // read transaction; inside a commit unit the table lock covers it.)
         let mut results = self
             .exec
             .query_batch(vec![
@@ -378,8 +380,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         Ok(cur)
     }
 
-    /// Backend-level range/list read without taking the write mutex. Reads the
-    /// committed state; inside a commit unit it observes the unit's snapshot.
+    /// Backend-level range/list read. The caller (`Backend::list`) holds the
+    /// write mutex for the whole call, so on a single node the batch sees
+    /// one committed state; inside a commit unit it observes the unit's
+    /// snapshot.
     async fn list_inner(
         &self,
         prefix: &[u8],
@@ -392,11 +396,12 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         self.list_history(prefix, range_end, opts).await
     }
 
-    /// Latest reads ride one read-only snapshot (revision + rows + count
-    /// in a single `query_batch`): rows come back in index order with
-    /// LIMIT, the count (when needed) from a covering index — no
-    /// `COUNT(*) OVER ()` sort over the full range. The `SqlExecutor`
-    /// contract guarantees all three observe the same snapshot.
+    /// Latest reads ride one `query_batch` (revision + rows + count) under
+    /// the caller's write exclusion: on a single node no commit can land
+    /// between the three statements, so header, rows, and count are
+    /// mutually consistent. Rows come back in index order with LIMIT, the
+    /// count (when needed) from a covering index — no `COUNT(*) OVER ()`
+    /// sort over the full range.
     async fn list_latest(
         &self,
         prefix: &[u8],
@@ -1191,12 +1196,12 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         if let Some(end) = range_end.filter(|end| !end.is_empty() && *end != [0]) {
             check_sql_key(end)?;
         }
-        // Latest reads run lock-free in one `query_batch` read transaction;
-        // historical reads take the write mutex so a concurrent compact
-        // cannot delete the history under the read.
-        if opts.revision <= 0 {
-            return self.list_inner(prefix, range_end, &opts).await;
-        }
+        // All reads hold the write mutex for the whole batch: on a single
+        // node no commit or compaction watermark can land between the
+        // statements of `check_rev`/`list_latest`/`list_history`, so
+        // header, rows, and count are mutually consistent. (Statement-level
+        // reads only; a shared database with rival nodes would need a real
+        // snapshot mechanism — that HA setup is explicitly unverified.)
         let _guard = self.writes.lock().await;
         self.list_inner(prefix, range_end, &opts).await
     }
@@ -2226,9 +2231,9 @@ mod tests {
     }
 
     /// 指摘1 (store side): latest header/rows/count ride one `query_batch`,
-    /// so a snapshot executor observes them atomically. A split into
-    /// separate round trips could straddle a commit even with a snapshot
-    /// executor for each trip.
+    /// so holding the write exclusion across the batch keeps them mutually
+    /// consistent on a single node. A split into separate round trips could
+    /// straddle a commit.
     #[tokio::test]
     async fn latest_batches_header_rows_count_in_one_call() {
         struct CountingExec {
@@ -2305,5 +2310,253 @@ mod tests {
         let _ = backend.list(b"k", None, ListOptions::default()).await.unwrap();
         assert_eq!(exec.batches.load(Ordering::SeqCst), 1);
         assert_eq!(exec.alls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Barrier-instrumented executor: real in-memory state for both reads
+    /// and writes, with a gate that suspends a read batch between
+    /// statement 0 and statement 1. Lets a test park a concurrent commit
+    /// in the worst possible slot deterministically: the commit goes
+    /// through the real `Backend::commit` (so it respects the store's
+    /// exclusion), while the gate only controls timing.
+    struct BarrierDb {
+        rev: Revision,
+        next_id: i64,
+        live: BTreeMap<String, (i64, Bytes, Revision, Revision, i64)>,
+    }
+
+    struct BarrierExec {
+        state: Mutex<BarrierDb>,
+        entered: tokio::sync::mpsc::UnboundedSender<()>,
+        proceed: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl BarrierExec {
+        fn new(
+            entered: tokio::sync::mpsc::UnboundedSender<()>,
+            proceed: tokio::sync::oneshot::Receiver<()>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(BarrierDb {
+                    rev: 1,
+                    next_id: 0,
+                    live: BTreeMap::new(),
+                }),
+                entered,
+                proceed: Mutex::new(Some(proceed)),
+            }
+        }
+
+        fn kv_row(id: i64, name: &str, value: &Bytes, mod_rev: Revision, create_rev: Revision, version: i64) -> Row {
+            Row {
+                values: vec![
+                    SqlValue::Int(id),
+                    SqlValue::Str(name.to_string()),
+                    SqlValue::Int(mod_rev),
+                    SqlValue::Int(0),
+                    SqlValue::Int(create_rev),
+                    SqlValue::Int(0),
+                    SqlValue::Int(0),
+                    SqlValue::Int(version),
+                    SqlValue::Bytes(value.to_vec()),
+                ],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SqlExecutor for BarrierExec {
+        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+            Ok(1)
+        }
+        async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            let mut state = self.state.lock().await;
+            for (sql, params) in &statements {
+                if sql.starts_with("INSERT") {
+                    let (Some(id), Some(name), Some(created), Some(deleted)) = (
+                        as_int(&params[0]),
+                        as_str(&params[1]),
+                        as_int(&params[2]),
+                        as_int(&params[3]),
+                    ) else {
+                        return Err(Error::Backend("bad insert params".into()));
+                    };
+                    state.rev = state.rev.max(created);
+                    state.next_id = state.next_id.max(id);
+                    let version = as_int(&params[7]).unwrap_or(1);
+                    let value = match &params[8] {
+                        SqlValue::Bytes(b) => Bytes::copy_from_slice(b),
+                        _ => Bytes::new(),
+                    };
+                    let create_rev = as_int(&params[4]).unwrap_or(created);
+                    if deleted == 1 {
+                        state.live.remove(&name);
+                    } else {
+                        state.live.insert(name, (id, value, created, create_rev, version));
+                    }
+                } else if sql.starts_with("UPDATE") {
+                    let Some(old_id) = as_int(&params[1]) else {
+                        return Err(Error::Backend("bad update params".into()));
+                    };
+                    state.live.retain(|_, (kid, _, _, _, _)| *kid != old_id);
+                }
+            }
+            Ok(())
+        }
+        async fn query_row(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            // Watermarks and the commit-state probe; anything else is absent.
+            let state = self.state.lock().await;
+            if sql.contains("rine_meta") {
+                return Ok(Some(Row {
+                    values: vec![SqlValue::Int(0)],
+                }));
+            }
+            Ok(Some(Row {
+                values: vec![SqlValue::Int(state.rev)],
+            }))
+        }
+        async fn query_all(&self, _sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            // Only the commit-state lookup reaches this fake.
+            let state = self.state.lock().await;
+            let mut rows = vec![Row {
+                values: vec![
+                    SqlValue::Int(state.rev),
+                    SqlValue::Int(state.next_id),
+                    SqlValue::Null,
+                ],
+            }];
+            for param in &params {
+                let SqlValue::Str(name) = param else {
+                    continue;
+                };
+                // Same shape GroupingExec uses: (Null, Null, name, id,
+                // live); version comes from prev_kv.
+                if let Some((kid, _value, live_rev, _create_rev, _version)) = state.live.get(name) {
+                    rows.push(Row {
+                        values: vec![
+                            SqlValue::Null,
+                            SqlValue::Null,
+                            SqlValue::Str(name.clone()),
+                            SqlValue::Int(*kid),
+                            SqlValue::Int(*live_rev),
+                        ],
+                    });
+                }
+            }
+            Ok(rows)
+        }
+        async fn query_batch(
+            &self,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<Vec<Vec<Row>>> {
+            let mut out = Vec::with_capacity(statements.len());
+            for (i, (sql, _params)) in statements.iter().enumerate() {
+                if sql.contains("rine_meta") {
+                    out.push(vec![Row {
+                        values: vec![SqlValue::Int(0)],
+                    }]);
+                    continue;
+                }
+                if i == 0 {
+                    let rev = self.state.lock().await.rev;
+                    out.push(vec![Row {
+                        values: vec![SqlValue::Int(rev)],
+                    }]);
+                    // Suspend the batch with the header pinned: the test
+                    // parks a concurrent commit exactly here.
+                    let _ = self.entered.send(());
+                    if let Some(rx) = self.proceed.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    continue;
+                }
+                let state = self.state.lock().await;
+                if i == 1 {
+                    out.push(
+                        state
+                            .live
+                            .iter()
+                            .map(|(name, (id, value, mod_rev, create_rev, version))| {
+                                Self::kv_row(*id, name, value, *mod_rev, *create_rev, *version)
+                            })
+                            .collect(),
+                    );
+                } else {
+                    out.push(vec![Row {
+                        values: vec![SqlValue::Int(state.live.len() as i64)],
+                    }]);
+                }
+            }
+            Ok(out)
+        }
+        async fn begin_unit(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn end_unit(&self, _commit: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 指摘1: a commit parked between the header read and the row read of
+    /// one latest batch must serialize behind it — header, rows, and count
+    /// stay mutually consistent. Without the write exclusion in
+    /// `Backend::list`, the parked commit lands mid-batch and the header
+    /// ends up older than a listed row. Deterministic: the gate (not
+    /// timing) decides the interleave.
+    #[tokio::test]
+    async fn latest_reads_cannot_straddle_a_commit() {
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+        let exec = Arc::new(BarrierExec::new(entered_tx, proceed_rx));
+        let backend = SqlBackend::<BarrierExec, TestDialect>::new(exec);
+        let seed = Bytes::from("p/a");
+        backend
+            .commit(
+                ReadSet {
+                    points: vec![(seed.clone(), None)],
+                    ranges: vec![],
+                },
+                vec![put_event("p/a")],
+            )
+            .await
+            .unwrap();
+
+        let reader = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .list(b"p", Some(&[0]), ListOptions::default())
+                    .await
+            }
+        });
+        entered_rx.recv().await.expect("batch suspended after stmt 0");
+        let writer = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                let key = Bytes::from("p/b");
+                backend
+                    .commit(
+                        ReadSet {
+                            points: vec![(key.clone(), None)],
+                            ranges: vec![],
+                        },
+                        vec![put_event("p/b")],
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !writer.is_finished(),
+            "a commit parked mid-batch must serialize behind the read"
+        );
+        proceed_tx.send(()).unwrap();
+        let (header, kvs, count) = reader.await.unwrap().unwrap();
+        let wrev = writer.await.unwrap().unwrap();
+        assert!(
+            kvs.iter().all(|kv| kv.mod_revision <= header),
+            "no listed row may be newer than the header"
+        );
+        assert_eq!(count as usize, kvs.len());
+        assert!(header < wrev, "the read observed the pre-commit state");
     }
 }

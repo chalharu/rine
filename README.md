@@ -43,14 +43,20 @@ while the server is running.
 On Linux/musl, the `rine` binary uses mimalloc to reduce allocation overhead
 under concurrent gRPC traffic. Other targets keep their system allocator.
 
-Oracle serves latest range reads as rows plus count in one read-only
-snapshot (`SET TRANSACTION READ ONLY` on one pooled session; rows in index
-order with LIMIT, count from a covering index). Historical reads always use
-the revision-pinned snapshot query, so a concurrent commit can never make
-rows newer than the returned header. Single-key writes of 1–2,000 byte
-values can validate the predecessor and commit in one Oracle call. Writes
-still serialize across nodes and wait for durable commit; deploy Rine close
-to Oracle to reduce the remaining latency.
+Oracle serves latest range reads as rows plus count from one pooled
+session, back-to-back, while holding the commit exclusion: on a single
+node no commit or compaction watermark can land between header, rows, and
+count (rows in index order with LIMIT, count from a covering index).
+Historical reads always use the revision-pinned snapshot query, so a
+concurrent commit can never make rows newer than the returned header.
+Single-key writes of 1–2,000 byte values can validate the predecessor and
+commit in one Oracle call. Writes still serialize across nodes and wait for
+durable commit; deploy Rine close to Oracle to reduce the remaining
+latency. Deliberately no `SET TRANSACTION READ ONLY` snapshots: on XE
+they deterministically raise ORA-01466 for seconds after neighbouring DDL,
+while statement-level reads ride through it. A shared database with rival
+nodes would need a real snapshot mechanism; that HA setup is
+explicitly unverified (see below).
 
 With an Oracle wallet (`tnsnames.ora` + `ewallet.pem`) and a TNS alias:
 
@@ -201,6 +207,10 @@ full scans.
 - Lease attach is not atomic with the guarded write (read-modify-write
   under the commit unit, then attach). The apiserver storage layer barely
   uses etcd leases, so this stays a documented limitation.
+- Read consistency is guaranteed for a single rine node per database
+  (commit exclusion serializes batches). Several nodes sharing one Oracle
+  database would need a real cross-process snapshot; that HA setup is
+  unverified and out of scope.
 - Auth/RBAC, Snapshot, cluster membership changes, quota, and alarms are
   not implemented (out of scope for the apiserver datastore).
 
