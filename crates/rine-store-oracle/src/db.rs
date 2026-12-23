@@ -458,15 +458,24 @@ fn query_batch_snapshot_blocking(
     let (conn, permit) = pool.establish(claim)?;
     let empty: Vec<&dyn ToDbValue> = Vec::new();
     for attempt in 1..=3u8 {
+        // TEMPORARY DIAGNOSTIC (remove after ORA-01466 root-cause): trace
+        // snapshot attempts so the CI log shows the failing statement and
+        // whether the error carries a code.
+        eprintln!("rine-diag: snapshot attempt {attempt} over {} statements", statements.len());
         if let Err(e) = conn.execute("SET TRANSACTION READ ONLY", &empty) {
+            eprintln!("rine-diag: SET failed: code={:?} err={e}", e.db_error_code());
             return pool.settle(conn, permit, Err(e));
         }
         let mut out = Vec::with_capacity(statements.len());
         let mut failed = None;
-        for (sql, params) in &statements {
+        for (idx, (sql, params)) in statements.iter().enumerate() {
             match query_all_on(&conn, sql, params) {
                 Ok(rows) => out.push(rows),
                 Err(query_err) => {
+                    eprintln!(
+                        "rine-diag: stmt {idx} failed: code={:?} err={query_err}",
+                        query_err.db_error_code()
+                    );
                     failed = Some(query_err);
                     break;
                 }
@@ -482,6 +491,7 @@ fn query_batch_snapshot_blocking(
             }
             Some(query_err) => {
                 let retryable = query_err.db_error_code() == Some(1466) && attempt < 3;
+                eprintln!("rine-diag: failed attempt {attempt}, retryable={retryable}");
                 if conn.rollback().is_err() {
                     return Err(cvt_error(query_err));
                 }
