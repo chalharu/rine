@@ -289,7 +289,7 @@ jobs:
       contents: read
     services:
       oracle:
-        image: gvenzl/oracle-xe:21.3.0-slim@sha256:ecdf4302ac3d134e1bac5ef6e0c223c2d0f4d4d2b6d551aa79b234f1ab8f792
+        image: gvenzl/oracle-xe:21.3.0-slim@sha256:ecdf4302ac3d134e1bac5ef6e0c223c2d0f4d4d2b6d551aa79b2346f1ab8f792
         env:
           ORACLE_PASSWORD: TestPass123_
           APP_USER: rine
