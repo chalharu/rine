@@ -28,6 +28,11 @@ const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX rine_name_id_index ON rine(name, id)",
     "CREATE INDEX rine_id_deleted_index ON rine(id, deleted)",
     "CREATE UNIQUE INDEX rine_name_prev_revision_index ON rine(name, prev_revision)",
+    // Revision-ordered scan for watch replay (`events_sql`) and compaction
+    // deletes. History grows unboundedly; without this, both degrade to a
+    // full scan as revisions accumulate. Converges on pre-existing tables
+    // via the tolerated `AlreadyExists` path in `ensure_schema`.
+    "CREATE INDEX rine_created_index ON rine(created)",
 ];
 
 /// Oracle SQL dialect. Named bind style (`:1`, `:2`, ...).

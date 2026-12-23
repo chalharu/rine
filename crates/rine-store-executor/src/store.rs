@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     marker::PhantomData,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,7 +14,7 @@ use bytes::Bytes;
 use rine_etcd::{
     backend::{
         BROADCAST_CAP, Backend, Event, KeyValue, LeaseId, LeaseState, ListOptions, ObservedRange,
-        ReadSet, Revision, in_range,
+        ReadSet, Revision, StorageStats, in_range,
     },
     error::{Error, Result},
 };
@@ -37,7 +40,19 @@ pub struct SqlBackend<E: SqlExecutor, D: Dialect> {
     /// single commit unit. Contending commits batch; a solo commit behaves
     /// exactly as before (no wait window, no size cap).
     pending: Arc<Mutex<VecDeque<PendingCommit>>>,
+    /// In-process row counters for `/metrics` (O(1) per scrape, no scans).
+    /// Backfilled once at startup; updated on every commit/compact in this
+    /// process. With a shared database, rival nodes' writes are invisible
+    /// here — use the DB's own space accounting for capacity planning.
+    stats: Arc<BackendStats>,
     _dialect: PhantomData<D>,
+}
+
+/// O(1) row counters backing [`Backend::storage_stats`].
+#[derive(Default)]
+struct BackendStats {
+    history: AtomicI64,
+    live: AtomicI64,
 }
 
 /// One queued commit request. Each request is answered through its own
@@ -56,6 +71,7 @@ impl<E: SqlExecutor, D: Dialect> Clone for SqlBackend<E, D> {
             tx: self.tx.clone(),
             writes: self.writes.clone(),
             pending: self.pending.clone(),
+            stats: self.stats.clone(),
             _dialect: PhantomData,
         }
     }
@@ -77,6 +93,8 @@ struct GroupBuild {
     statements: Vec<(String, Vec<SqlValue>)>,
     staged_events: Vec<Event>,
     staged: Vec<StagedEntry>,
+    history_add: i64,
+    live_delta: i64,
 }
 
 impl GroupBuild {
@@ -89,6 +107,8 @@ impl GroupBuild {
             statements: Vec::new(),
             staged_events: Vec::new(),
             staged: Vec::new(),
+            history_add: 0,
+            live_delta: 0,
         }
     }
 
@@ -122,6 +142,16 @@ impl GroupBuild {
         let assigned = self.fresh;
         self.fresh += 1;
         let id_before = self.id;
+        for e in &events {
+            let old_live = self
+                .latest
+                .get(&key_str(&e.key))
+                .and_then(|(_, live)| *live)
+                .is_some() as i64;
+            let new_live = e.kv.is_some() as i64;
+            self.live_delta += new_live - old_live;
+        }
+        self.history_add += events.len() as i64;
         stage_events::<D>(
             &events,
             &self.latest,
@@ -162,6 +192,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             tx,
             writes: Arc::new(Mutex::new(())),
             pending: Arc::new(Mutex::new(VecDeque::new())),
+            stats: Arc::new(BackendStats::default()),
             _dialect: PhantomData,
         }
     }
@@ -316,7 +347,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     }
 
     async fn check_rev(&self, rev: Revision) -> Result<Revision> {
-        // Both watermarks in one trip (a single blocking call on Oracle).
+        // Both watermarks in one `query_batch`, i.e. one read-only snapshot:
+        // current revision and compaction watermark can never straddle a
+        // concurrent commit (Oracle: SET TRANSACTION READ ONLY; SQLite: one
+        // read transaction; inside a commit unit: the table lock).
         let mut results = self
             .exec
             .query_batch(vec![
@@ -358,10 +392,11 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         self.list_history(prefix, range_end, opts).await
     }
 
-    /// Latest reads ride one read transaction (revision + rows + count
+    /// Latest reads ride one read-only snapshot (revision + rows + count
     /// in a single `query_batch`): rows come back in index order with
     /// LIMIT, the count (when needed) from a covering index — no
-    /// `COUNT(*) OVER ()` sort over the full range.
+    /// `COUNT(*) OVER ()` sort over the full range. The `SqlExecutor`
+    /// contract guarantees all three observe the same snapshot.
     async fn list_latest(
         &self,
         prefix: &[u8],
@@ -416,16 +451,21 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         range_end: Option<&[u8]>,
         opts: &ListOptions,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
+        // `check_rev` validates compacted/future bounds on one snapshot and
+        // returns the current revision. Rows always come from the
+        // revision-pinned snapshot path (even when `revision == cur`): the
+        // former live-row shortcut could straddle a concurrent commit and
+        // return newer rows than the header. With rows pinned to `revision`
+        // and `cur >= revision`, header and rows can never contradict each
+        // other; a newer commit only makes the header stale by a revision,
+        // never the rows newer than the header.
         let cur = self.check_rev(opts.revision).await?;
-        let mut sql = D::list_history_sql(range_end);
         let mut params = vec![SqlValue::Str(key_str(prefix))];
         if let Some(end) = range_end.filter(|end| !end.is_empty() && *end != [0]) {
             params.push(SqlValue::Str(key_str(end)));
         }
-        if opts.revision > 0 && opts.revision < cur {
-            sql = D::snapshot_sql(range_end);
-            params.push(SqlValue::Int(opts.revision));
-        }
+        let sql = D::snapshot_sql(range_end);
+        params.push(SqlValue::Int(opts.revision));
         let rows = self.exec.query_all(&sql, params).await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -498,6 +538,19 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         let mut statements = Vec::new();
         stage_events::<D>(&events, &latest, &mut id, fresh, &mut statements);
         self.exec.execute_batch(statements).await?;
+        let mut live_delta = 0i64;
+        for e in &events {
+            let old_live = latest
+                .get(&key_str(&e.key))
+                .and_then(|(_, live)| *live)
+                .is_some() as i64;
+            let new_live = e.kv.is_some() as i64;
+            live_delta += new_live - old_live;
+        }
+        self.stats
+            .history
+            .fetch_add(events.len() as i64, Ordering::Relaxed);
+        self.stats.live.fetch_add(live_delta, Ordering::Relaxed);
         let rebased = events
             .into_iter()
             .map(|event| rebase(event, fresh))
@@ -578,6 +631,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             })
             && let Some(fresh) = self.exec.try_commit_put(event).await?
         {
+            self.stats.history.fetch_add(1, Ordering::Relaxed);
+            if event.prev_kv.is_none() {
+                self.stats.live.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.tx.send(vec![rebase(event.clone(), fresh)]);
             return Ok(fresh);
         }
@@ -640,6 +697,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             self.fail_staged(build, msg).await;
             return;
         }
+        self.stats
+            .history
+            .fetch_add(build.history_add, Ordering::Relaxed);
+        self.stats.live.fetch_add(build.live_delta, Ordering::Relaxed);
         for (respond, fresh, rebased) in build.staged {
             if !rebased.is_empty() {
                 let _ = self.tx.send(rebased);
@@ -954,6 +1015,31 @@ fn key_str(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
 
+/// SQL key space: `rine.name` is `VARCHAR2(630)`. Keys are UTF-8 (apiserver
+/// keys always are); anything else would be mangled by the lossy conversion
+/// above or fail inside Oracle, so reject it explicitly instead of silently
+/// colliding. The in-memory backend keeps raw byte keys and is unaffected.
+const MAX_SQL_KEY_BYTES: usize = 630;
+
+fn check_sql_key(key: &[u8]) -> Result<()> {
+    let s = std::str::from_utf8(key)
+        .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?;
+    if s.len() > MAX_SQL_KEY_BYTES {
+        return Err(Error::InvalidKey(format!(
+            "key exceeds {MAX_SQL_KEY_BYTES} bytes (got {})",
+            s.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_sql_keys<'a>(keys: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+    for key in keys {
+        check_sql_key(key)?;
+    }
+    Ok(())
+}
+
 fn row_to_kv(row: &Row) -> Result<KeyValue> {
     Ok(KeyValue {
         key: Bytes::from(row.get_str(1)?.into_bytes()),
@@ -1023,10 +1109,31 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn initialize(&self) -> Result<()> {
-        self.ensure_schema().await
+        self.ensure_schema().await?;
+        // One-time backfill for the O(1) metrics counters (one aggregate
+        // scan at startup, never per scrape). Fresh tables report zeros.
+        if let Ok(Some(row)) = self.exec.query_row(D::stats_backfill_sql(), vec![]).await {
+            let total = row.get_int(0).unwrap_or(0);
+            let live = if row.is_null(1) { 0 } else { row.get_int(1).unwrap_or(0) };
+            self.stats.history.store(total, Ordering::Relaxed);
+            self.stats.live.store(live, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     async fn commit(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
+        check_sql_keys(
+            reads
+                .points
+                .iter()
+                .map(|(k, _)| k.as_ref())
+                .chain(reads.ranges.iter().flat_map(|r| {
+                    std::iter::once(r.prefix.as_ref()).chain(r.range_end.as_deref())
+                }))
+                .chain(events.iter().flat_map(|e| {
+                    std::iter::once(e.key.as_ref()).chain(e.prev_kv.as_ref().map(|kv| kv.key.as_ref()))
+                })),
+        )?;
         // Run the commit unit detached: dropping this future (e.g. a
         // cancelled RPC) never leaves the database transaction open — the
         // unit always runs to completion with `end_unit` pairing
@@ -1039,6 +1146,31 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn commit_batch(&self, batches: Vec<(ReadSet, Vec<Event>)>) -> Vec<Result<Revision>> {
+        for (reads, events) in &batches {
+            if let Err(e) = check_sql_keys(
+                reads
+                    .points
+                    .iter()
+                    .map(|(k, _)| k.as_ref())
+                    .chain(reads.ranges.iter().flat_map(|r| {
+                        std::iter::once(r.prefix.as_ref()).chain(r.range_end.as_deref())
+                    }))
+                    .chain(events.iter().flat_map(|e| {
+                        std::iter::once(e.key.as_ref())
+                            .chain(e.prev_kv.as_ref().map(|kv| kv.key.as_ref()))
+                    })),
+            ) {
+                // `check_sql_keys` only emits `InvalidKey`; keep its message.
+                let msg = match e {
+                    Error::InvalidKey(m) => m,
+                    other => other.to_string(),
+                };
+                return batches
+                    .iter()
+                    .map(|_| Err(Error::InvalidKey(msg.clone())))
+                    .collect();
+            }
+        }
         // Same detachment as `commit`: the whole group runs to completion
         // even if the caller drops this future. A join failure (panic or
         // runtime shutdown) yields no per-request results; callers must
@@ -1055,6 +1187,10 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         range_end: Option<&[u8]>,
         opts: ListOptions,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
+        check_sql_key(prefix)?;
+        if let Some(end) = range_end.filter(|end| !end.is_empty() && *end != [0]) {
+            check_sql_key(end)?;
+        }
         // Latest reads run lock-free in one `query_batch` read transaction;
         // historical reads take the write mutex so a concurrent compact
         // cannot delete the history under the read.
@@ -1097,6 +1233,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         };
         // Chunked deletes are idempotent, so a same-revision double simply
         // converges; a newer compact subsumes our range, so we stop.
+        let mut deleted = 0i64;
         loop {
             {
                 let _guard = self.writes.lock().await;
@@ -1118,6 +1255,14 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             if n == 0 {
                 break;
             }
+            deleted += n as i64;
+        }
+        // Rival nodes' rows are invisible to this process's counters, so a
+        // shared-DB compact can overshoot: clamp at zero instead of going
+        // negative.
+        let prev = self.stats.history.fetch_sub(deleted, Ordering::Relaxed);
+        if prev - deleted < 0 {
+            self.stats.history.store(0, Ordering::Relaxed);
         }
         Ok(cur)
     }
@@ -1130,6 +1275,38 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             .flatten()
             .and_then(|r| r.get_int(0).ok())
             .unwrap_or(0)
+    }
+
+    async fn storage_stats(&self) -> StorageStats {
+        // Counters are O(1); watermarks are single-row lookups; oldest is an
+        // indexed MIN (no full scan). History/live are exact for a single
+        // node and may drift with a shared DB (see `stats` docs).
+        let history = self.stats.history.load(Ordering::Relaxed).max(0);
+        let live = self.stats.live.load(Ordering::Relaxed).max(0);
+        let current = self.current_rev_inner().await.unwrap_or(1).max(1);
+        let compacted = self.compacted_inner().await.unwrap_or(0).max(0);
+        let oldest = self
+            .exec
+            .query_row(D::oldest_rev_sql(), vec![])
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| {
+                if r.is_null(0) {
+                    None
+                } else {
+                    r.get_int(0).ok()
+                }
+            })
+            .unwrap_or(1)
+            .max(1);
+        StorageStats {
+            history_rows: history,
+            live_keys: live,
+            current_revision: current,
+            compacted_revision: compacted,
+            oldest_revision: oldest,
+        }
     }
 
     async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>> {
@@ -1940,5 +2117,193 @@ mod tests {
         revs.sort_unstable();
         revs.dedup();
         assert_eq!(revs.len(), 16);
+    }
+
+    /// Fake that records the history-read SQL and serves a fixed `cur = 5`.
+    /// `check_rev` is answered from `query_batch`; the history body from
+    /// `query_all`. The recorded SQL proves which path `list_history` took.
+    struct HistoryExec {
+        history_sql: Mutex<Option<String>>,
+        history_params: Mutex<Vec<SqlValue>>,
+        batch_calls: AtomicUsize,
+    }
+
+    impl HistoryExec {
+        fn new() -> Self {
+            Self {
+                history_sql: Mutex::new(None),
+                history_params: Mutex::new(Vec::new()),
+                batch_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn kv_row() -> Row {
+            Row {
+                values: vec![
+                    SqlValue::Int(1),
+                    SqlValue::Str("k".to_string()),
+                    SqlValue::Int(5),
+                    SqlValue::Int(0),
+                    SqlValue::Int(5),
+                    SqlValue::Int(0),
+                    SqlValue::Int(0),
+                    SqlValue::Int(1),
+                    SqlValue::Bytes(b"v".to_vec()),
+                ],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SqlExecutor for HistoryExec {
+        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+            Ok(0)
+        }
+        async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            Ok(())
+        }
+        async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            Ok(None)
+        }
+        async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            *self.history_sql.lock().await = Some(sql.to_string());
+            *self.history_params.lock().await = params;
+            Ok(vec![Self::kv_row()])
+        }
+        async fn query_batch(
+            &self,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<Vec<Vec<Row>>> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            // check_rev: (current_revision, compacted) on one snapshot.
+            assert_eq!(statements.len(), 2, "check_rev must batch both watermarks");
+            Ok(vec![
+                vec![Row {
+                    values: vec![SqlValue::Int(5)],
+                }],
+                vec![Row {
+                    values: vec![SqlValue::Int(0)],
+                }],
+            ])
+        }
+        async fn begin_unit(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn end_unit(&self, _commit: bool) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 指摘2: `revision == cur` must still read the revision-pinned snapshot.
+    /// The old live-row shortcut issued a live `deleted = 0` read with no
+    /// revision bind, so a commit between `check_rev` and the body returned
+    /// newer rows than the header. This test fails on that code (no
+    /// `snapshot_rank`, no revision bind) and passes on the snapshot path.
+    #[tokio::test]
+    async fn history_uses_snapshot_when_revision_equals_current() {
+        let exec = Arc::new(HistoryExec::new());
+        let backend = SqlBackend::<HistoryExec, TestDialect>::new(exec.clone());
+        let opts = ListOptions {
+            revision: 5,
+            ..Default::default()
+        };
+        let (rev, kvs, count) = backend.list(b"k", None, opts).await.unwrap();
+        assert_eq!(rev, 5);
+        assert_eq!(kvs.len(), 1);
+        assert_eq!(count, 1);
+        assert_eq!(kvs[0].mod_revision, 5);
+        let sql = exec.history_sql.lock().await.clone().expect("history read ran");
+        assert!(
+            sql.contains("snapshot_rank"),
+            "history at revision==cur must use snapshot SQL, got: {sql}"
+        );
+        let params = exec.history_params.lock().await.clone();
+        assert!(
+            params.iter().any(|p| matches!(p, SqlValue::Int(5))),
+            "snapshot SQL must bind the requested revision, got: {params:?}"
+        );
+        assert_eq!(exec.batch_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 指摘1 (store side): latest header/rows/count ride one `query_batch`,
+    /// so a snapshot executor observes them atomically. A split into
+    /// separate round trips could straddle a commit even with a snapshot
+    /// executor for each trip.
+    #[tokio::test]
+    async fn latest_batches_header_rows_count_in_one_call() {
+        struct CountingExec {
+            batches: AtomicUsize,
+            alls: AtomicUsize,
+        }
+        #[async_trait]
+        impl SqlExecutor for CountingExec {
+            async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+                Ok(0)
+            }
+            async fn execute_batch(
+                &self,
+                _statements: Vec<(String, Vec<SqlValue>)>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+                Ok(None)
+            }
+            async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+                self.alls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            async fn query_batch(
+                &self,
+                statements: Vec<(String, Vec<SqlValue>)>,
+            ) -> Result<Vec<Vec<Row>>> {
+                self.batches.fetch_add(1, Ordering::SeqCst);
+                // current_revision + rows (+ count when needed).
+                assert!(
+                    (1..=3).contains(&statements.len()),
+                    "unexpected batch size {}",
+                    statements.len()
+                );
+                Ok(statements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        if i == 0 || (statements.len() == 3 && i == 2) {
+                            vec![Row {
+                                values: vec![SqlValue::Int(1)],
+                            }]
+                        } else {
+                            vec![Row {
+                                values: vec![
+                                    SqlValue::Int(1),
+                                    SqlValue::Str("k".to_string()),
+                                    SqlValue::Int(1),
+                                    SqlValue::Int(0),
+                                    SqlValue::Int(1),
+                                    SqlValue::Int(0),
+                                    SqlValue::Int(0),
+                                    SqlValue::Int(1),
+                                    SqlValue::Bytes(b"v".to_vec()),
+                                ],
+                            }]
+                        }
+                    })
+                    .collect())
+            }
+            async fn begin_unit(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn end_unit(&self, _commit: bool) -> Result<()> {
+                Ok(())
+            }
+        }
+        let exec = Arc::new(CountingExec {
+            batches: AtomicUsize::new(0),
+            alls: AtomicUsize::new(0),
+        });
+        let backend = SqlBackend::<CountingExec, TestDialect>::new(exec.clone());
+        let _ = backend.list(b"k", None, ListOptions::default()).await.unwrap();
+        assert_eq!(exec.batches.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.alls.load(Ordering::SeqCst), 0);
     }
 }

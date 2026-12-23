@@ -311,6 +311,33 @@ impl Backend for MemoryBackend {
             .sum()
     }
 
+    async fn storage_stats(&self) -> crate::backend::StorageStats {
+        let g = self.inner.read().await;
+        let live = g.kvs.len() as i64;
+        let history_events: i64 = g.history.values().map(|v| v.len() as i64).sum();
+        // SQL counts one row per event plus one live row per key; mirror
+        // that shape here so the series moves the same way on write,
+        // delete, and compact in tests.
+        let history_rows = live + history_events + g.compacted.len() as i64;
+        let mut oldest = g.rev;
+        for kv in g.kvs.values() {
+            oldest = oldest.min(kv.mod_revision);
+        }
+        for r in g.history.keys() {
+            oldest = oldest.min(*r);
+        }
+        for kv in g.compacted.values() {
+            oldest = oldest.min(kv.mod_revision);
+        }
+        crate::backend::StorageStats {
+            history_rows,
+            live_keys: live,
+            current_revision: g.rev,
+            compacted_revision: g.compact_rev,
+            oldest_revision: oldest.max(1),
+        }
+    }
+
     async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>> {
         let g = self.inner.read().await;
         if from <= g.compact_rev {

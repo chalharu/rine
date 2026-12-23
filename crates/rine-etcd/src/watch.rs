@@ -12,13 +12,17 @@
 //! derive from the same total revision order and share the per-watcher
 //! `next_rev` cursor, so deliveries are gap-free and duplicate-free.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    backend::{Backend, Event, header, in_range},
+    backend::{Backend, Event, Revision, header, in_range},
     error::{Error, status_err},
     etcdserverpb::{
         WatchCancelRequest, WatchCreateRequest, WatchProgressRequest, WatchRequest, WatchResponse,
@@ -30,11 +34,80 @@ use crate::{
 };
 
 /// Cross-instance catch-up cadence: bounds the extra delay before a rival
-/// node's commit reaches local watchers. One range scan per stream per tick.
+/// node's commit reaches local watchers.
 const CATCH_UP_INTERVAL: Duration = Duration::from_millis(200);
 /// Revisions fetched per catch-up tick: bounds one catch-up after a long
 /// broadcast outage; the cursor simply resumes on the next tick.
 const CATCH_UP_MAX_SPAN: i64 = 512;
+/// Shared revision cache TTL: worst-case extra delay for a rival commit is
+/// `CATCH_UP_INTERVAL + REVISION_TTL`.
+const REVISION_TTL: Duration = Duration::from_millis(50);
+/// Shared events cache TTL, keyed by `(from, to)`. Events are immutable, so
+/// a cached range stays correct; a compaction that lands inside the TTL may
+/// delay the `Compacted` cancel until the cursor advances past the cache.
+const EVENTS_TTL: Duration = Duration::from_millis(200);
+
+/// Cached events range with its fetch time.
+type CachedEvents = HashMap<(Revision, Revision), (Vec<Event>, Instant)>;
+
+/// Process-wide catch-up sharing for one [`WatchService`].
+///
+/// Every `watch()` stream used to poll `current_revision` (and, on new
+/// data, `events`) on its own 200ms tick, so backend load grew with the
+/// stream count (apiserver opens one stream per resource type, hundreds
+/// with many CRDs). All streams on this service now share one cached
+/// revision and one cached events range per tick: steady-state poll load
+/// is O(1) in stream count. The per-watcher `next_rev` cursor is untouched,
+/// so gap-free/duplicate-free delivery is preserved.
+pub(crate) struct SharedWatchPoll {
+    backend: Arc<dyn Backend>,
+    rev: Mutex<Option<(Revision, Instant)>>,
+    events: Mutex<CachedEvents>,
+}
+
+impl SharedWatchPoll {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self {
+            backend,
+            rev: Mutex::new(None),
+            events: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Cached current revision; the lock is held across the fetch so
+    /// concurrent streams singleflight onto one backend query.
+    pub async fn current_revision(&self) -> Revision {
+        let mut guard = self.rev.lock().await;
+        if let Some((rev, at)) = *guard
+            && at.elapsed() < REVISION_TTL
+        {
+            return rev;
+        }
+        let rev = self.backend.current_revision().await;
+        *guard = Some((rev, Instant::now()));
+        rev
+    }
+
+    /// Cached events range; the lock is held across the fetch so concurrent
+    /// streams asking for the same `(from, to)` singleflight onto one
+    /// backend query. Only successes are cached, so a `Compacted` error
+    /// still reaches the caller.
+    pub async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>, Error> {
+        let mut guard = self.events.lock().await;
+        if let Some((cached, at)) = guard.get(&(from, to))
+            && at.elapsed() < EVENTS_TTL
+        {
+            return Ok(cached.clone());
+        }
+        let fetched = self.backend.events(from, to).await?;
+        guard.retain(|_, (_, at)| at.elapsed() < EVENTS_TTL);
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert((from, to), (fetched.clone(), Instant::now()));
+        Ok(fetched)
+    }
+}
 
 struct Watcher {
     /// Next undelivered revision. Advanced by both the broadcast fast path
@@ -93,11 +166,17 @@ fn to_proto_event(e: &Event, want_prev: bool) -> mvccpb::Event {
 pub(crate) struct WatchService {
     backend: Arc<dyn Backend>,
     metrics: Arc<Metrics>,
+    poll: Arc<SharedWatchPoll>,
 }
 
 impl WatchService {
     pub fn new(backend: Arc<dyn Backend>, metrics: Arc<Metrics>) -> Self {
-        Self { backend, metrics }
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        Self {
+            backend,
+            metrics,
+            poll,
+        }
     }
 }
 
@@ -114,6 +193,7 @@ impl Watch for WatchService {
                 let mut inbound = request.into_inner();
                 let backend = self.backend.clone();
                 let metrics = self.metrics.clone();
+                let poll = self.poll.clone();
                 // Watch IDs only need to be unique within this stream: the client
                 // binds each pending watch to the Created response on its own stream.
                 let mut next_id = 1i64;
@@ -172,7 +252,7 @@ impl Watch for WatchService {
                                         // Missed broadcasts: recover from the shared
                                         // log when retention allows; only truly
                                         // compacted watchers cancel (see `catch_up`).
-                                        catch_up(&backend, &metrics, &tx, &mut watchers).await;
+                                        catch_up(&poll, &metrics, &tx, &mut watchers).await;
                                         continue;
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -193,7 +273,7 @@ impl Watch for WatchService {
                                 }
                             }
                             _ = catchup.tick() => {
-                                catch_up(&backend, &metrics, &tx, &mut watchers).await;
+                                catch_up(&poll, &metrics, &tx, &mut watchers).await;
                             }
                         }
                     }
@@ -224,7 +304,7 @@ fn remove_watcher(watchers: &mut HashMap<i64, Watcher>, metrics: &Metrics, id: i
 }
 
 async fn catch_up(
-    backend: &Arc<dyn Backend>,
+    poll: &Arc<SharedWatchPoll>,
     metrics: &Metrics,
     tx: &mpsc::Sender<Result<WatchResponse, tonic::Status>>,
     watchers: &mut HashMap<i64, Watcher>,
@@ -238,12 +318,12 @@ async fn catch_up(
         .min()
         .unwrap_or(1)
         .max(1);
-    let cur = backend.current_revision().await;
+    let cur = poll.current_revision().await;
     if min_next > cur {
         return;
     }
     let to = (min_next + CATCH_UP_MAX_SPAN - 1).min(cur);
-    match backend.events(min_next, to).await {
+    match poll.events(min_next, to).await {
         Ok(hist) => {
             emit_new(watchers, tx, to, &hist).await;
         }
@@ -689,8 +769,9 @@ mod tests {
         watchers: &mut HashMap<i64, Watcher>,
     ) -> Vec<WatchResponse> {
         let metrics = Metrics::new();
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
         let (tx, mut rx) = mpsc::channel(16);
-        catch_up(backend, &metrics, &tx, watchers).await;
+        catch_up(&poll, &metrics, &tx, watchers).await;
         drop(tx);
         let mut out = Vec::new();
         while let Some(r) = rx.recv().await {
@@ -745,5 +826,164 @@ mod tests {
         assert!(out[0].compact_revision > 0);
         assert!(!watchers.contains_key(&7));
         assert!(watchers.contains_key(&8));
+    }
+
+    /// Catch-up poll load does not grow with the stream count: many
+    /// concurrent streams share one backend revision/events fetch per tick.
+    #[tokio::test]
+    async fn shared_poll_keeps_backend_queries_constant_in_streams() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::backend::{ListOptions, ReadSet};
+
+        struct Counting {
+            inner: MemoryBackend,
+            rev_calls: AtomicUsize,
+            event_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Backend for Counting {
+            async fn current_revision(&self) -> Revision {
+                self.rev_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.current_revision().await
+            }
+            async fn initialize(&self) -> crate::error::Result<()> {
+                Ok(())
+            }
+            async fn commit(
+                &self,
+                reads: ReadSet,
+                events: Vec<Event>,
+            ) -> crate::error::Result<Revision> {
+                self.inner.commit(reads, events).await
+            }
+            async fn list(
+                &self,
+                prefix: &[u8],
+                range_end: Option<&[u8]>,
+                opts: ListOptions,
+            ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+                self.inner.list(prefix, range_end, opts).await
+            }
+            async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+                self.inner.compact(revision).await
+            }
+            async fn db_size(&self) -> i64 {
+                0
+            }
+            async fn events(
+                &self,
+                from: Revision,
+                to: Revision,
+            ) -> crate::error::Result<Vec<Event>> {
+                self.event_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.events(from, to).await
+            }
+            fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+                self.inner.subscribe()
+            }
+            async fn lease_grant(
+                &self,
+                ttl: i64,
+                requested: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<crate::backend::LeaseId> {
+                self.inner.lease_grant(ttl, requested, now_ms).await
+            }
+            async fn lease_lookup(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+                self.inner.lease_lookup(id).await
+            }
+            async fn lease_keepalive(
+                &self,
+                id: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<Option<i64>> {
+                self.inner.lease_keepalive(id, now_ms).await
+            }
+            async fn lease_attach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: Vec<u8>,
+            ) -> crate::error::Result<bool> {
+                self.inner.lease_attach(id, key).await
+            }
+            async fn lease_detach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: &[u8],
+            ) -> crate::error::Result<()> {
+                self.inner.lease_detach(id, key).await
+            }
+            async fn lease_take_expired(
+                &self,
+                now_ms: u64,
+            ) -> crate::error::Result<Vec<(crate::backend::LeaseId, Vec<Vec<u8>>)>> {
+                self.inner.lease_take_expired(now_ms).await
+            }
+            async fn lease_revoke(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Vec<Vec<u8>>> {
+                self.inner.lease_revoke(id).await
+            }
+            async fn lease_ids(&self) -> crate::error::Result<Vec<crate::backend::LeaseId>> {
+                self.inner.lease_ids().await
+            }
+        }
+
+        let counting: Arc<Counting> = Arc::new(Counting {
+            inner: MemoryBackend::new(),
+            rev_calls: AtomicUsize::new(0),
+            event_calls: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn Backend> = counting.clone();
+        // One committed key so every stream has something to catch up on.
+        backend_with_keys(&backend).await;
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        // 16 streams polling at once share one revision fetch and one
+        // events fetch for the identical range.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let poll = poll.clone();
+            handles.push(tokio::spawn(async move {
+                let rev = poll.current_revision().await;
+                let _ = poll.events(2, rev).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 1);
+    }
+
+    async fn backend_with_keys(backend: &Arc<dyn Backend>) {
+        let key = bytes::Bytes::from_static(b"k");
+        backend
+            .commit(
+                ReadSet {
+                    points: vec![(key.clone(), None)],
+                    ranges: Vec::new(),
+                },
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key,
+                        value: bytes::Bytes::from_static(b"v"),
+                        create_revision: 2,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
     }
 }

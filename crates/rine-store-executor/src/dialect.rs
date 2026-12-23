@@ -137,6 +137,19 @@ pub trait Dialect: Send + Sync + 'static {
     /// instead of scanning the table per status call. Never a hardcoded zero.
     fn db_size_sql() -> &'static str;
 
+    /// One-time startup backfill for the in-process row counters:
+    /// total rows, live rows, oldest `created`. Runs once in `initialize`,
+    /// never per metrics scrape. Standard SQL on both dialects.
+    fn stats_backfill_sql() -> &'static str {
+        "SELECT COUNT(*), SUM(CASE WHEN deleted = 0 THEN 1 ELSE 0 END), MIN(created) FROM rine"
+    }
+
+    /// Oldest retained `created` for `/metrics`. Uses the `created` index
+    /// (`MIN` is an index seek, not a scan).
+    fn oldest_rev_sql() -> &'static str {
+        "SELECT MIN(created) FROM rine"
+    }
+
     /// DDL for the durable lease table: one row per lease
     /// (`id`, granted TTL seconds, wall-clock expiry millis, attached keys).
     fn create_leases_table_sql() -> &'static str;

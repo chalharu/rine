@@ -190,6 +190,100 @@ async fn sqlite_ensure_schema_adds_missing_unique_index() {
 }
 
 #[tokio::test]
+async fn sqlite_ensure_schema_adds_created_index_without_data_loss() {
+    // Pre-existing DB without `rine_created_index` (e.g. created before the
+    // index existed): startup must add it and keep the data intact.
+    let db = SqliteDb::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE rine (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(630), created INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, create_revision INTEGER DEFAULT 0, prev_revision INTEGER DEFAULT 0, lease INTEGER DEFAULT 0, version INTEGER DEFAULT 1, value BLOB)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute("CREATE TABLE rine_meta (name VARCHAR(64) PRIMARY KEY, val INTEGER)", vec![])
+        .await
+        .unwrap();
+    db.execute("CREATE TABLE rine_leases (id INTEGER PRIMARY KEY, granted_ttl INTEGER DEFAULT 0, expires_at_ms INTEGER DEFAULT 0, keys BLOB)", vec![])
+        .await
+        .unwrap();
+    let b = SqliteBackend::new(Arc::new(db.clone()));
+    b.initialize().await.unwrap();
+    kv_create(&b, Bytes::from("idx"), Bytes::from("v"), 0)
+        .await
+        .unwrap();
+    // Second initialize converges the missing index on the pre-existing DB.
+    b.initialize().await.unwrap();
+    let row = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'rine_created_index'",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(row.is_some(), "rine_created_index must converge");
+    let (_, kv) = kv_get(&b, b"idx", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
+    // Events path uses the indexed `created` range.
+    let cur = b.current_revision().await;
+    assert!(!b.events(1, cur).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_rejects_non_utf8_and_overlong_keys_explicitly() {
+    use rine_etcd::error::Error;
+    use rine_store_conformance::kv_create;
+
+    let b = backend().await;
+    kv_create(&b, Bytes::from("good"), Bytes::from("v"), 0)
+        .await
+        .unwrap();
+    // Non-UTF-8 keys must not be mangled into collisions.
+    let err = kv_create(&b, Bytes::from(vec![0xff, 0xfe]), Bytes::from("v"), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    // Keys over VARCHAR2(630) must not fail obscurely inside Oracle.
+    let long = Bytes::from(vec![b'k'; 631]);
+    let err = kv_create(&b, long, Bytes::from("v"), 0).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    // 630 bytes is the boundary and still accepted.
+    kv_create(&b, Bytes::from(vec![b'k'; 630]), Bytes::from("v"), 0)
+        .await
+        .unwrap();
+    // Existing data is untouched by the rejected writes.
+    let (_, kv) = kv_get(&b, b"good", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
+}
+
+#[tokio::test]
+async fn sqlite_storage_stats_track_write_delete_compact() {
+    let b = backend().await;
+    let mut stats = b.storage_stats().await;
+    assert_eq!((stats.live_keys, stats.history_rows), (0, 0));
+    assert_eq!(stats.current_revision, 1);
+    kv_create(&b, Bytes::from("a"), Bytes::from("1"), 0)
+        .await
+        .unwrap();
+    kv_create(&b, Bytes::from("b"), Bytes::from("1"), 0)
+        .await
+        .unwrap();
+    stats = b.storage_stats().await;
+    assert_eq!(stats.live_keys, 2);
+    assert_eq!(stats.history_rows, 2);
+    assert!(stats.current_revision >= 3);
+    assert_eq!(stats.oldest_revision, 2);
+    let (del_rev, _) = kv_delete(&b, b"a").await.unwrap();
+    stats = b.storage_stats().await;
+    assert_eq!(stats.live_keys, 1);
+    assert_eq!(stats.history_rows, 3);
+    b.compact(del_rev).await.unwrap();
+    stats = b.storage_stats().await;
+    assert_eq!(stats.live_keys, 1);
+    assert!(stats.history_rows <= 3);
+    assert_eq!(stats.compacted_revision, del_rev);
+}
+
+#[tokio::test]
 async fn sqlite_unique_violation_maps_to_conflict() {
     use rine_etcd::error::Error;
     use rine_store_executor::{Dialect, SqlExecutor, SqlValue};

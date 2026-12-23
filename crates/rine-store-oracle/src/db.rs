@@ -438,6 +438,43 @@ fn query_all_on(
     Ok(out)
 }
 
+/// One consistent read-only snapshot for `query_batch` (blocking).
+///
+/// Opens `SET TRANSACTION READ ONLY` on an established pooled session,
+/// runs every statement, then rolls back. All statements share one SCN.
+/// A failed close discards the session (no `push_idle`); a failed query
+/// with a clean rollback returns the session, otherwise it is dropped as
+/// well so no dirty session ever re-enters the pool.
+fn query_batch_snapshot_blocking(
+    pool: &SessionPool,
+    claim: Claim,
+    statements: Vec<(String, Vec<SqlValue>)>,
+) -> Result<Vec<Vec<Row>>> {
+    let (conn, permit) = pool.establish(claim)?;
+    let empty: Vec<&dyn ToDbValue> = Vec::new();
+    if let Err(e) = conn.execute("SET TRANSACTION READ ONLY", &empty) {
+        return pool.settle(conn, permit, Err(e));
+    }
+    let mut out = Vec::with_capacity(statements.len());
+    for (sql, params) in &statements {
+        match query_all_on(&conn, sql, params) {
+            Ok(rows) => out.push(rows),
+            Err(query_err) => {
+                if conn.rollback().is_err() {
+                    return Err(cvt_error(query_err));
+                }
+                pool.push_idle(conn, permit);
+                return Err(cvt_error(query_err));
+            }
+        }
+    }
+    if let Err(end_err) = conn.rollback() {
+        return Err(cvt_error(end_err));
+    }
+    pool.push_idle(conn, permit);
+    Ok(out)
+}
+
 /// Group statements by SQL text, preserving first-appearance order, so each
 /// distinct statement runs once with all of its rows. Callers build at most
 /// two distinct statements (the mark-deleted UPDATE and the INSERT), and both
@@ -646,16 +683,59 @@ impl SqlExecutor for OracleDb {
             .await
     }
 
-    /// Run related reads in one blocking call on one connection instead of
-    /// one runtime round trip per statement (the default `query_batch`).
+    /// Run related reads on one consistent snapshot.
+    ///
+    /// Outside a commit unit this opens `SET TRANSACTION READ ONLY` on a
+    /// single pooled session, runs every statement, then rolls the
+    /// read-only transaction back. All statements therefore observe the
+    /// same SCN; statements can no longer straddle a concurrent commit.
+    /// Inside a commit unit the call rides the unit-pinned session instead:
+    /// the unit holds `LOCK TABLE rine IN EXCLUSIVE MODE`, so no rival
+    /// writer exists and statement-level reads are already mutually
+    /// consistent. A failed snapshot close discards the session instead of
+    /// returning it to the pool.
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>> {
-        self.run_blocking(move |conn, _| {
-            statements
-                .iter()
-                .map(|(sql, params)| query_all_on(conn, sql, params))
-                .collect()
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.in_unit.load(Ordering::SeqCst) {
+            let pool = Arc::clone(&self.pool);
+            let claim = pool.claim().await?;
+            return tokio::task::spawn_blocking(move || {
+                query_batch_snapshot_blocking(&pool, claim, statements)
+            })
+            .await
+            .map_err(|e| Error::Backend(e.into()))?;
+        }
+        let pool = Arc::clone(&self.pool);
+        let unit = Arc::clone(&self.unit);
+        let claim = pool.claim().await?;
+        tokio::task::spawn_blocking(move || {
+            let guard = unit
+                .lock()
+                .map_err(|_| Error::Backend("db mutex poisoned".into()))?;
+            if let Some(pinned) = guard.as_ref() {
+                let Claim {
+                    conn,
+                    permit: _permit,
+                    ..
+                } = claim;
+                if let Some(c) = conn {
+                    pool.push_idle(c, _permit);
+                }
+                // Unit holds the table lock: no concurrent commit can slip
+                // between these statements.
+                return statements
+                    .iter()
+                    .map(|(sql, params)| query_all_on(&pinned.conn, sql, params))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(cvt_error);
+            }
+            drop(guard);
+            query_batch_snapshot_blocking(&pool, claim, statements)
         })
         .await
+        .map_err(|e| Error::Backend(e.into()))?
     }
 
     /// Serialize writers across nodes: `LOCK TABLE ... IN EXCLUSIVE MODE`

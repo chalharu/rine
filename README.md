@@ -43,11 +43,14 @@ while the server is running.
 On Linux/musl, the `rine` binary uses mimalloc to reduce allocation overhead
 under concurrent gRPC traffic. Other targets keep their system allocator.
 
-Oracle serves latest range reads as rows plus count in one read
-transaction (rows in index order with LIMIT, count from a covering index).
-Single-key writes of 1–2,000 byte values can validate the predecessor and
-commit in one Oracle call. Writes still serialize across nodes and wait for
-durable commit; deploy Rine close to Oracle to reduce the remaining latency.
+Oracle serves latest range reads as rows plus count in one read-only
+snapshot (`SET TRANSACTION READ ONLY` on one pooled session; rows in index
+order with LIMIT, count from a covering index). Historical reads always use
+the revision-pinned snapshot query, so a concurrent commit can never make
+rows newer than the returned header. Single-key writes of 1–2,000 byte
+values can validate the predecessor and commit in one Oracle call. Writes
+still serialize across nodes and wait for durable commit; deploy Rine close
+to Oracle to reduce the remaining latency.
 
 With an Oracle wallet (`tnsnames.ora` + `ewallet.pem`) and a TNS alias:
 
@@ -153,7 +156,53 @@ rollback on a rejected Txn.
 CI runs the extended suite against SQLite, Oracle, and upstream etcd.
 The suite covers the API subset listed above, not full etcd compatibility:
 Auth, cluster membership changes, and other Maintenance RPCs are not
-implemented. It does not certify Kubernetes integration or TLS.
+implemented. Kubernetes integration is covered separately below; TLS
+remains out of scope for the conformance claim.
+
+### Kubernetes apiserver verification
+
+CI connects a real, pinned kube-apiserver (v1.34.1, see
+`scripts/k8s-apiserver-e2e.sh` for URLs and SHA-256 checksums) to rine on
+both SQLite and Oracle XE and checks: `/readyz`, Namespace/ConfigMap/Secret
+CRUD with a CAS-conflict rejection, lossless Watch delivery, monotonic List
+resourceVersions, CRD registration with custom-object CRUD, and data
+survival plus apiserver reconnect across a rine restart. Run it locally with
+`BACKEND=sqlite bash scripts/k8s-apiserver-e2e.sh` (Oracle needs
+`RINE_ORACLE_*` pointing at an XE instance).
+
+### Key constraints
+
+SQL backends store keys in `VARCHAR2(630)`: keys must be valid UTF-8 and at
+most 630 bytes, otherwise the backend rejects them with an explicit
+`InvalidArgument` instead of silently mangling or colliding them. The
+in-memory backend keeps raw byte keys with no such limit. Apiserver keys
+(`registry/...`, DNS-style names, `-`/`_`/`/`/`.` characters) always satisfy
+both, and Oracle `ORDER BY name` on XE matches byte order for them (covered
+by a live ordering test). Non-UTF-8 or overlong keys are outside the
+apiserver datastore contract.
+
+### Capacity monitoring
+
+There is no quota enforcement and no alarm firing: plan capacity from
+`/metrics` instead. Watch `rine_mvcc_history_rows` (total event-log rows)
+and `rine_mvcc_live_keys` (single-node exact counters, backfilled once at
+startup and updated per commit/compact; they may drift when several nodes
+share one database — use Oracle tablespace accounting as the source of
+truth there), `rine_mvcc_compacted_revision` vs
+`rine_mvcc_current_revision` (compaction progress),
+`rine_mvcc_oldest_revision` (retention floor, indexed `MIN(created)`), and
+the existing `etcd_mvcc_db_total_size_in_bytes`. If history rows grow
+faster than compaction advances, raise the compaction cadence before the
+tablespace fills. All five series are O(1) or index-only per scrape, never
+full scans.
+
+### Known limitations
+
+- Lease attach is not atomic with the guarded write (read-modify-write
+  under the commit unit, then attach). The apiserver storage layer barely
+  uses etcd leases, so this stays a documented limitation.
+- Auth/RBAC, Snapshot, cluster membership changes, quota, and alarms are
+  not implemented (out of scope for the apiserver datastore).
 
 ### Performance tests
 

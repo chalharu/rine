@@ -34,6 +34,9 @@ impl Dialect for SqliteDialect {
             // concurrent creator's `AlreadyExists` is tolerated.
             "CREATE INDEX rine_live_name_index ON rine(name) \
             WHERE deleted = 0",
+            // Revision-ordered scan for watch replay and compaction deletes:
+            // history grows unboundedly, so range on `created` must not scan.
+            "CREATE INDEX rine_created_index ON rine(created)",
         ]
     }
 

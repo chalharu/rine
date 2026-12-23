@@ -363,6 +363,19 @@ func TestExtendedConformance(t *testing.T) {
 			equal(t, "historical range at compaction point", len(r.Kvs), 1)
 			equal(t, "unchanged key survives compaction", string(r.Kvs[0].Value), "new")
 		})
+		t.Run("HistoricalRangeHeader", func(t *testing.T) {
+			// Upstream semantics pinned here (runs against both target and
+			// reference via targets): a historical Range returns the
+			// current revision in the header while the rows stay pinned
+			// to the requested revision.
+			key := p + "hist-header"
+			first := put(t, ctx, c, key, "old").Header.Revision
+			second := put(t, ctx, c, key, "new").Header.Revision
+			r := get(t, ctx, c, key, clientv3.WithRev(first))
+			equal(t, "historical header is current", r.Header.Revision, second)
+			equal(t, "historical row count", len(r.Kvs), 1)
+			equal(t, "historical value pinned", string(r.Kvs[0].Value), "old")
+		})
 		t.Run("WatchReplayAfterOverwrite", func(t *testing.T) {
 			key := p + "replay"
 			first := put(t, ctx, c, key, "old").Header.Revision

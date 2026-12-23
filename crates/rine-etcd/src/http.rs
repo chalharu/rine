@@ -101,6 +101,11 @@ pub(crate) struct Metrics {
     is_leader: Gauge,
     db_size: Gauge,
     db_size_in_use: Gauge,
+    history_rows: Gauge,
+    live_keys: Gauge,
+    current_rev: Gauge,
+    compact_rev: Gauge,
+    oldest_rev: Gauge,
     commit_duration: Histogram,
     grpc_handled: CounterVec,
     grpc_handling: HistogramVec,
@@ -188,6 +193,26 @@ impl Metrics {
                 "etcd_mvcc_db_total_size_in_use_in_bytes",
                 "backend database size logically in use in bytes",
             ),
+            history_rows: gauge(
+                "rine_mvcc_history_rows",
+                "total rows in the event log (live plus history); in-process counter, exact for a single node, may drift with a shared DB",
+            ),
+            live_keys: gauge(
+                "rine_mvcc_live_keys",
+                "currently live keys; in-process counter, exact for a single node, may drift with a shared DB",
+            ),
+            current_rev: gauge(
+                "rine_mvcc_current_revision",
+                "current revision (MAX(created))",
+            ),
+            compact_rev: gauge(
+                "rine_mvcc_compacted_revision",
+                "compaction watermark",
+            ),
+            oldest_rev: gauge(
+                "rine_mvcc_oldest_revision",
+                "oldest retained revision (MIN(created), indexed lookup)",
+            ),
             mvcc_range: counter("etcd_mvcc_range_total", "Total number of Range requests."),
             mvcc_put: counter("etcd_mvcc_put_total", "Total number of Put requests."),
             mvcc_delete: counter(
@@ -239,7 +264,8 @@ impl Metrics {
     }
 
     /// Refresh the truthful gauges (leader flags are constants of the
-    /// single-member design; size is the backend's O(1) accounting) and
+    /// single-member design; size and storage stats are the backend's O(1)
+    /// accounting — counters plus indexed lookups, never a full scan) and
     /// render the Prometheus text exposition format.
     async fn render(&self, backend: &Arc<dyn Backend>) -> String {
         self.has_leader.set(1.0);
@@ -247,6 +273,12 @@ impl Metrics {
         let size = backend.db_size().await as f64;
         self.db_size.set(size);
         self.db_size_in_use.set(size);
+        let stats = backend.storage_stats().await;
+        self.history_rows.set(stats.history_rows as f64);
+        self.live_keys.set(stats.live_keys as f64);
+        self.current_rev.set(stats.current_revision as f64);
+        self.compact_rev.set(stats.compacted_revision as f64);
+        self.oldest_rev.set(stats.oldest_revision as f64);
         let mut buf = Vec::new();
         TextEncoder::new()
             .encode(&self.registry.gather(), &mut buf)

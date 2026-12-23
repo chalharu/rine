@@ -76,7 +76,15 @@ pub trait SqlExecutor: Send + Sync {
     async fn query_row(&self, sql: &str, params: Vec<SqlValue>) -> Result<Option<Row>>;
     /// Run SELECT returning all rows.
     async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>>;
-    /// Run related reads together. Executors can use one connection and snapshot.
+    /// Run related reads together on one consistent snapshot.
+    ///
+    /// The contract is read-only: implementations must not accept writes
+    /// through this path, and all statements must observe a single
+    /// database snapshot (one read transaction / one pinned unit view).
+    /// Inside an open commit unit (`begin_unit`..`end_unit`) the call rides
+    /// the unit's session (which already serializes writers), otherwise it
+    /// opens its own read-only snapshot. A failed snapshot close must not
+    /// return a dirty session to the pool.
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>>;
 
     /// Open a commit unit: serialize writers across nodes until

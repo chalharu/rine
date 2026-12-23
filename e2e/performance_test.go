@@ -143,6 +143,48 @@ func (f *perfFixture) txnPhase() {
 	})
 }
 
+func (f *perfFixture) casPhase() {
+	f.t.Helper()
+	// apiserver steady state: small-value CAS on ModRevision (compare the
+	// revision just read, then put). Uses dedicated keys so the Put phase
+	// values stay untouched for the Get phase below.
+	f.t.Run("CAS", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const caskeys = 200
+		for i := range caskeys {
+			if _, err := f.c.Put(ctx, f.p+"c/"+strconv.Itoa(i), "v0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const rounds = 5
+		start := time.Now()
+		for r := range rounds {
+			for i := range caskeys {
+				key := f.p + "c/" + strconv.Itoa(i)
+				g, err := f.c.Get(ctx, key)
+				noError(t, err)
+				if len(g.Kvs) != 1 {
+					t.Fatalf("cas setup: %q has %d kvs", key, len(g.Kvs))
+				}
+				want := "v" + strconv.Itoa(r+1)
+				txn, err := f.c.Txn(ctx).If(
+					clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
+				).Then(
+					clientv3.OpPut(key, want),
+				).Commit()
+				noError(t, err)
+				if !txn.Succeeded {
+					t.Fatalf("cas round %d key %q lost its compare", r, key)
+				}
+			}
+		}
+		elapsed := time.Since(start)
+		total := caskeys * rounds
+		t.Logf("%d mod-revision CAS updates (small values): %.1f ops/s, elapsed %v", total, float64(total)/elapsed.Seconds(), elapsed)
+	})
+}
+
 func (f *perfFixture) getPhase() {
 	f.t.Helper()
 	f.t.Run("Get", func(t *testing.T) {
@@ -230,6 +272,59 @@ func (f *perfFixture) watchPhase() {
 	})
 }
 
+func (f *perfFixture) watchFanoutPhase() {
+	f.t.Helper()
+	f.t.Run("WatchFanout", func(t *testing.T) {
+		// apiserver fan-out: several watchers on the same prefix, one
+		// writer. Measures end-to-end delivery delay to every watcher.
+		wctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		const watchers = 5
+		const events = 100
+		type watcher struct {
+			ch  clientv3.WatchChan
+			got int
+		}
+		ws := make([]watcher, watchers)
+		for i := range ws {
+			ch := f.c.Watch(wctx, f.p+"f/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+			select {
+			case r := <-ch:
+				if !r.Created {
+					t.Fatalf("watcher %d: expected creation response, got %+v", i, r)
+				}
+			case <-wctx.Done():
+				t.Fatalf("watcher %d: waiting for creation: %v", i, wctx.Err())
+			}
+			ws[i] = watcher{ch: ch}
+		}
+		start := time.Now()
+		for i := range events {
+			if _, err := f.c.Put(wctx, f.p+"f/"+strconv.Itoa(i), f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range ws {
+			for ws[i].got < events {
+				select {
+				case r, ok := <-ws[i].ch:
+					if !ok {
+						t.Fatalf("watcher %d closed after %d/%d events", i, ws[i].got, events)
+					}
+					if err := r.Err(); err != nil {
+						t.Fatal(err)
+					}
+					ws[i].got += len(r.Events)
+				case <-wctx.Done():
+					t.Fatalf("watcher %d: waiting for events: %v (got %d/%d)", i, wctx.Err(), ws[i].got, events)
+				}
+			}
+		}
+		elapsed := time.Since(start)
+		t.Logf("%d watchers x %d events: %.1f events/s per watcher, elapsed %v", watchers, events, float64(events)/elapsed.Seconds(), elapsed)
+	})
+}
+
 func (f *perfFixture) leaseExpiryPhase() {
 	f.t.Helper()
 	f.t.Run("LeaseExpiry", func(t *testing.T) {
@@ -306,9 +401,11 @@ func TestPerformance(t *testing.T) {
 			return
 		}
 		f.txnPhase()
+		f.casPhase()
 		f.getPhase()
 		f.rangePhase()
 		f.watchPhase()
+		f.watchFanoutPhase()
 		f.leaseExpiryPhase()
 	})
 }

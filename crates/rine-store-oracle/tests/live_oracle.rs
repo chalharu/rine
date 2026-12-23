@@ -380,6 +380,148 @@ async fn live_parallel_point_reads() {
     }
 }
 
+/// Oracle `ORDER BY name` must match byte order for apiserver keys
+/// (`-`, `_`, `/`, `.`): NLS settings that break this would silently
+/// reorder Range results versus etcd.
+#[tokio::test]
+async fn live_key_order_matches_byte_order() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-ord{}-{}", std::process::id(), run_nanos());
+    let mut keys: Vec<String> = ["-", ".", "/", "0", "9", "A", "Z", "_", "a", "z", "+", "--", "-a", "a-", "a.a", "a/a", "a_a"]
+        .iter()
+        .map(|s| format!("{ns}/{s}"))
+        .collect();
+    for k in &keys {
+        kv_create(&backend, Bytes::from(k.clone()), Bytes::from("v"), 0)
+            .await
+            .expect("create");
+    }
+    keys.sort();
+    let prefix = format!("{ns}/");
+    // `[0]`-style open end would also match later keyspaces; bound it.
+    let mut end = prefix.clone().into_bytes();
+    end.push(0xff);
+    let (_, rows, count) = backend
+        .list(
+            prefix.as_bytes(),
+            Some(end.as_slice()),
+            ListOptions::default(),
+        )
+        .await
+        .expect("list");
+    let got: Vec<String> = rows
+        .iter()
+        .map(|kv| String::from_utf8(kv.key.to_vec()).unwrap())
+        .collect();
+    assert_eq!(got, keys);
+    assert_eq!(count, keys.len() as i64);
+
+    // The revision-ordered index for watch replay and compaction exists.
+    let db2 = connect_retry().await;
+    let row = db2
+        .query_row(
+            "SELECT 1 FROM user_indexes WHERE index_name = 'RINE_CREATED_INDEX'",
+            vec![],
+        )
+        .await
+        .expect("index probe");
+    assert!(row.is_some(), "rine_created_index must exist on Oracle");
+}
+
+/// `query_batch` (header + rows + count) observes one read-only snapshot:
+/// concurrent commits from another session never produce a header older
+/// than a row, nor a count that disagrees with an unlimited list.
+#[tokio::test]
+async fn live_query_batch_is_consistent_under_concurrent_write() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-snap{}-{}", std::process::id(), run_nanos());
+    for i in 0..4 {
+        kv_create(
+            &backend,
+            Bytes::from(format!("{ns}/base{i}")),
+            Bytes::from("v"),
+            0,
+        )
+        .await
+        .expect("create");
+    }
+    // Interleave reads with writes from a rival session for 50 rounds.
+    for i in 0..50 {
+        let reader = backend.clone();
+        let writer = backend.clone();
+        let ns_r = ns.clone();
+        let ns_w = ns.clone();
+        let (read_res, _) = tokio::join!(
+            async move {
+                reader
+                    .list(
+                        format!("{ns_r}/").as_bytes(),
+                        Some(&[0]),
+                        ListOptions::default(),
+                    )
+                    .await
+            },
+            async move {
+                kv_create(&writer, Bytes::from(format!("{ns_w}/w{i}")), Bytes::from("v"), 0).await
+            },
+        );
+        let (header, rows, count) = read_res.expect("list");
+        let max_row = rows.iter().map(|kv| kv.mod_revision).max().unwrap_or(1);
+        assert!(
+            header >= max_row,
+            "header {header} older than a listed row {max_row}"
+        );
+        assert_eq!(count, rows.len() as i64, "unlimited list count must match");
+    }
+}
+
+/// SQL backends reject non-UTF-8 and overlong keys explicitly instead of
+/// mangling them; existing data stays intact.
+#[tokio::test]
+async fn live_rejects_invalid_keys_explicitly() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-key{}-{}", std::process::id(), run_nanos());
+    let good = Bytes::from(format!("{ns}/good"));
+    kv_create(&backend, good.clone(), Bytes::from("v"), 0)
+        .await
+        .expect("create");
+    let err = kv_create(&backend, Bytes::from(vec![0xff, 0xfe]), Bytes::from("v"), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    let long = Bytes::from(vec![b'k'; 631]);
+    let err = kv_create(&backend, long, Bytes::from("v"), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    let (_, kv) = kv_get(&backend, &good, 0).await.expect("get");
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
+}
+
 /// Lease state is a backend row, not process memory: grant, attach,
 /// keepalive, expiry-take and revoke all run against Oracle (BLOB key set
 /// included), so a restarted or rival node sees the same leases.
