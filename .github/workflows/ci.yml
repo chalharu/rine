@@ -262,18 +262,31 @@ jobs:
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log
-  k8s-apiserver:
-    name: kube-apiserver e2e (SQLite and Oracle XE)
+  k8s-apiserver-sqlite:
+    name: kube-apiserver e2e (SQLite backend)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - backend: sqlite
-          - backend: oracle
+    env:
+      BACKEND: sqlite
+      RINE_SQLITE_PATH: /tmp/k8s-rine.db
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - *rust-cache
+      - name: build rine
+        run: cargo build --locked -p rine
+      - name: real kube-apiserver against rine
+        run: bash scripts/k8s-apiserver-e2e.sh
+  k8s-apiserver-oracle:
+    name: kube-apiserver e2e (Oracle XE backend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     services:
       oracle:
         image: gvenzl/oracle-xe:21.3.0-slim@sha256:ecdf4302ac3d134e1bac5ef6e0c223c2d0f4d4d2b6d551aa79b234f1ab8f792
@@ -286,19 +299,17 @@ jobs:
         options: >-
           --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 10
     env:
-      BACKEND: ${{ matrix.backend }}
+      BACKEND: oracle
       RINE_ORACLE_CONNECT: 127.0.0.1:1521/XEPDB1
       RINE_ORACLE_USER: rine
       RINE_ORACLE_PASSWORD: RinePass123_
-      RINE_SQLITE_PATH: /tmp/k8s-rine.db
     steps:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
       - *rust-cache
-      - name: wait for Oracle XE (oracle backend only)
-        if: matrix.backend == 'oracle'
+      - name: wait for Oracle XE (TCP + PDB open)
         run: |
           for i in $(seq 1 60); do
             if (echo > /dev/tcp/127.0.0.1/1521) 2>/dev/null; then
