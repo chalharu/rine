@@ -356,12 +356,10 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - *checkout
-      - name: checkout base (d693ef9)
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          ref: d693ef9
-          path: base
+      - name: materialize base (d693ef9) via worktree
+        run: |
+          git fetch --deepen=50 origin "$GITHUB_SHA"
+          git worktree add base d693ef9
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
