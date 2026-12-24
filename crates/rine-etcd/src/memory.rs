@@ -606,6 +606,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn storage_stats_track_write_delete_compact() {
+        use crate::backend::StorageStats;
+
+        let b = MemoryBackend::new();
+        let empty = StorageStats {
+            history_rows: 0,
+            live_keys: 0,
+            current_revision: 1,
+            compacted_revision: 0,
+            oldest_revision: 1,
+        };
+        assert_eq!(b.storage_stats().await, empty);
+        put(&b, b"a", b"1").await;
+        put(&b, b"b", b"1").await;
+        let stats = b.storage_stats().await;
+        assert_eq!(stats.live_keys, 2);
+        assert_eq!(stats.history_rows, 4);
+        assert_eq!(stats.current_revision, 3);
+        del(&b, b"a").await;
+        let stats = b.storage_stats().await;
+        assert_eq!(stats.live_keys, 1);
+        assert_eq!(stats.history_rows, 4);
+        b.compact(stats.current_revision).await.unwrap();
+        let stats = b.storage_stats().await;
+        assert_eq!(stats.live_keys, 1);
+        assert_eq!(stats.history_rows, 2);
+        assert_eq!(stats.compacted_revision, stats.current_revision);
+        assert_eq!(stats.oldest_revision, 3);
+    }
+
+    #[tokio::test]
     async fn history_and_compact() {
         let b = MemoryBackend::new();
         put(&b, b"k", b"v1").await;

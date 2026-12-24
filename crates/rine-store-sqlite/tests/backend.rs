@@ -200,9 +200,12 @@ async fn sqlite_ensure_schema_adds_created_index_without_data_loss() {
     )
     .await
     .unwrap();
-    db.execute("CREATE TABLE rine_meta (name VARCHAR(64) PRIMARY KEY, val INTEGER)", vec![])
-        .await
-        .unwrap();
+    db.execute(
+        "CREATE TABLE rine_meta (name VARCHAR(64) PRIMARY KEY, val INTEGER)",
+        vec![],
+    )
+    .await
+    .unwrap();
     db.execute("CREATE TABLE rine_leases (id INTEGER PRIMARY KEY, granted_ttl INTEGER DEFAULT 0, expires_at_ms INTEGER DEFAULT 0, keys BLOB)", vec![])
         .await
         .unwrap();

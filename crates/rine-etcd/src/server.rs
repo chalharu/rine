@@ -60,7 +60,7 @@ impl EtcdServer {
         }
         // rustls 0.23 leaves process-wide provider selection to the
         // application; without this every TLS handshake panics.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crypto_provider().install_default();
         let writes: crate::backend::CommitLock = Arc::new(tokio::sync::Mutex::new(()));
         // One metrics registry for every listener: per-listener state would
         // multiply the process collector and gauge sets by listener count.
@@ -282,6 +282,17 @@ async fn is_grpc(sock: &TcpStream) -> bool {
         && head == *b"PRI "
 }
 
+/// The workspace pins the `ring` crypto provider (tonic pins `tls-ring`
+/// too), so every rustls builder gets it explicitly. `ring`'s own
+/// `default_provider()` is deprecated upstream for lacking post-quantum
+/// algorithms; switching providers would change the TLS implementation
+/// process-wide, so that migration stays a deliberate future decision —
+/// hence the scoped allow, not a silent default.
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn tls_acceptor(id: &TlsIdentity) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     use rustls::{
         RootCertStore,
@@ -290,14 +301,20 @@ fn tls_acceptor(id: &TlsIdentity) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     };
     let certs = CertificateDer::pem_slice_iter(&id.cert).collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(&id.key)?;
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()?;
     let builder = match &id.client_ca {
         Some(pem) => {
             let cas = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
             let mut roots = RootCertStore::empty();
             roots.add_parsable_certificates(cas);
-            builder
-                .with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build()?)
+            builder.with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    Arc::new(crypto_provider()),
+                )
+                .build()?,
+            )
         }
         None => builder.with_no_client_auth(),
     };

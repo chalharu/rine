@@ -395,10 +395,13 @@ async fn live_key_order_matches_byte_order() {
     backend.initialize().await.expect("ensure_schema");
 
     let ns = format!("live-ord{}-{}", std::process::id(), run_nanos());
-    let mut keys: Vec<String> = ["-", ".", "/", "0", "9", "A", "Z", "_", "a", "z", "+", "--", "-a", "a-", "a.a", "a/a", "a_a"]
-        .iter()
-        .map(|s| format!("{ns}/{s}"))
-        .collect();
+    let mut keys: Vec<String> = [
+        "-", ".", "/", "0", "9", "A", "Z", "_", "a", "z", "+", "--", "-a", "a-", "a.a", "a/a",
+        "a_a",
+    ]
+    .iter()
+    .map(|s| format!("{ns}/{s}"))
+    .collect();
     for k in &keys {
         kv_create(&backend, Bytes::from(k.clone()), Bytes::from("v"), 0)
             .await
@@ -479,7 +482,13 @@ async fn live_query_batch_is_consistent_under_concurrent_write() {
                     .await
             },
             async move {
-                kv_create(&writer, Bytes::from(format!("{ns_w}/w{i}")), Bytes::from("v"), 0).await
+                kv_create(
+                    &writer,
+                    Bytes::from(format!("{ns_w}/w{i}")),
+                    Bytes::from("v"),
+                    0,
+                )
+                .await
             },
         );
         let (header, rows, count) = read_res.expect("list");

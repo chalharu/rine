@@ -705,7 +705,9 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         self.stats
             .history
             .fetch_add(build.history_add, Ordering::Relaxed);
-        self.stats.live.fetch_add(build.live_delta, Ordering::Relaxed);
+        self.stats
+            .live
+            .fetch_add(build.live_delta, Ordering::Relaxed);
         for (respond, fresh, rebased) in build.staged {
             if !rebased.is_empty() {
                 let _ = self.tx.send(rebased);
@@ -1119,7 +1121,11 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // scan at startup, never per scrape). Fresh tables report zeros.
         if let Ok(Some(row)) = self.exec.query_row(D::stats_backfill_sql(), vec![]).await {
             let total = row.get_int(0).unwrap_or(0);
-            let live = if row.is_null(1) { 0 } else { row.get_int(1).unwrap_or(0) };
+            let live = if row.is_null(1) {
+                0
+            } else {
+                row.get_int(1).unwrap_or(0)
+            };
             self.stats.history.store(total, Ordering::Relaxed);
             self.stats.live.store(live, Ordering::Relaxed);
         }
@@ -1132,11 +1138,14 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
                 .points
                 .iter()
                 .map(|(k, _)| k.as_ref())
-                .chain(reads.ranges.iter().flat_map(|r| {
-                    std::iter::once(r.prefix.as_ref()).chain(r.range_end.as_deref())
-                }))
+                .chain(
+                    reads.ranges.iter().flat_map(|r| {
+                        std::iter::once(r.prefix.as_ref()).chain(r.range_end.as_deref())
+                    }),
+                )
                 .chain(events.iter().flat_map(|e| {
-                    std::iter::once(e.key.as_ref()).chain(e.prev_kv.as_ref().map(|kv| kv.key.as_ref()))
+                    std::iter::once(e.key.as_ref())
+                        .chain(e.prev_kv.as_ref().map(|kv| kv.key.as_ref()))
                 })),
         )?;
         // Run the commit unit detached: dropping this future (e.g. a
@@ -2217,7 +2226,12 @@ mod tests {
         assert_eq!(kvs.len(), 1);
         assert_eq!(count, 1);
         assert_eq!(kvs[0].mod_revision, 5);
-        let sql = exec.history_sql.lock().await.clone().expect("history read ran");
+        let sql = exec
+            .history_sql
+            .lock()
+            .await
+            .clone()
+            .expect("history read ran");
         assert!(
             sql.contains("snapshot_rank"),
             "history at revision==cur must use snapshot SQL, got: {sql}"
@@ -2245,10 +2259,7 @@ mod tests {
             async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
                 Ok(0)
             }
-            async fn execute_batch(
-                &self,
-                _statements: Vec<(String, Vec<SqlValue>)>,
-            ) -> Result<()> {
+            async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
                 Ok(())
             }
             async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
@@ -2307,7 +2318,10 @@ mod tests {
             alls: AtomicUsize::new(0),
         });
         let backend = SqlBackend::<CountingExec, TestDialect>::new(exec.clone());
-        let _ = backend.list(b"k", None, ListOptions::default()).await.unwrap();
+        let _ = backend
+            .list(b"k", None, ListOptions::default())
+            .await
+            .unwrap();
         assert_eq!(exec.batches.load(Ordering::SeqCst), 1);
         assert_eq!(exec.alls.load(Ordering::SeqCst), 0);
     }
@@ -2346,7 +2360,14 @@ mod tests {
             }
         }
 
-        fn kv_row(id: i64, name: &str, value: &Bytes, mod_rev: Revision, create_rev: Revision, version: i64) -> Row {
+        fn kv_row(
+            id: i64,
+            name: &str,
+            value: &Bytes,
+            mod_rev: Revision,
+            create_rev: Revision,
+            version: i64,
+        ) -> Row {
             Row {
                 values: vec![
                     SqlValue::Int(id),
@@ -2391,7 +2412,9 @@ mod tests {
                     if deleted == 1 {
                         state.live.remove(&name);
                     } else {
-                        state.live.insert(name, (id, value, created, create_rev, version));
+                        state
+                            .live
+                            .insert(name, (id, value, created, create_rev, version));
                     }
                 } else if sql.starts_with("UPDATE") {
                     let Some(old_id) = as_int(&params[1]) else {
@@ -2522,13 +2545,12 @@ mod tests {
 
         let reader = tokio::spawn({
             let backend = backend.clone();
-            async move {
-                backend
-                    .list(b"p", Some(&[0]), ListOptions::default())
-                    .await
-            }
+            async move { backend.list(b"p", Some(&[0]), ListOptions::default()).await }
         });
-        entered_rx.recv().await.expect("batch suspended after stmt 0");
+        entered_rx
+            .recv()
+            .await
+            .expect("batch suspended after stmt 0");
         let writer = tokio::spawn({
             let backend = backend.clone();
             async move {

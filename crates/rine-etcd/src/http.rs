@@ -205,10 +205,7 @@ impl Metrics {
                 "rine_mvcc_current_revision",
                 "current revision (MAX(created))",
             ),
-            compact_rev: gauge(
-                "rine_mvcc_compacted_revision",
-                "compaction watermark",
-            ),
+            compact_rev: gauge("rine_mvcc_compacted_revision", "compaction watermark"),
             oldest_rev: gauge(
                 "rine_mvcc_oldest_revision",
                 "oldest retained revision (MIN(created), indexed lookup)",
