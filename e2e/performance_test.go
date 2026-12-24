@@ -160,29 +160,36 @@ func (f *perfFixture) casPhase() {
 		const rounds = 5
 		start := time.Now()
 		for r := range rounds {
+			want := "v" + strconv.Itoa(r+1)
 			for i := range caskeys {
-				key := f.p + "c/" + strconv.Itoa(i)
-				g, err := f.c.Get(ctx, key)
-				noError(t, err)
-				if len(g.Kvs) != 1 {
-					t.Fatalf("cas setup: %q has %d kvs", key, len(g.Kvs))
-				}
-				want := "v" + strconv.Itoa(r+1)
-				txn, err := f.c.Txn(ctx).If(
-					clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
-				).Then(
-					clientv3.OpPut(key, want),
-				).Commit()
-				noError(t, err)
-				if !txn.Succeeded {
-					t.Fatalf("cas round %d key %q lost its compare", r, key)
-				}
+				f.casOnce(t, ctx, f.p+"c/"+strconv.Itoa(i), want, r)
 			}
 		}
 		elapsed := time.Since(start)
 		total := caskeys * rounds
 		t.Logf("%d mod-revision CAS updates (small values): %.1f ops/s, elapsed %v", total, float64(total)/elapsed.Seconds(), elapsed)
 	})
+}
+
+// casOnce reads key, then CASes its value to want iff the mod-revision
+// still matches the read. Split out of casPhase to keep that method's
+// nesting within the project's cognitive-complexity budget.
+func (f *perfFixture) casOnce(t *testing.T, ctx context.Context, key, want string, round int) {
+	t.Helper()
+	g, err := f.c.Get(ctx, key)
+	noError(t, err)
+	if len(g.Kvs) != 1 {
+		t.Fatalf("cas setup: %q has %d kvs", key, len(g.Kvs))
+	}
+	txn, err := f.c.Txn(ctx).If(
+		clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
+	).Then(
+		clientv3.OpPut(key, want),
+	).Commit()
+	noError(t, err)
+	if !txn.Succeeded {
+		t.Fatalf("cas round %d key %q lost its compare", round, key)
+	}
 }
 
 func (f *perfFixture) getPhase() {
@@ -281,22 +288,10 @@ func (f *perfFixture) watchFanoutPhase() {
 		defer cancel()
 		const watchers = 5
 		const events = 100
-		type watcher struct {
-			ch  clientv3.WatchChan
-			got int
-		}
-		ws := make([]watcher, watchers)
+		ws := make([]clientv3.WatchChan, watchers)
 		for i := range ws {
-			ch := f.c.Watch(wctx, f.p+"f/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
-			select {
-			case r := <-ch:
-				if !r.Created {
-					t.Fatalf("watcher %d: expected creation response, got %+v", i, r)
-				}
-			case <-wctx.Done():
-				t.Fatalf("watcher %d: waiting for creation: %v", i, wctx.Err())
-			}
-			ws[i] = watcher{ch: ch}
+			ws[i] = f.c.Watch(wctx, f.p+"f/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+			f.awaitWatchCreated(t, wctx, ws[i], i)
 		}
 		start := time.Now()
 		for i := range events {
@@ -305,24 +300,47 @@ func (f *perfFixture) watchFanoutPhase() {
 			}
 		}
 		for i := range ws {
-			for ws[i].got < events {
-				select {
-				case r, ok := <-ws[i].ch:
-					if !ok {
-						t.Fatalf("watcher %d closed after %d/%d events", i, ws[i].got, events)
-					}
-					if err := r.Err(); err != nil {
-						t.Fatal(err)
-					}
-					ws[i].got += len(r.Events)
-				case <-wctx.Done():
-					t.Fatalf("watcher %d: waiting for events: %v (got %d/%d)", i, wctx.Err(), ws[i].got, events)
-				}
-			}
+			f.drainWatcher(t, wctx, ws[i], i, events)
 		}
 		elapsed := time.Since(start)
 		t.Logf("%d watchers x %d events: %.1f events/s per watcher, elapsed %v", watchers, events, float64(events)/elapsed.Seconds(), elapsed)
 	})
+}
+
+// awaitWatchCreated waits for one watcher's creation response. Split out
+// of watchFanoutPhase to keep that method's nesting within the project's
+// cognitive-complexity budget.
+func (f *perfFixture) awaitWatchCreated(t *testing.T, wctx context.Context, ch clientv3.WatchChan, index int) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if !r.Created {
+			t.Fatalf("watcher %d: expected creation response, got %+v", index, r)
+		}
+	case <-wctx.Done():
+		t.Fatalf("watcher %d: waiting for creation: %v", index, wctx.Err())
+	}
+}
+
+// drainWatcher collects events watcher events, failing on close, error, or
+// timeout. Split out of watchFanoutPhase for the same reason as above.
+func (f *perfFixture) drainWatcher(t *testing.T, wctx context.Context, ch clientv3.WatchChan, index, events int) {
+	t.Helper()
+	got := 0
+	for got < events {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				t.Fatalf("watcher %d closed after %d/%d events", index, got, events)
+			}
+			if err := r.Err(); err != nil {
+				t.Fatal(err)
+			}
+			got += len(r.Events)
+		case <-wctx.Done():
+			t.Fatalf("watcher %d: waiting for events: %v (got %d/%d)", index, wctx.Err(), got, events)
+		}
+	}
 }
 
 func (f *perfFixture) leaseExpiryPhase() {

@@ -33,7 +33,7 @@ echo "=== k8s-apiserver e2e: backend=$BACKEND k8s=$K8S_VERSION ==="
 dl() {
   local name="$1" sha="$2"
   local out="$WORKDIR/bin/$name"
-  if [ -x "$out" ]; then return 0; fi
+  if [[ -x $out ]]; then return 0; fi
   curl -sL --proto '=https' --tlsv1.2 --max-time 300 \
     -o "$out" "https://dl.k8s.io/release/$K8S_VERSION/bin/linux/amd64/$name"
   echo "$sha  $out" | sha256sum -c -
@@ -43,7 +43,7 @@ dl kube-apiserver "$APISERVER_SHA"
 dl kubectl "$KUBECTL_SHA"
 
 # --- rine ---
-if [ "$BACKEND" = "sqlite" ]; then
+if [[ $BACKEND == sqlite ]]; then
   export RINE_BACKEND=sqlite
   export RINE_SQLITE_PATH="${RINE_SQLITE_PATH:-/tmp/k8s-e2e-rine.db}"
   rm -f "$RINE_SQLITE_PATH" "$RINE_SQLITE_PATH-wal" "$RINE_SQLITE_PATH-shm"
@@ -129,14 +129,15 @@ echo "--- 1. Namespace/ConfigMap/Secret CRUD ---"
 RV1=$("$K" get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
 echo "hello created at resourceVersion=$RV1"
 "$K" create secret generic mysecret -n rinee2e --from-literal=pw=s3cret
-test "$("$K" get secret mysecret -n rinee2e -o jsonpath='{.data.pw}')" = "czNjcmV0"
+secret_pw=$("$K" get secret mysecret -n rinee2e -o jsonpath='{.data.pw}')
+[[ $secret_pw == czNjcmV0 ]]
 echo "secret round-trips"
 
 echo "--- 2. Update + resourceVersion monotonic ---"
 "$K" patch configmap hello -n rinee2e -p '{"data":{"key":"value2"}}'
 RV2=$("$K" get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
 echo "hello patched $RV1 -> $RV2"
-test "$RV2" -gt "$RV1"
+[[ $RV2 -gt $RV1 ]]
 
 echo "--- 3. CAS conflict (stale resourceVersion must 409) ---"
 STALE_RESP=$(curl -sk -H "Authorization: Bearer admin" -H "Content-Type: application/json" \
@@ -166,7 +167,7 @@ echo "list RV before=$L1"
 "$K" create configmap another -n rinee2e --from-literal=k=v >/dev/null
 L2=$(list_rv)
 echo "list RV $L1 -> $L2"
-test "$L2" -gt "$L1"
+[[ $L2 -gt $L1 ]]
 
 echo "--- 6. CRD registration + custom object CRUD ---"
 cat >"$WORKDIR/crd.yaml" <<'EOF'
@@ -220,7 +221,8 @@ for _ in $(seq 1 60); do
   if curl -sf "http://$RINE_ENDPOINT/health" >/dev/null 2>&1; then break; fi
   sleep 2
 done
-test "$("$K" get configmap hello -n rinee2e -o jsonpath='{.data.key}')" = "value2"
+hello_val=$("$K" get configmap hello -n rinee2e -o jsonpath='{.data.key}')
+[[ $hello_val == value2 ]]
 "$K" create configmap after-restart -n rinee2e --from-literal=k=v
 echo "data survived restart and apiserver reconnected without a restart"
 
