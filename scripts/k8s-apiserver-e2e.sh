@@ -93,10 +93,12 @@ cd - >/dev/null
   --disable-admission-plugins=ServiceAccount --v=2 >"$WORKDIR/apiserver.log" 2>&1 &
 APIPID=$!
 for _ in $(seq 1 60); do
-  if curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz" 2>/dev/null | grep -q ok; then break; fi
+  ready=$(curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz" 2>/dev/null || true)
+  if grep -q ok <<<"$ready"; then break; fi
   sleep 2
 done
-curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz" | grep -q ok
+ready=$(curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz")
+grep -q ok <<<"$ready"
 echo "--- apiserver /readyz is ok ---"
 
 export KUBECONFIG="$WORKDIR/kubeconfig"
@@ -122,17 +124,17 @@ EOF
 K="$WORKDIR/bin/kubectl"
 
 echo "--- 1. Namespace/ConfigMap/Secret CRUD ---"
-$K create namespace rinee2e
-$K create configmap hello -n rinee2e --from-literal=key=value
-RV1=$($K get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
+"$K" create namespace rinee2e
+"$K" create configmap hello -n rinee2e --from-literal=key=value
+RV1=$("$K" get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
 echo "hello created at resourceVersion=$RV1"
-$K create secret generic mysecret -n rinee2e --from-literal=pw=s3cret
-test "$($K get secret mysecret -n rinee2e -o jsonpath='{.data.pw}')" = "czNjcmV0"
+"$K" create secret generic mysecret -n rinee2e --from-literal=pw=s3cret
+test "$("$K" get secret mysecret -n rinee2e -o jsonpath='{.data.pw}')" = "czNjcmV0"
 echo "secret round-trips"
 
 echo "--- 2. Update + resourceVersion monotonic ---"
-$K patch configmap hello -n rinee2e -p '{"data":{"key":"value2"}}'
-RV2=$($K get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
+"$K" patch configmap hello -n rinee2e -p '{"data":{"key":"value2"}}'
+RV2=$("$K" get configmap hello -n rinee2e -o jsonpath='{.metadata.resourceVersion}')
 echo "hello patched $RV1 -> $RV2"
 test "$RV2" -gt "$RV1"
 
@@ -140,14 +142,14 @@ echo "--- 3. CAS conflict (stale resourceVersion must 409) ---"
 STALE_RESP=$(curl -sk -H "Authorization: Bearer admin" -H "Content-Type: application/json" \
   -X PUT "https://127.0.0.1:$APISERVER_PORT/api/v1/namespaces/rinee2e/configmaps/hello" \
   -d "{\"metadata\":{\"name\":\"hello\",\"namespace\":\"rinee2e\",\"resourceVersion\":\"$RV1\"},\"data\":{\"key\":\"stale\"}}")
-echo "$STALE_RESP" | grep -q '"reason": "Conflict"'
+grep -q '"reason": "Conflict"' <<<"$STALE_RESP"
 echo "stale write correctly rejected with Conflict"
 
 echo "--- 4. Watch delivers events without loss ---"
-timeout 20 $K get configmaps -n rinee2e --watch -o json --request-timeout=15s >"$WORKDIR/watch.json" 2>"$WORKDIR/watch.err" &
+timeout 20 "$K" get configmaps -n rinee2e --watch -o json --request-timeout=15s >"$WORKDIR/watch.json" 2>"$WORKDIR/watch.err" &
 WPID=$!
 sleep 3
-$K create configmap watched -n rinee2e --from-literal=k=v
+"$K" create configmap watched -n rinee2e --from-literal=k=v
 wait $WPID || true
 grep -q '"name": "watched"' "$WORKDIR/watch.json"
 echo "watch saw the new configmap"
@@ -157,11 +159,11 @@ echo "--- 5. List resourceVersion monotonic ---"
 # resourceVersion client-side (kubectl 1.34 display behavior, identical on
 # any backend); `--raw` shows the server-verbatim ConfigMapList instead.
 list_rv() {
-  $K get --raw /api/v1/namespaces/rinee2e/configmaps | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["resourceVersion"])'
+  "$K" get --raw /api/v1/namespaces/rinee2e/configmaps | python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["resourceVersion"])'
 }
 L1=$(list_rv)
 echo "list RV before=$L1"
-$K create configmap another -n rinee2e --from-literal=k=v >/dev/null
+"$K" create configmap another -n rinee2e --from-literal=k=v >/dev/null
 L2=$(list_rv)
 echo "list RV $L1 -> $L2"
 test "$L2" -gt "$L1"
@@ -193,7 +195,7 @@ spec:
     singular: widget
     kind: Widget
 EOF
-$K apply -f "$WORKDIR/crd.yaml"
+"$K" apply -f "$WORKDIR/crd.yaml"
 sleep 3
 cat >"$WORKDIR/widget.yaml" <<'EOF'
 apiVersion: example.com/v1
@@ -204,8 +206,9 @@ metadata:
 spec:
   size: large
 EOF
-$K apply -f "$WORKDIR/widget.yaml"
-$K get widgets -n rinee2e | grep -q w1
+"$K" apply -f "$WORKDIR/widget.yaml"
+widgets=$("$K" get widgets -n rinee2e)
+grep -q w1 <<<"$widgets"
 echo "custom object w1 is served"
 
 echo "--- 7. rine restart: data survives, apiserver reconnects ---"
@@ -217,8 +220,8 @@ for _ in $(seq 1 60); do
   if curl -sf "http://$RINE_ENDPOINT/health" >/dev/null 2>&1; then break; fi
   sleep 2
 done
-test "$($K get configmap hello -n rinee2e -o jsonpath='{.data.key}')" = "value2"
-$K create configmap after-restart -n rinee2e --from-literal=k=v
+test "$("$K" get configmap hello -n rinee2e -o jsonpath='{.data.key}')" = "value2"
+"$K" create configmap after-restart -n rinee2e --from-literal=k=v
 echo "data survived restart and apiserver reconnected without a restart"
 
 echo "--- 8. cleanup ---"
@@ -226,9 +229,9 @@ echo "--- 8. cleanup ---"
 # needs the namespace controller) would hang in Terminating: delete the
 # namespaced objects directly (synchronous apiserver+etcd deletes) and
 # drop the CRD, then release the namespace without waiting for it.
-$K delete configmap --all -n rinee2e --wait=true --timeout=60s >/dev/null
-$K delete secret --all -n rinee2e --wait=true --timeout=60s >/dev/null
-$K delete widgets --all -n rinee2e --wait=true --timeout=60s >/dev/null
-$K delete crd widgets.example.com --wait=true --timeout=60s >/dev/null
-$K delete namespace rinee2e --wait=false >/dev/null || true
+"$K" delete configmap --all -n rinee2e --wait=true --timeout=60s >/dev/null
+"$K" delete secret --all -n rinee2e --wait=true --timeout=60s >/dev/null
+"$K" delete widgets --all -n rinee2e --wait=true --timeout=60s >/dev/null
+"$K" delete crd widgets.example.com --wait=true --timeout=60s >/dev/null
+"$K" delete namespace rinee2e --wait=false >/dev/null || true
 echo "=== k8s-apiserver e2e PASSED on $BACKEND ==="
