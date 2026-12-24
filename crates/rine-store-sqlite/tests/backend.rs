@@ -671,7 +671,8 @@ async fn sqlite_leases_survive_reopen() {
 /// staged writes must not observe them, and an outsider write racing the
 /// unit must not be absorbed into it (a later rollback must not erase it).
 /// Uses a real database, not a fake: the routing under test lives in the
-/// driver. Deterministic — no sleeps or timeouts; the outsider calls carry
+/// driver. Deterministic — the only wait is a 2s promptness bound on the
+/// failure path (post-fix SQLite it always elapses structurally); the outsider calls carry
 /// no token, so pre-fix (flag-inferred) routing shows the staged row and
 /// loses the outsider write on rollback.
 #[tokio::test]
@@ -760,14 +761,15 @@ async fn sqlite_unit_isolation_holds_against_concurrent_outsiders() {
             .await
         }
     });
-    // Collect the probe while the unit is still open: the select drives it
-    // promptly, so a pre-fix (flag-inferred) routing completes here with
-    // the staged row visible. Post-fix the probe structurally pends behind
-    // the unit on SQLite (scope wait) and completes here on Oracle (pooled
-    // session) — either way the unit closes exactly once below.
+    // Collect the probe while the unit is still open. The bound below is
+    // a promptness bound on the *failure* path, not a sleep: a broken
+    // (flag-inferred) routing completes the probe in milliseconds with the
+    // staged row visible, so 2s is orders of magnitude of margin. Post-fix
+    // the probe structurally pends behind the unit here (scope wait), so
+    // the bound always elapses and the unit closes exactly once below.
     let completed_during_unit = tokio::select! {
         r = &mut probe => Some(r.unwrap().unwrap()),
-        _ = tokio::time::sleep(Duration::from_secs(10)) => None,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => None,
     };
     // Roll back the unit: staged rows must vanish, the outsider write stays.
     db.end_unit(tok, false).await.unwrap();

@@ -3,7 +3,10 @@ on:
   push:
     branches:
       - main
+  # `labeled` re-runs the workflow so adding the `perf` label triggers
+  # perf-compare even when no new commit lands.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 env:
   CARGO_TERM_COLOR: always
 permissions:
@@ -332,10 +335,60 @@ jobs:
         run: cargo build --locked -p rine
       - name: real kube-apiserver against rine
         run: bash scripts/k8s-apiserver-e2e.sh
+  perf-gate:
+    name: perf-compare gate (paths + label)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - *checkout
+      - name: gate self-tests (negative + positive)
+        run: bash scripts/perf-gate-test.sh
+      - name: decide whether perf-compare must run
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels="$(jq -r '[.pull_request.labels[]?.name] | join(",")' "$GITHUB_EVENT_PATH")"
+          files="$(mktemp)"
+          ok=1
+          if [[ ${{ github.event_name }} == pull_request ]]; then
+            n="${{ github.event.number }}"
+            gh api "repos/${{ github.repository }}/pulls/$n/files" --paginate \
+              -q '.[].filename' >"$files" || ok=0
+          else
+            gh api "repos/${{ github.repository }}/compare/${{ github.event.before }}...${{ github.event.after }}" \
+              -q '.files[].filename' >"$files" || ok=0
+          fi
+          if [[ $ok == 0 ]]; then
+            run=true
+            reason="changed-file listing unavailable; failing open to RUN"
+          else
+            out="$(bash scripts/perf-gate.sh --labels "$labels" <"$files")"
+            decision="$(sed -n 1p <<<"$out")"
+            reason="$(sed -n 2p <<<"$out")"
+            run=false
+            [[ $decision == RUN ]] && run=true
+          fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+          {
+            echo "## perf-compare gate"
+            echo ""
+            echo "- decision: **$run**"
+            echo "- reason: $reason"
+            echo "- labels: ${labels:-(none)}"
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "gate: run=$run ($reason)"
   perf-compare:
     name: base/head release benchmark comparison
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    needs: [perf-gate]
+    if: needs.perf-gate.outputs.run == 'true'
     permissions:
       contents: read
     services:
@@ -391,8 +444,12 @@ jobs:
       # head/base order per round: isolates server differences.
       # Release-vs-release only; the debug smoke in the e2e jobs is not
       # comparable and stays out of the table.
+      # Runs only when the perf-gate job says so (perf paths or `perf`
+      # label); the gate summary records the reason each time.
       - name: install oracledb (perf oracle reset only)
         run: pip install --quiet --only-binary ":all:" oracledb==26.2.0
+      - name: xe-reset guard (negative + positive, XE)
+        run: python3 scripts/xe-reset-guard-test.py
       - name: compare on SQLite
         env:
           BACKEND: sqlite

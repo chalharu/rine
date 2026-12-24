@@ -3,15 +3,22 @@
 
 Truncating (not deleting) resets the high-water mark, so every run starts
 from the same empty-table shape and history from earlier runs cannot bias
-later ones. Missing tables (first run) are fine: the server recreates them
-on startup. Connection parameters come from the same environment the CI job
-uses for the live tests (RINE_ORACLE_USER/PASSWORD/CONNECT). Only a failed
-*connection* is fatal — that fails the run loudly instead of benchmarking
-against a stale database.
+later ones. The only tolerated failure is a missing table (ORA-00942, first
+run before the server creates the schema): anything else — locks,
+privileges, connection loss — exits nonzero so the job fails loudly
+instead of benchmarking on a stale database. After truncating, the row
+count is read back and must be zero.
 """
 
 import os
 import sys
+
+
+def is_table_missing(error):
+    """True only for ORA-00942 (table or view does not exist)."""
+    if getattr(error, "code", None) == 942:
+        return True
+    return "ORA-00942" in str(error)
 
 
 def main() -> int:
@@ -28,17 +35,33 @@ def main() -> int:
     # Fixed literal statements (never formatted): the only tables this
     # script may touch, so no input can reach the SQL.
     statements = {
-        "rine": "TRUNCATE TABLE rine",
-        "rine_meta": "TRUNCATE TABLE rine_meta",
-        "rine_leases": "TRUNCATE TABLE rine_leases",
+        "rine": ("TRUNCATE TABLE rine", "SELECT COUNT(*) FROM rine"),
+        "rine_meta": ("TRUNCATE TABLE rine_meta", "SELECT COUNT(*) FROM rine_meta"),
+        "rine_leases": (
+            "TRUNCATE TABLE rine_leases",
+            "SELECT COUNT(*) FROM rine_leases",
+        ),
     }
-    for table, stmt in statements.items():
+    failures = 0
+    for table, (truncate, count) in statements.items():
         try:
-            cur.execute(stmt)
-            print(f"xe-reset: truncated {table}", flush=True)
-        except Exception as e:  # noqa: BLE001 - table may not exist yet
-            print(f"xe-reset: {table}: {e}", flush=True)
+            cur.execute(truncate)
+        except Exception as e:  # noqa: BLE001 - classified below
+            if is_table_missing(e):
+                print(f"xe-reset: {table} missing, will be created on startup", flush=True)
+                continue
+            print(f"xe-reset: {table}: FAILED to truncate: {e}", flush=True)
+            failures += 1
+            continue
+        rows = cur.execute(count).fetchone()[0]
+        print(f"xe-reset: truncated {table}, rows after reset: {rows}", flush=True)
+        if rows != 0:
+            print(f"xe-reset: {table}: expected 0 rows after reset", flush=True)
+            failures += 1
     conn.close()
+    if failures:
+        print(f"xe-reset: {failures} table(s) failed to reset", flush=True)
+        return 1
     return 0
 
 
