@@ -42,27 +42,6 @@ dl() {
 dl kube-apiserver "$APISERVER_SHA"
 dl kubectl "$KUBECTL_SHA"
 
-# --- rine ---
-if [[ $BACKEND == sqlite ]]; then
-  export RINE_BACKEND=sqlite
-  export RINE_SQLITE_PATH="${RINE_SQLITE_PATH:-/tmp/k8s-e2e-rine.db}"
-  rm -f "$RINE_SQLITE_PATH" "$RINE_SQLITE_PATH-wal" "$RINE_SQLITE_PATH-shm"
-  RINE_CMD=("$RINE_BIN")
-else
-  export RINE_BACKEND=oracle
-  : "${RINE_ORACLE_CONNECT:?oracle backend needs RINE_ORACLE_CONNECT}"
-  RINE_CMD=("$RINE_BIN")
-fi
-export RINE_LISTEN="$RINE_ENDPOINT"
-"${RINE_CMD[@]}" >"$WORKDIR/rine.log" 2>&1 &
-RINEPID=$!
-for _ in $(seq 1 60); do
-  if (echo >"/dev/tcp/${RINE_ENDPOINT%:*}/${RINE_ENDPOINT#*:}") 2>/dev/null; then break; fi
-  sleep 2
-done
-curl -sf "http://$RINE_ENDPOINT/health" >/dev/null
-echo "--- rine is up at $RINE_ENDPOINT (backend=$BACKEND) ---"
-
 # --- certs (self-signed, CI-local) ---
 cd "$WORKDIR/certs"
 openssl req -x509 -newkey rsa:2048 -keyout ca.key -out ca.crt -days 2 -nodes -subj "/CN=k8s-e2e-ca" >/dev/null 2>&1
@@ -77,13 +56,46 @@ subjectAltName = IP:127.0.0.1,DNS:kubernetes,DNS:kubernetes.default,DNS:kubernet
 EOF
 openssl req -newkey rsa:2048 -nodes -keyout apiserver.key -out apiserver.csr -subj "/CN=kube-apiserver" -config apiserver-openssl.cnf >/dev/null 2>&1
 openssl x509 -req -in apiserver.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out apiserver.crt -days 2 -extensions ext -extfile apiserver-openssl.cnf >/dev/null 2>&1
+cat > rine-openssl.cnf <<'EOF'
+[req]
+distinguished_name = dn
+req_extensions = ext
+[dn]
+[ext]
+subjectAltName = IP:127.0.0.1
+EOF
+openssl req -newkey rsa:2048 -nodes -keyout rine.key -out rine.csr -subj "/CN=rine" -config rine-openssl.cnf >/dev/null 2>&1
+openssl x509 -req -in rine.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out rine.crt -days 2 -extensions ext -extfile rine-openssl.cnf >/dev/null 2>&1
 echo "admin,admin,1" > tokens.csv
 cd - >/dev/null
+
+# --- rine (TLS, like production) ---
+if [[ $BACKEND == sqlite ]]; then
+  export RINE_BACKEND=sqlite
+  export RINE_SQLITE_PATH="${RINE_SQLITE_PATH:-/tmp/k8s-e2e-rine.db}"
+  rm -f "$RINE_SQLITE_PATH" "$RINE_SQLITE_PATH-wal" "$RINE_SQLITE_PATH-shm"
+  RINE_CMD=("$RINE_BIN")
+else
+  export RINE_BACKEND=oracle
+  : "${RINE_ORACLE_CONNECT:?oracle backend needs RINE_ORACLE_CONNECT}"
+  RINE_CMD=("$RINE_BIN")
+fi
+export RINE_LISTEN_CLIENT_URLS="https://$RINE_ENDPOINT"
+export RINE_CERT_FILE="$WORKDIR/certs/rine.crt"
+export RINE_KEY_FILE="$WORKDIR/certs/rine.key"
+"${RINE_CMD[@]}" >"$WORKDIR/rine.log" 2>&1 &
+RINEPID=$!
+for _ in $(seq 1 60); do
+  if (echo >"/dev/tcp/${RINE_ENDPOINT%:*}/${RINE_ENDPOINT#*:}") 2>/dev/null; then break; fi
+  sleep 2
+done
+curl -sf --cacert "$WORKDIR/certs/ca.crt" "https://$RINE_ENDPOINT/health" >/dev/null
+echo "--- rine is up at https://$RINE_ENDPOINT (backend=$BACKEND, TLS) ---"
 
 # --- apiserver ---
 "$WORKDIR/bin/kube-apiserver" \
   --bind-address=127.0.0.1 --secure-port="$APISERVER_PORT" --advertise-address=127.0.0.1 \
-  --etcd-servers="http://$RINE_ENDPOINT" --etcd-prefix=/registry \
+  --etcd-servers="https://$RINE_ENDPOINT" --etcd-cafile="$WORKDIR/certs/ca.crt" --etcd-prefix=/registry \
   --service-cluster-ip-range=10.0.0.0/24 \
   --tls-cert-file="$WORKDIR/certs/apiserver.crt" --tls-private-key-file="$WORKDIR/certs/apiserver.key" \
   --client-ca-file="$WORKDIR/certs/ca.crt" \
@@ -93,11 +105,11 @@ cd - >/dev/null
   --disable-admission-plugins=ServiceAccount --v=2 >"$WORKDIR/apiserver.log" 2>&1 &
 APIPID=$!
 for _ in $(seq 1 60); do
-  ready=$(curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz" 2>/dev/null || true)
+  ready=$(curl -sS --cacert "$WORKDIR/certs/ca.crt" -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz" 2>/dev/null || true)
   if grep -q ok <<<"$ready"; then break; fi
   sleep 2
 done
-ready=$(curl -sk -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz")
+ready=$(curl -sS --cacert "$WORKDIR/certs/ca.crt" -H "Authorization: Bearer admin" "https://127.0.0.1:$APISERVER_PORT/readyz")
 grep -q ok <<<"$ready"
 echo "--- apiserver /readyz is ok ---"
 
@@ -109,7 +121,7 @@ clusters:
 - name: e2e
   cluster:
     server: https://127.0.0.1:$APISERVER_PORT
-    insecure-skip-tls-verify: true
+    certificate-authority: $WORKDIR/certs/ca.crt
 users:
 - name: admin
   user:
@@ -140,7 +152,7 @@ echo "hello patched $RV1 -> $RV2"
 [[ $RV2 -gt $RV1 ]]
 
 echo "--- 3. CAS conflict (stale resourceVersion must 409) ---"
-STALE_RESP=$(curl -sk -H "Authorization: Bearer admin" -H "Content-Type: application/json" \
+STALE_RESP=$(curl -sS --cacert "$WORKDIR/certs/ca.crt" -H "Authorization: Bearer admin" -H "Content-Type: application/json" \
   -X PUT "https://127.0.0.1:$APISERVER_PORT/api/v1/namespaces/rinee2e/configmaps/hello" \
   -d "{\"metadata\":{\"name\":\"hello\",\"namespace\":\"rinee2e\",\"resourceVersion\":\"$RV1\"},\"data\":{\"key\":\"stale\"}}")
 grep -q '"reason": "Conflict"' <<<"$STALE_RESP"
@@ -218,7 +230,7 @@ sleep 3
 "${RINE_CMD[@]}" >"$WORKDIR/rine2.log" 2>&1 &
 RINEPID=$!
 for _ in $(seq 1 60); do
-  if curl -sf "http://$RINE_ENDPOINT/health" >/dev/null 2>&1; then break; fi
+  if curl -sf --cacert "$WORKDIR/certs/ca.crt" "https://$RINE_ENDPOINT/health" >/dev/null 2>&1; then break; fi
   sleep 2
 done
 hello_val=$("$K" get configmap hello -n rinee2e -o jsonpath='{.data.key}')
