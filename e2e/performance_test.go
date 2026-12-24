@@ -152,12 +152,36 @@ func (f *perfFixture) txnPhase() {
 	})
 }
 
-// apiserver steady state: small-value CAS on ModRevision (compare the
-// revision just read, then put). One op is Get+conditional-Put (2 RPCs)
-// on a 2-byte value. Keys are partitioned by worker (key i runs on worker
-// i%workers), so there is no cross-worker contention; the sequential
-// variant shows single-flight latency, the parallel one read parallelism.
-// Dedicated keys keep the Put phase values untouched for Get below.
+// One apiserver-style CAS: Get then conditional Put on ModRevision
+// (2 RPCs on a 2-byte value). Split out of casRun to keep that method's
+// nesting within the project's cognitive-complexity budget.
+func (f *perfFixture) casOnceOp(rpc context.Context, key string) error {
+	g, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(g.Kvs) != 1 {
+		return fmt.Errorf("cas setup: %q has %d kvs", key, len(g.Kvs))
+	}
+	txn, err := f.c.Txn(rpc).If(
+		clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
+	).Then(
+		clientv3.OpPut(key, "v1"),
+	).Commit()
+	if err != nil {
+		return err
+	}
+	if !txn.Succeeded {
+		return fmt.Errorf("cas key %q lost its compare", key)
+	}
+	return nil
+}
+
+// apiserver steady state: small-value CAS on ModRevision. Keys are
+// partitioned by worker (key i runs on worker i%workers), so there is
+// no cross-worker contention; the sequential variant shows single-flight
+// latency, the parallel one read parallelism. Dedicated keys keep the Put
+// phase values untouched for Get below.
 func (f *perfFixture) casRun(name string, workers, nkeys int) {
 	f.t.Helper()
 	f.t.Run(name, func(t *testing.T) {
@@ -170,27 +194,7 @@ func (f *perfFixture) casRun(name string, workers, nkeys int) {
 				t.Fatal(err)
 			}
 		}
-		p50, p95, p99, rate, err := measure(ctx, workers, keys, func(rpc context.Context, key string) error {
-			g, err := f.c.Get(rpc, key)
-			if err != nil {
-				return err
-			}
-			if len(g.Kvs) != 1 {
-				return fmt.Errorf("cas setup: %q has %d kvs", key, len(g.Kvs))
-			}
-			txn, err := f.c.Txn(rpc).If(
-				clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
-			).Then(
-				clientv3.OpPut(key, "v1"),
-			).Commit()
-			if err != nil {
-				return err
-			}
-			if !txn.Succeeded {
-				return fmt.Errorf("cas key %q lost its compare", key)
-			}
-			return nil
-		}, f.budgets)
+		p50, p95, p99, rate, err := measure(ctx, workers, keys, f.casOnceOp, f.budgets)
 		noError(t, err)
 		t.Logf("%d mod-revision CAS updates (%d workers, small values): %.1f ops/s, p50=%v p95=%v p99=%v",
 			nkeys, workers, rate, p50, p95, p99)
@@ -406,6 +410,41 @@ func (f *perfFixture) leaseExpiryPhase() {
 	})
 }
 
+type mixedOutcome struct {
+	rate          float64
+	p50, p95, p99 time.Duration
+	err           error
+}
+
+// One mixed-load Get: exact key and value match. Split out of
+// getListPhase to keep that method's nesting within the project's
+// cognitive-complexity budget.
+func (f *perfFixture) mixedGetOp(rpc context.Context, key string) error {
+	r, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(r.Kvs) != 1 || string(r.Kvs[0].Key) != key || string(r.Kvs[0].Value) != f.value {
+		return fmt.Errorf("incorrect Get result for %q", key)
+	}
+	return nil
+}
+
+// One mixed-load prefix scan: 100 rows with the exact total. Split out
+// of getListPhase for the same reason.
+func (f *perfFixture) mixedListOp(listkeys int) func(context.Context, string) error {
+	return func(rpc context.Context, _ string) error {
+		r, err := f.c.Get(rpc, f.p+"g/", clientv3.WithPrefix(), clientv3.WithLimit(100))
+		if err != nil {
+			return err
+		}
+		if len(r.Kvs) != 100 || r.Count != int64(listkeys) {
+			return fmt.Errorf("prefix scan: got %d rows count %d", len(r.Kvs), r.Count)
+		}
+		return nil
+	}
+}
+
 // Concurrent point Gets and prefix Lists sharing the server: with
 // snapshot reads there is no read-side exclusion, so mixed read
 // load must proceed in parallel. Reports both rates from one window.
@@ -420,42 +459,19 @@ func (f *perfFixture) getListPhase() {
 				t.Fatal(err)
 			}
 		}
-		type outcome struct {
-			rate          float64
-			p50, p95, p99 time.Duration
-			err           error
-		}
-		getCh := make(chan outcome, 1)
-		listCh := make(chan outcome, 1)
+		getCh := make(chan mixedOutcome, 1)
+		listCh := make(chan mixedOutcome, 1)
 		go func() {
-			p50, p95, p99, rate, err := measure(ctx, 8, f.keys, func(rpc context.Context, key string) error {
-				r, err := f.c.Get(rpc, key)
-				if err != nil {
-					return err
-				}
-				if len(r.Kvs) != 1 || string(r.Kvs[0].Key) != key || string(r.Kvs[0].Value) != f.value {
-					return fmt.Errorf("incorrect Get result for %q", key)
-				}
-				return nil
-			}, f.budgets)
-			getCh <- outcome{rate, p50, p95, p99, err}
+			p50, p95, p99, rate, err := measure(ctx, 8, f.keys, f.mixedGetOp, f.budgets)
+			getCh <- mixedOutcome{rate, p50, p95, p99, err}
 		}()
 		scans := make([]string, 200)
 		for i := range scans {
 			scans[i] = strconv.Itoa(i)
 		}
 		go func() {
-			p50, p95, p99, rate, err := measure(ctx, 4, scans, func(rpc context.Context, _ string) error {
-				r, err := f.c.Get(rpc, f.p+"g/", clientv3.WithPrefix(), clientv3.WithLimit(100))
-				if err != nil {
-					return err
-				}
-				if len(r.Kvs) != 100 || r.Count != int64(listkeys) {
-					return fmt.Errorf("prefix scan: got %d rows count %d", len(r.Kvs), r.Count)
-				}
-				return nil
-			}, f.budgets)
-			listCh <- outcome{rate, p50, p95, p99, err}
+			p50, p95, p99, rate, err := measure(ctx, 4, scans, f.mixedListOp(listkeys), f.budgets)
+			listCh <- mixedOutcome{rate, p50, p95, p99, err}
 		}()
 		g := <-getCh
 		l := <-listCh

@@ -65,6 +65,15 @@ fn run_nanos() -> u128 {
         .unwrap_or(0)
 }
 
+// Bounded end for a `prefix/` scan: etcd's lone-`[0]` end means
+// unbounded above, so tests that need isolation increment the trailing
+// slash instead.
+fn prefix_end(prefix: &str) -> Vec<u8> {
+    let mut end = prefix.as_bytes().to_vec();
+    *end.last_mut().expect("non-empty prefix") += 1;
+    end
+}
+
 /// The live tests share one XE schema with fixed table names, and one test
 /// DROPs tables while the others grant into them. Hold this for the whole
 /// test so a DROP can never land mid-grant (ORA-00942), no matter how the
@@ -594,16 +603,6 @@ async fn live_leases_live_in_the_backend() {
 /// `BarrierExec` unit tests. 100 rounds of back-to-back commit-while-list
 /// plus one wide-list phase make a straddle overwhelmingly likely on
 /// non-snapshot reads.
-
-/// Bounded end for a `prefix/` scan: etcd's lone-`[0]` end means
-/// unbounded above, so tests that need isolation increment the trailing
-/// slash instead.
-fn prefix_end(prefix: &str) -> Vec<u8> {
-    let mut end = prefix.as_bytes().to_vec();
-    *end.last_mut().expect("non-empty prefix") += 1;
-    end
-}
-
 #[tokio::test]
 async fn live_two_sessions_see_one_snapshot() {
     if !live_enabled() {
