@@ -86,10 +86,12 @@ type CachedEvents = HashMap<(Revision, Revision), (Vec<Event>, Instant, usize)>;
 ///   instead of growing).
 ///
 /// The revision and events locks are separate, so a slow events fetch
-/// blocks only callers waiting on that same range: revision polling keeps
-/// flowing, and the added delivery delay from one slow query is bounded
-/// by that query's own duration. The per-watcher `next_rev` cursor is
-/// untouched, so gap-free/duplicate-free delivery is preserved.
+/// never blocks revision polling — but it does block other `events`
+/// callers on *any* range until the fetch completes, because the events
+/// lock is held across the whole fetch. The added delivery delay from one
+/// slow query is therefore bounded by that query's own duration. The
+/// per-watcher `next_rev` cursor is untouched, so gap-free/duplicate-free
+/// delivery is preserved.
 pub(crate) struct SharedWatchPoll {
     backend: Arc<dyn Backend>,
     rev: Mutex<Option<(Revision, Instant)>>,
