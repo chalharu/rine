@@ -8,9 +8,16 @@
 #
 # The CI job builds both rine binaries (release) beforehand. This script
 # starts each server in turn and runs the HEAD TestPerformance client
-# against it 3x alternating (head, base), plus upstream etcd 3x when
+# against it 3x, alternating the head/base order per round (odd rounds
+# head-first, even rounds base-first), plus upstream etcd 3x when
 # WITH_REF=1. The client is identical for every run, so the comparison
-# isolates server differences on the same runner and database.
+# isolates server differences on the same runner.
+#
+# Bias control: the database is reset before every run (fresh SQLite file
+# per run; TRUNCATE of the Oracle tables via scripts/xe-reset.py), so
+# history accumulated by earlier runs cannot slow down later ones.
+# LeaseExpiry stays in the raw log but out of the median tables: its value
+# is poll-quantization noise, not a measurable difference.
 #
 # Output: raw per-run PERFRESULT lines (auditable in the log) plus median
 # markdown tables (paste into the PR body; the job also appends them to
@@ -50,6 +57,10 @@ start_rine() {
     rm -f "$RINE_SQLITE_PATH" "$RINE_SQLITE_PATH-wal" "$RINE_SQLITE_PATH-shm"
   else
     export RINE_BACKEND=oracle
+    # Fresh tables every run: history from earlier runs must not bias
+    # later ones (head ran first in every round before this reset).
+    # A failed reset fails the job loudly — never benchmark on stale data.
+    python3 "$(dirname "$0")/xe-reset.py"
   fi
   export RINE_LISTEN="127.0.0.1:$RINE_PORT"
   "$bin" >"$WORKDIR/rine.log" 2>&1 &
@@ -109,12 +120,24 @@ echo "=== perf-compare: backend=$BACKEND ==="
 : >"$WORKDIR/results.tsv"
 : >"$WORKDIR/drains.tsv"
 for round in $(seq 1 "$RUNS"); do
-  start_rine "$HEAD_RINE"
-  run_perf head "127.0.0.1:$RINE_PORT" "$round"
-  stop_rine
-  start_rine "$BASE_RINE"
-  run_perf base "127.0.0.1:$RINE_PORT" "$round"
-  stop_rine
+  # Alternate the order per round so a residual drift (warm caches,
+  # container state) cannot systematically favor one variant.
+  if ((round % 2 == 1)); then
+    first="head"
+    second="base"
+  else
+    first="base"
+    second="head"
+  fi
+  for variant in "$first" "$second"; do
+    if [[ $variant == head ]]; then
+      start_rine "$HEAD_RINE"
+    else
+      start_rine "$BASE_RINE"
+    fi
+    run_perf "$variant" "127.0.0.1:$RINE_PORT" "$round"
+    stop_rine
+  done
   if [[ $WITH_REF == 1 ]]; then
     start_ref
     run_perf ref "127.0.0.1:$REF_PORT" "$round"
@@ -147,7 +170,7 @@ def num(s):
     return float(s)
 
 phases = ['Put', 'Txn', 'CAS', 'CASParallel', 'Get', 'Range',
-          'GetMixed', 'ListMixed', 'Watch', 'WatchFanout', 'LeaseExpiry']
+          'GetMixed', 'ListMixed', 'Watch', 'WatchFanout']
 variants = sorted({v for v, _ in vals}, key=lambda v: {'base': 0, 'head': 1, 'ref': 2}[v])
 
 print(f'\n### median ops/s ({runs} runs each, release builds, same runner)')

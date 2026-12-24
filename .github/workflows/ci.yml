@@ -386,9 +386,13 @@ jobs:
           curl -sL --proto '=https' --tlsv1.2 https://github.com/etcd-io/etcd/releases/download/v3.5.35/etcd-v3.5.35-linux-amd64.tar.gz -o /tmp/etcd.tgz
           tar xzf /tmp/etcd.tgz -C /tmp
           /tmp/etcd-v3.5.35-linux-amd64/etcd --version
-      # Same runner, same database, same client: alternating head/base
-      # isolates server differences. Release-vs-release only; the debug
-      # smoke in the e2e jobs is not comparable and stays out of the table.
+      # Same runner, same client, fresh database per run (SQLite file per
+      # run; Oracle tables truncated before every run), alternating
+      # head/base order per round: isolates server differences.
+      # Release-vs-release only; the debug smoke in the e2e jobs is not
+      # comparable and stays out of the table.
+      - name: install oracledb (perf oracle reset only)
+        run: pip install --quiet oracledb
       - name: compare on SQLite
         env:
           BACKEND: sqlite

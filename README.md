@@ -52,7 +52,9 @@ one database. ORA-01466 (DDL committed inside the snapshot window) retries
 on a fresh snapshot with second-plus backoff (up to 4 attempts, then a
 loud backend error, never a silently inconsistent read). The same
 single-snapshot contract holds on SQLite (one read transaction per batch)
-and inside commit units (pinned session under the table lock). Rows come
+and inside commit units (pinned session under the table lock). A SQLite
+read issued while another task's commit unit is open waits for that unit
+to close instead of joining it, so it still never observes staged rows. Rows come
 back in index order with LIMIT, counts from a covering index. Single-key
 writes of 1–2,000 byte values can validate the predecessor and commit in
 one Oracle call. Writes still serialize across nodes and wait for durable
@@ -241,7 +243,8 @@ ETCD_ENDPOINT=127.0.0.1:2379 ETCD_PERF=1 \
   go test -v -count=1 -timeout=5m -run '^TestPerformance$' .
 ```
 
-Phases (all with 1 KiB values) and their conditions:
+Phases (1 KiB values, except the CAS phases which use 2-byte values
+like apiserver's steady-state writes) and their conditions:
 
 | Phase | Workers | RPCs/op | Contention | What it measures |
 | --- | --- | --- | --- | --- |
@@ -260,9 +263,11 @@ Range scans run over 500 seeded keys. It reports throughput and
 p50/p95/p99 end-to-end latency per phase (`PERFRESULT` lines for machine
 parsing) and fails on request errors or unexpected results.
 `scripts/perf-compare.sh` runs the same client 3x against base and head
-release builds on the same runner and database and prints median tables
-(see the `perf-compare` CI job); numbers are CI-environment only, never
-production claims.
+release builds on the same runner, resetting the database before every
+run and alternating the head/base order per round, and prints median
+tables (see the `perf-compare` CI job); numbers are CI-environment only,
+never production claims. LeaseExpiry is polled-quantization noise, so it
+stays in the raw log but out of the median tables.
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
 phase. Slow backends (e.g. cloud Oracle over WAN) can raise
