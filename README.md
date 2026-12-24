@@ -244,24 +244,25 @@ ETCD_ENDPOINT=127.0.0.1:2379 ETCD_PERF=1 \
 Phases (all with 1 KiB values) and their conditions:
 
 | Phase | Workers | RPCs/op | Contention | What it measures |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Put | 8 | 1 Put | none (partitioned keys) | bulk write throughput |
 | Txn | 8 | 1 Txn (compare+put/get) | none | guarded-write path |
 | CAS | 1 | Get + conditional Put | none | apiserver steady-state CAS latency |
 | CASParallel | 8 | Get + conditional Put | none | CAS under read parallelism |
 | Get | 8 | 1 Get | none | point-read throughput |
-| Range | 1 | 1 prefix List (limit 100 over 500 keys) | n/a | list pushdown latency |
-| GetMixed + ListMixed | 8 Get + 4 List | 1 each | shared server | mixed read parallelism |
+| Range | 1 | 1 prefix List (limit 100) | n/a | list pushdown latency |
+| GetMixed/ListMixed | 8 Get, 4 List | 1 each | shared server | mixed reads |
 | Watch | 1 watcher | 200 sequential Puts | n/a | end-to-end event delivery |
-| WatchFanout | 5 watchers | 100 sequential Puts | n/a | fan-out + post-put drain delay |
+| WatchFanout | 5 watchers | 100 puts | n/a | fan-out + post-put drain delay |
 | LeaseExpiry | n/a | periodic count checks | n/a | 300-key expiry drain time |
 
-It reports throughput and p50/p95/p99 end-to-end latency per phase
-(`PERFRESULT` lines for machine parsing) and fails on request errors or
-unexpected results. `scripts/perf-compare.sh` runs the same client 3x
-against base and head release builds on the same runner and database
-and prints median tables (see the `perf-compare` CI job); numbers are
-CI-environment only, never production claims.
+Range scans run over 500 seeded keys. It reports throughput and
+p50/p95/p99 end-to-end latency per phase (`PERFRESULT` lines for machine
+parsing) and fails on request errors or unexpected results.
+`scripts/perf-compare.sh` runs the same client 3x against base and head
+release builds on the same runner and database and prints median tables
+(see the `perf-compare` CI job); numbers are CI-environment only, never
+production claims.
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
 phase. Slow backends (e.g. cloud Oracle over WAN) can raise
