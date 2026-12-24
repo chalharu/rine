@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, oneshot};
 
 use crate::{
     dialect::Dialect,
-    executor::{Row, SqlExecutor, SqlValue},
+    executor::{Row, SqlExecutor, SqlValue, UnitToken},
 };
 
 /// MVCC event log over the `rine` table.
@@ -225,7 +225,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// Probe one table, creating it when absent. A concurrent creator's
     /// `AlreadyExists` converges; anything else fails fast.
     async fn ensure_table(&self, probe: &str, create: &str) -> Result<()> {
-        match self.exec.query_row(probe, vec![]).await {
+        match self.exec.query_row(None, probe, vec![]).await {
             Ok(_) => Ok(()),
             Err(Error::TableMissing(_)) => self.create_statement_with_retry(create).await,
             Err(e) => Err(e),
@@ -260,7 +260,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     async fn create_statement_with_retry(&self, stmt: &str) -> Result<()> {
         let mut delay = Duration::from_millis(50);
         for _ in 0..10 {
-            match self.exec.execute(stmt, vec![]).await {
+            match self.exec.execute(None, stmt, vec![]).await {
                 Ok(_) => return Ok(()),
                 Err(Error::AlreadyExists(_)) => return Ok(()),
                 Err(Error::LockContention(_)) => {
@@ -270,7 +270,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
                 Err(e) => return Err(e),
             }
         }
-        self.exec.execute(stmt, vec![]).await.map(|_| ())
+        self.exec.execute(None, stmt, vec![]).await.map(|_| ())
     }
 
     /// Pre-group commit snapshot: current max revision/id plus the live state
@@ -281,6 +281,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     async fn read_commit_snapshot(
         &self,
         names: &[String],
+        tok: UnitToken,
     ) -> Result<(Revision, i64, HashMap<String, (i64, Option<Revision>)>)> {
         let mut chunks: Vec<&[String]> = names.chunks(COMMIT_NAMES_PER_QUERY).collect();
         if chunks.is_empty() {
@@ -292,6 +293,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             let rows = self
                 .exec
                 .query_all(
+                    Some(tok),
                     &D::commit_state_sql(chunk.len()),
                     chunk
                         .iter()
@@ -320,21 +322,26 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
 
     /// Single-integer watermark (`current_revision`, `compacted_revision`):
     /// missing or NULL reads as `default` (fresh table, absent watermark row).
-    async fn watermark(&self, sql: &str, default: Revision) -> Result<Revision> {
-        match self.exec.query_row(sql, vec![]).await? {
+    async fn watermark(
+        &self,
+        sql: &str,
+        default: Revision,
+        unit: Option<UnitToken>,
+    ) -> Result<Revision> {
+        match self.exec.query_row(unit, sql, vec![]).await? {
             Some(r) if !r.is_null(0) => Ok(r.get_int(0)?),
             _ => Ok(default),
         }
     }
 
-    async fn current_rev_inner(&self) -> Result<Revision> {
-        self.watermark(&D::current_revision_sql(), 1)
+    async fn current_rev_inner(&self, unit: Option<UnitToken>) -> Result<Revision> {
+        self.watermark(&D::current_revision_sql(), 1, unit)
             .await
             .map(|v| v.max(1))
     }
 
-    async fn compacted_inner(&self) -> Result<Revision> {
-        self.watermark(D::compacted_rev_sql(), 0).await
+    async fn compacted_inner(&self, unit: Option<UnitToken>) -> Result<Revision> {
+        self.watermark(D::compacted_rev_sql(), 0, unit).await
     }
 
     /// First column of the first row, or `default` when the query is empty
@@ -350,17 +357,20 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// one `query_batch`, which the executor guarantees to serve from a
     /// single snapshot — header, rows, count, and compaction bounds can
     /// never straddle a rival commit, with any number of nodes or readers.
-    /// Inside a commit unit the batch rides the unit's session instead.
+    /// `unit` is `Some` only when the caller participates in the open
+    /// commit unit (the batch then observes the unit's staged writes);
+    /// `None` always takes a fresh snapshot, even while a unit is open.
     async fn list_inner(
         &self,
         prefix: &[u8],
         range_end: Option<&[u8]>,
         opts: &ListOptions,
+        unit: Option<UnitToken>,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
         if opts.revision <= 0 {
-            return self.list_latest(prefix, range_end, opts).await;
+            return self.list_latest(prefix, range_end, opts, unit).await;
         }
-        self.list_history(prefix, range_end, opts).await
+        self.list_history(prefix, range_end, opts, unit).await
     }
 
     /// Latest reads ride one `query_batch` (revision + rows + count), which
@@ -374,6 +384,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         prefix: &[u8],
         range_end: Option<&[u8]>,
         opts: &ListOptions,
+        unit: Option<UnitToken>,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
         let (rows_sql, count_sql) = D::live_range_queries(range_end, opts);
         let mut params = vec![SqlValue::Str(key_str(prefix))];
@@ -393,7 +404,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         if let Some(sql) = count_sql {
             queries.push((sql, params));
         }
-        let mut results = self.exec.query_batch(queries).await?.into_iter();
+        let mut results = self.exec.query_batch(unit, queries).await?.into_iter();
         let revision = Self::cell(results.next(), 1)?.max(1);
         let mut kvs = Vec::new();
         if has_rows {
@@ -422,6 +433,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         prefix: &[u8],
         range_end: Option<&[u8]>,
         opts: &ListOptions,
+        unit: Option<UnitToken>,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
         // Watermarks and rows ride one `query_batch`, i.e. one snapshot:
         // the FutureRev/Compacted bounds are judged against the exact state
@@ -441,11 +453,14 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         params.push(SqlValue::Int(opts.revision));
         let mut results = self
             .exec
-            .query_batch(vec![
-                (D::current_revision_sql(), vec![]),
-                (D::compacted_rev_sql().into(), vec![]),
-                (sql, params),
-            ])
+            .query_batch(
+                unit,
+                vec![
+                    (D::current_revision_sql(), vec![]),
+                    (D::compacted_rev_sql().into(), vec![]),
+                    (sql, params),
+                ],
+            )
             .await?
             .into_iter();
         let cur = Self::cell(results.next(), 1)?.max(1);
@@ -485,12 +500,14 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     }
 
     /// Revalidate one observed range against the current committed state.
-    async fn check_range(&self, observed: &ObservedRange) -> Result<()> {
+    /// Always called as a unit participant: the token is the unit's own.
+    async fn check_range(&self, observed: &ObservedRange, tok: UnitToken) -> Result<()> {
         let (_, kvs, count) = self
             .list_inner(
                 &observed.prefix,
                 observed.range_end.as_deref(),
                 &observed.opts,
+                Some(tok),
             )
             .await?;
         observed.revalidate(&kvs, count)
@@ -506,6 +523,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         &self,
         reads: &ReadSet,
         events: Vec<Event>,
+        tok: UnitToken,
     ) -> Result<(Revision, Vec<Event>)> {
         // First observation wins, mirroring the transaction's own recording.
         let mut expected: HashMap<&[u8], Option<Revision>> = HashMap::new();
@@ -521,21 +539,21 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             .into_iter()
             .map(key_str)
             .collect();
-        let (fresh, mut id, latest) = self.read_commit_snapshot(&names).await?;
+        let (fresh, mut id, latest) = self.read_commit_snapshot(&names, tok).await?;
         for (key, rev) in &expected {
             if latest.get(&key_str(key)).and_then(|(_, live)| *live) != *rev {
                 return Err(Error::Conflict);
             }
         }
         for range in &reads.ranges {
-            self.check_range(range).await?;
+            self.check_range(range, tok).await?;
         }
         if events.is_empty() {
             return Ok((fresh - 1, events));
         }
         let mut statements = Vec::new();
         stage_events::<D>(&events, &latest, &mut id, fresh, &mut statements);
-        self.exec.execute_batch(statements).await?;
+        self.exec.execute_batch(Some(tok), statements).await?;
         let mut live_delta = 0i64;
         for e in &events {
             let old_live = latest
@@ -638,7 +656,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         }
         drop(guard);
         let (fresh, rebased) = self
-            .lease_unit(async { self.commit_guarded(&reads, events).await })
+            .lease_unit(|tok| async move { self.commit_guarded(&reads, events, tok).await })
             .await?;
         if !rebased.is_empty() {
             let _ = self.tx.send(rebased);
@@ -655,18 +673,21 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// per-request: a conflict skips only its own request, while a hard
     /// failure rolls the unit back and fails every request in it.
     async fn commit_group(&self, batch: Vec<PendingCommit>, _guard: OwnedMutexGuard<()>) {
-        if let Err(e) = self.exec.begin_unit().await {
-            self.fail_requests(batch, format!("commit group cannot open: {e}"))
-                .await;
-            return;
-        }
+        let tok = match self.exec.begin_unit().await {
+            Ok(tok) => tok,
+            Err(e) => {
+                self.fail_requests(batch, format!("commit group cannot open: {e}"))
+                    .await;
+                return;
+            }
+        };
         // Union of touched keys (recorded points plus written keys) for one
         // shared snapshot lookup. Range reads revalidate against re-reads.
         let names = Self::group_keys(&batch);
-        let snapshot = match self.read_commit_snapshot(&names).await {
+        let snapshot = match self.read_commit_snapshot(&names, tok).await {
             Ok(snapshot) => snapshot,
             Err(e) => {
-                let _ = self.exec.end_unit(false).await;
+                let _ = self.exec.end_unit(tok, false).await;
                 self.fail_requests(batch, format!("commit group cannot snapshot: {e}"))
                     .await;
                 return;
@@ -677,21 +698,22 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         // held unit no rival writer exists (same node funnels through
         // `writes`, other nodes block on the commit lock), so a conflict
         // cannot come from this group's own staging and the unit stays clean.
-        let (rest, aborted) = self.drain_requests(batch.into(), &mut build).await;
+        let (rest, aborted) = self.drain_requests(batch.into(), &mut build, tok).await;
         if aborted {
             self.abort_built(
                 build,
                 rest,
                 "commit group aborted after sibling failure".into(),
+                tok,
             )
             .await;
             return;
         }
-        if let Err(msg) = self.flush_statements(&mut build).await {
-            self.abort_built(build, rest, msg).await;
+        if let Err(msg) = self.flush_statements(&mut build, tok).await {
+            self.abort_built(build, rest, msg, tok).await;
             return;
         }
-        if let Err(msg) = self.close_unit(&build).await {
+        if let Err(msg) = self.close_unit(&build, tok).await {
             self.fail_staged(build, msg).await;
             return;
         }
@@ -738,8 +760,14 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     }
 
     /// Roll back the unit and fail every staged plus undrained request.
-    async fn abort_built(&self, build: GroupBuild, rest: VecDeque<PendingCommit>, msg: String) {
-        let _ = self.exec.end_unit(false).await;
+    async fn abort_built(
+        &self,
+        build: GroupBuild,
+        rest: VecDeque<PendingCommit>,
+        msg: String,
+        tok: UnitToken,
+    ) {
+        let _ = self.exec.end_unit(tok, false).await;
         for (respond, _, _) in build.staged {
             let _ = respond.send(Err(Error::Backend(msg.clone().into())));
         }
@@ -755,9 +783,10 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         &self,
         mut rest: VecDeque<PendingCommit>,
         build: &mut GroupBuild,
+        tok: UnitToken,
     ) -> (VecDeque<PendingCommit>, bool) {
         while let Some(req) = rest.pop_front() {
-            if matches!(self.step_request(req, build).await, GroupStep::Abort) {
+            if matches!(self.step_request(req, build, tok).await, GroupStep::Abort) {
                 return (rest, true);
             }
         }
@@ -765,7 +794,12 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     }
 
     /// Validate one request and stage it (or skip it on conflict).
-    async fn step_request(&self, req: PendingCommit, build: &mut GroupBuild) -> GroupStep {
+    async fn step_request(
+        &self,
+        req: PendingCommit,
+        build: &mut GroupBuild,
+        tok: UnitToken,
+    ) -> GroupStep {
         let PendingCommit {
             reads,
             events,
@@ -775,7 +809,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             Self::answer_conflict(respond);
             return GroupStep::Continue;
         }
-        match self.check_ranges(&reads, &build.staged_events).await {
+        match self.check_ranges(&reads, &build.staged_events, tok).await {
             Ok(false) => {
                 Self::stage_validated(events, respond, build);
                 GroupStep::Continue
@@ -793,9 +827,15 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
 
     /// False when every observed range still matches the in-unit state, true
     /// on conflict. Any other read failure is a hard per-request error.
-    async fn check_ranges(&self, reads: &ReadSet, staged_events: &[Event]) -> Result<bool, Error> {
+    /// Always called as a unit participant: the token is the unit's own.
+    async fn check_ranges(
+        &self,
+        reads: &ReadSet,
+        staged_events: &[Event],
+        tok: UnitToken,
+    ) -> Result<bool, Error> {
         for range in &reads.ranges {
-            match self.check_range_staged(range, staged_events).await {
+            match self.check_range_staged(range, staged_events, tok).await {
                 Ok(()) => {}
                 Err(Error::Conflict) => return Ok(true),
                 Err(e) => return Err(e),
@@ -823,26 +863,26 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
 
     /// Write the group's batched statements. The caller rolls back and fails
     /// responders on `Err`.
-    async fn flush_statements(&self, build: &mut GroupBuild) -> Result<(), String> {
+    async fn flush_statements(&self, build: &mut GroupBuild, tok: UnitToken) -> Result<(), String> {
         if build.statements.is_empty() {
             return Ok(());
         }
         let statements = std::mem::take(&mut build.statements);
         self.exec
-            .execute_batch(statements)
+            .execute_batch(Some(tok), statements)
             .await
             .map_err(|e| format!("commit group cannot write: {e}"))
     }
 
     /// Close the unit. On failure the caller fails staged requests; the unit
     /// itself needs no extra rollback here.
-    async fn close_unit(&self, build: &GroupBuild) -> Result<(), String> {
+    async fn close_unit(&self, build: &GroupBuild, tok: UnitToken) -> Result<(), String> {
         let staged_any = build
             .staged
             .iter()
             .any(|(_, _, rebased)| !rebased.is_empty());
         self.exec
-            .end_unit(staged_any)
+            .end_unit(tok, staged_any)
             .await
             .map_err(|e| format!("commit group cannot close: {e}"))
     }
@@ -851,12 +891,22 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// backend read (pre-group state, nothing staged to the database yet)
     /// merged with the group's staged writes, so the comparison sees exactly
     /// what sequential execution would see.
-    async fn check_range_staged(&self, observed: &ObservedRange, staged: &[Event]) -> Result<()> {
+    async fn check_range_staged(
+        &self,
+        observed: &ObservedRange,
+        staged: &[Event],
+        tok: UnitToken,
+    ) -> Result<()> {
         let mut opts = observed.opts.clone();
         opts.limit = 0;
         opts.count_only = false;
         let (_, kvs, _) = self
-            .list_inner(&observed.prefix, observed.range_end.as_deref(), &opts)
+            .list_inner(
+                &observed.prefix,
+                observed.range_end.as_deref(),
+                &opts,
+                Some(tok),
+            )
             .await?;
         let mut merged: BTreeMap<Bytes, KeyValue> =
             kvs.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
@@ -888,26 +938,34 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
     /// commits, so rival nodes never interleave them. The writes mutex is
     /// held throughout: units share one connection (SQLite) or one table
     /// lock (Oracle), so two open units at once fail or interleave.
-    async fn lease_unit<T>(&self, op: impl Future<Output = Result<T>>) -> Result<T> {
+    ///
+    /// `op` receives the unit's token and must forward it to every
+    /// executor call it makes: participation is explicit, so nothing the
+    /// closure forgets to tag can silently ride the unit.
+    async fn lease_unit<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: FnOnce(UnitToken) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let _guard = self.writes.lock().await;
-        self.exec.begin_unit().await?;
-        match op.await {
+        let tok = self.exec.begin_unit().await?;
+        match op(tok).await {
             Ok(value) => {
-                self.exec.end_unit(true).await?;
+                self.exec.end_unit(tok, true).await?;
                 Ok(value)
             }
             Err(e) => {
-                let _ = self.exec.end_unit(false).await;
+                let _ = self.exec.end_unit(tok, false).await;
                 Err(e)
             }
         }
     }
 
-    async fn lease_row(&self, id: LeaseId) -> Result<Option<LeaseState>> {
+    async fn lease_row(&self, id: LeaseId, unit: Option<UnitToken>) -> Result<Option<LeaseState>> {
         Ok(
             match self
                 .exec
-                .query_row(&D::lease_select_sql(), vec![SqlValue::Int(id)])
+                .query_row(unit, &D::lease_select_sql(), vec![SqlValue::Int(id)])
                 .await?
             {
                 Some(row) => Some(row_to_lease(&row)?),
@@ -916,11 +974,12 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         )
     }
 
-    async fn store_lease_row(&self, id: LeaseId, state: &LeaseState) -> Result<()> {
+    async fn store_lease_row(&self, id: LeaseId, state: &LeaseState, tok: UnitToken) -> Result<()> {
         let blob = SqlValue::Bytes(encode_lease_keys(&state.keys));
         let updated = self
             .exec
             .execute(
+                Some(tok),
                 &D::lease_update_sql(),
                 vec![
                     SqlValue::Int(state.granted_ttl),
@@ -933,6 +992,7 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         if updated == 0 {
             self.exec
                 .execute(
+                    Some(tok),
                     &D::lease_insert_sql(),
                     vec![
                         SqlValue::Int(id),
@@ -1117,7 +1177,7 @@ fn row_to_event(row: &Row) -> Result<Event> {
 #[async_trait]
 impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     async fn current_revision(&self) -> Revision {
-        self.current_rev_inner().await.unwrap_or(1)
+        self.current_rev_inner(None).await.unwrap_or(1)
     }
 
     async fn initialize(&self) -> Result<()> {
@@ -1131,7 +1191,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // legitimate zero, not an error.
         let row = self
             .exec
-            .query_row(D::stats_backfill_sql(), vec![])
+            .query_row(None, D::stats_backfill_sql(), vec![])
             .await?
             .ok_or_else(|| Error::Backend("stats backfill returned no row".into()))?;
         let total = row.get_int(0)?;
@@ -1246,7 +1306,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // which the executor serves from a single snapshot. Reads run fully
         // concurrent with each other and with commits, on any number of
         // nodes sharing the database.
-        self.list_inner(prefix, range_end, &opts).await
+        self.list_inner(prefix, range_end, &opts, None).await
     }
 
     async fn compact(&self, revision: Revision) -> Result<Revision> {
@@ -1255,14 +1315,14 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         const CHUNK: i64 = 1000;
         let cur = {
             let _guard = self.writes.lock().await;
-            let cur = self.current_rev_inner().await?;
+            let cur = self.current_rev_inner(None).await?;
             if revision > cur {
                 return Err(Error::FutureRev {
                     requested: revision,
                     current: cur,
                 });
             }
-            let compacted = self.compacted_inner().await?;
+            let compacted = self.compacted_inner(None).await?;
             if revision <= compacted {
                 return Err(Error::Compacted {
                     requested: revision,
@@ -1275,7 +1335,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
                 D::set_compact_rev_sql()
             };
             self.exec
-                .execute(watermark, vec![SqlValue::Int(revision)])
+                .execute(None, watermark, vec![SqlValue::Int(revision)])
                 .await?;
             cur
         };
@@ -1285,13 +1345,14 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         loop {
             {
                 let _guard = self.writes.lock().await;
-                if self.compacted_inner().await? > revision {
+                if self.compacted_inner(None).await? > revision {
                     break;
                 }
             }
             let n = self
                 .exec
                 .execute(
+                    None,
                     D::compact_delete_sql(),
                     vec![
                         SqlValue::Int(revision),
@@ -1327,7 +1388,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
 
     async fn db_size(&self) -> i64 {
         self.exec
-            .query_row(D::db_size_sql(), vec![])
+            .query_row(None, D::db_size_sql(), vec![])
             .await
             .ok()
             .flatten()
@@ -1348,9 +1409,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // healthy store. An empty table's NULL oldest is a legitimate 1.
         let history = self.stats.history.load(Ordering::Relaxed).max(0);
         let live = self.stats.live.load(Ordering::Relaxed).max(0);
-        let current = self.current_rev_inner().await?.max(1);
-        let compacted = self.compacted_inner().await?.max(0);
-        let oldest = match self.exec.query_row(D::oldest_rev_sql(), vec![]).await? {
+        let current = self.current_rev_inner(None).await?.max(1);
+        let compacted = self.compacted_inner(None).await?.max(0);
+        let oldest = match self
+            .exec
+            .query_row(None, D::oldest_rev_sql(), vec![])
+            .await?
+        {
             Some(r) if !r.is_null(0) => r.get_int(0)?,
             _ => 1,
         }
@@ -1373,13 +1438,16 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // commit to slip between.
         let mut results = self
             .exec
-            .query_batch(vec![
-                (D::compacted_rev_sql().into(), vec![]),
-                (
-                    D::events_with_prev_sql(),
-                    vec![SqlValue::Int(from), SqlValue::Int(to)],
-                ),
-            ])
+            .query_batch(
+                None,
+                vec![
+                    (D::compacted_rev_sql().into(), vec![]),
+                    (
+                        D::events_with_prev_sql(),
+                        vec![SqlValue::Int(from), SqlValue::Int(to)],
+                    ),
+                ],
+            )
             .await?
             .into_iter();
         let c = Self::cell(results.next(), 0)?;
@@ -1401,13 +1469,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
 
     async fn lease_grant(&self, ttl: i64, requested: LeaseId, now_ms: u64) -> Result<LeaseId> {
         let expires_at_ms = LeaseState::deadline(ttl, now_ms);
-        self.lease_unit(async {
+        self.lease_unit(|tok| async move {
             let id = if requested != 0 {
                 requested
             } else {
                 let row = self
                     .exec
-                    .query_row(&D::lease_max_id_sql(), vec![])
+                    .query_row(Some(tok), &D::lease_max_id_sql(), vec![])
                     .await?
                     .ok_or_else(|| Error::Backend("missing lease id".into()))?;
                 row.get_int(0)? + 1
@@ -1419,6 +1487,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
                     expires_at_ms,
                     keys: Vec::new(),
                 },
+                tok,
             )
             .await?;
             Ok(id)
@@ -1427,16 +1496,16 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn lease_lookup(&self, id: LeaseId) -> Result<Option<LeaseState>> {
-        self.lease_row(id).await
+        self.lease_row(id, None).await
     }
 
     async fn lease_keepalive(&self, id: LeaseId, now_ms: u64) -> Result<Option<i64>> {
-        self.lease_unit(async {
-            let Some(mut state) = self.lease_row(id).await? else {
+        self.lease_unit(|tok| async move {
+            let Some(mut state) = self.lease_row(id, Some(tok)).await? else {
                 return Ok(None);
             };
             state.expires_at_ms = LeaseState::deadline(state.granted_ttl, now_ms);
-            self.store_lease_row(id, &state).await?;
+            self.store_lease_row(id, &state, tok).await?;
             Ok(Some(state.granted_ttl))
         })
         .await
@@ -1447,13 +1516,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
         // here would later fail the expiry tombstone commit (which
         // validates every key) and stick around forever.
         check_sql_key(&key)?;
-        self.lease_unit(async {
-            let Some(mut state) = self.lease_row(id).await? else {
+        self.lease_unit(|tok| async move {
+            let Some(mut state) = self.lease_row(id, Some(tok)).await? else {
                 return Ok(false);
             };
             if !state.keys.contains(&key) {
                 state.keys.push(key);
-                self.store_lease_row(id, &state).await?;
+                self.store_lease_row(id, &state, tok).await?;
             }
             Ok(true)
         })
@@ -1461,13 +1530,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> Result<()> {
-        self.lease_unit(async {
-            let Some(mut state) = self.lease_row(id).await? else {
+        self.lease_unit(|tok| async move {
+            let Some(mut state) = self.lease_row(id, Some(tok)).await? else {
                 return Ok(());
             };
             if state.keys.iter().any(|k| k == key) {
                 state.keys.retain(|k| k != key);
-                self.store_lease_row(id, &state).await?;
+                self.store_lease_row(id, &state, tok).await?;
             }
             Ok(())
         })
@@ -1475,18 +1544,18 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn lease_take_expired(&self, now_ms: u64) -> Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
-        self.lease_unit(async {
+        self.lease_unit(|tok| async move {
             let params = vec![SqlValue::Int(now_ms as i64)];
             let rows = self
                 .exec
-                .query_all(&D::lease_expired_select_sql(), params.clone())
+                .query_all(Some(tok), &D::lease_expired_select_sql(), params.clone())
                 .await?;
             let mut out = Vec::with_capacity(rows.len());
             for row in &rows {
                 out.push((row.get_int(0)?, decode_lease_keys(&row.get_bytes(1)?)?));
             }
             self.exec
-                .execute(&D::lease_expired_delete_sql(), params)
+                .execute(Some(tok), &D::lease_expired_delete_sql(), params)
                 .await?;
             Ok(out)
         })
@@ -1494,12 +1563,12 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     }
 
     async fn lease_revoke(&self, id: LeaseId) -> Result<Vec<Vec<u8>>> {
-        self.lease_unit(async {
-            let Some(state) = self.lease_row(id).await? else {
+        self.lease_unit(|tok| async move {
+            let Some(state) = self.lease_row(id, Some(tok)).await? else {
                 return Ok(Vec::new());
             };
             self.exec
-                .execute(&D::lease_delete_sql(), vec![SqlValue::Int(id)])
+                .execute(Some(tok), &D::lease_delete_sql(), vec![SqlValue::Int(id)])
                 .await?;
             Ok(state.keys)
         })
@@ -1509,7 +1578,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     async fn lease_ids(&self) -> Result<Vec<LeaseId>> {
         Ok(self
             .exec
-            .query_all(&D::lease_ids_sql(), vec![])
+            .query_all(None, &D::lease_ids_sql(), vec![])
             .await?
             .iter()
             .map(|row| row.get_int(0))
@@ -1614,7 +1683,12 @@ mod tests {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
             Ok(self.fast.then_some(7))
         }
-        async fn execute(&self, sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+        async fn execute(
+            &self,
+            _unit: Option<UnitToken>,
+            sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<u64> {
             self.ddl_calls.fetch_add(1, Ordering::SeqCst);
             if self.deny_ddl {
                 return Err(Error::Backend("ORA-01031: insufficient privileges".into()));
@@ -1629,10 +1703,19 @@ mod tests {
             }
             Ok(1)
         }
-        async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+        async fn execute_batch(
+            &self,
+            _unit: Option<UnitToken>,
+            _statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<()> {
             Ok(())
         }
-        async fn query_row(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+        async fn query_row(
+            &self,
+            _unit: Option<UnitToken>,
+            sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Option<Row>> {
             if self.probe_err {
                 return Err(Error::Backend("boom".into()));
             }
@@ -1653,11 +1736,17 @@ mod tests {
                 _ => Ok(None),
             }
         }
-        async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+        async fn query_all(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Vec<Row>> {
             Ok(Vec::new())
         }
         async fn query_batch(
             &self,
+            _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
             if let Some(n) = self.short_results {
@@ -1671,14 +1760,14 @@ mod tests {
             }
             let mut results = Vec::with_capacity(statements.len());
             for (sql, params) in statements {
-                results.push(self.query_all(&sql, params).await?);
+                results.push(self.query_all(None, &sql, params).await?);
             }
             Ok(results)
         }
-        async fn begin_unit(&self) -> Result<()> {
-            Ok(())
+        async fn begin_unit(&self) -> Result<UnitToken> {
+            Ok(UnitToken::mint(1))
         }
-        async fn end_unit(&self, _commit: bool) -> Result<()> {
+        async fn end_unit(&self, _unit: UnitToken, _commit: bool) -> Result<()> {
             Ok(())
         }
     }
@@ -1713,8 +1802,8 @@ mod tests {
             "{err:?}"
         );
         // Mock helper paths stay covered.
-        exec.execute_batch(vec![]).await.unwrap();
-        exec.query_all("SELECT 1", vec![]).await.unwrap();
+        exec.execute_batch(None, vec![]).await.unwrap();
+        exec.query_all(None, "SELECT 1", vec![]).await.unwrap();
     }
 
     /// A concurrent DROP between probe and DDL restarts the whole pass.
@@ -1724,8 +1813,8 @@ mod tests {
         exec.probe_drops.store(1, Ordering::SeqCst);
         let backend = SqlBackend::<RacyExec, TestDialect>::new(exec.clone());
         backend.initialize().await.expect("must converge");
-        exec.execute_batch(vec![]).await.unwrap();
-        exec.query_all("SELECT 1", vec![]).await.unwrap();
+        exec.execute_batch(None, vec![]).await.unwrap();
+        exec.query_all(None, "SELECT 1", vec![]).await.unwrap();
     }
 
     /// A non-retryable probe failure aborts startup immediately.
@@ -1775,10 +1864,20 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, Error::Backend(_)), "{err:?}");
             // Remaining executor surface stays covered.
-            assert_eq!(exec.execute("SELECT 1", vec![]).await.unwrap(), 1);
-            exec.execute_batch(vec![]).await.unwrap();
-            assert!(exec.query_row("SELECT 1", vec![]).await.unwrap().is_none());
-            assert!(exec.query_all("SELECT 1", vec![]).await.unwrap().is_empty());
+            assert_eq!(exec.execute(None, "SELECT 1", vec![]).await.unwrap(), 1);
+            exec.execute_batch(None, vec![]).await.unwrap();
+            assert!(
+                exec.query_row(None, "SELECT 1", vec![])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                exec.query_all(None, "SELECT 1", vec![])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -1876,11 +1975,20 @@ mod tests {
 
     #[async_trait]
     impl SqlExecutor for GroupingExec {
-        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+        async fn execute(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<u64> {
             Ok(1)
         }
 
-        async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+        async fn execute_batch(
+            &self,
+            _unit: Option<UnitToken>,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<()> {
             if self.fail_batch.load(Ordering::SeqCst) {
                 return Err(Error::Backend("injected batch failure".into()));
             }
@@ -1916,11 +2024,21 @@ mod tests {
             Ok(())
         }
 
-        async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+        async fn query_row(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Option<Row>> {
             Ok(None)
         }
 
-        async fn query_all(&self, _sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+        async fn query_all(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            params: Vec<SqlValue>,
+        ) -> Result<Vec<Row>> {
             // Only the commit-state lookup reaches this fake, with the
             // looked-up key names as its binds.
             self.snapshot_queries.fetch_add(1, Ordering::SeqCst);
@@ -1953,23 +2071,24 @@ mod tests {
 
         async fn query_batch(
             &self,
+            _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
             let mut out = Vec::with_capacity(statements.len());
             for (sql, params) in statements {
-                out.push(self.query_all(&sql, params).await?);
+                out.push(self.query_all(None, &sql, params).await?);
             }
             Ok(out)
         }
 
-        async fn begin_unit(&self) -> Result<()> {
+        async fn begin_unit(&self) -> Result<UnitToken> {
             self.begin_count.fetch_add(1, Ordering::SeqCst);
             let state = self.state.lock().await.clone();
             *self.snapshot.lock().await = Some(state);
-            Ok(())
+            Ok(UnitToken::mint(1))
         }
 
-        async fn end_unit(&self, commit: bool) -> Result<()> {
+        async fn end_unit(&self, _unit: UnitToken, commit: bool) -> Result<()> {
             if commit {
                 self.end_commit_count.fetch_add(1, Ordering::SeqCst);
             } else {
@@ -2207,13 +2326,27 @@ mod tests {
         struct NoBackfill;
         #[async_trait]
         impl SqlExecutor for NoBackfill {
-            async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+            async fn execute(
+                &self,
+                _unit: Option<UnitToken>,
+                _sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<u64> {
                 Ok(1)
             }
-            async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            async fn execute_batch(
+                &self,
+                _unit: Option<UnitToken>,
+                _statements: Vec<(String, Vec<SqlValue>)>,
+            ) -> Result<()> {
                 Ok(())
             }
-            async fn query_row(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            async fn query_row(
+                &self,
+                _unit: Option<UnitToken>,
+                sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<Option<Row>> {
                 if sql.contains("COUNT(*)") {
                     return Err(Error::Backend("backfill boom".into()));
                 }
@@ -2221,11 +2354,17 @@ mod tests {
                     values: vec![SqlValue::Int(1)],
                 }))
             }
-            async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            async fn query_all(
+                &self,
+                _unit: Option<UnitToken>,
+                _sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<Vec<Row>> {
                 Ok(Vec::new())
             }
             async fn query_batch(
                 &self,
+                _unit: Option<UnitToken>,
                 statements: Vec<(String, Vec<SqlValue>)>,
             ) -> Result<Vec<Vec<Row>>> {
                 let mut out = Vec::with_capacity(statements.len());
@@ -2234,10 +2373,10 @@ mod tests {
                 }
                 Ok(out)
             }
-            async fn begin_unit(&self) -> Result<()> {
-                Ok(())
+            async fn begin_unit(&self) -> Result<UnitToken> {
+                Ok(UnitToken::mint(1))
             }
-            async fn end_unit(&self, _commit: bool) -> Result<()> {
+            async fn end_unit(&self, _unit: UnitToken, _commit: bool) -> Result<()> {
                 Ok(())
             }
         }
@@ -2358,21 +2497,41 @@ mod tests {
 
     #[async_trait]
     impl SqlExecutor for RivalAdvanceExec {
-        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+        async fn execute(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<u64> {
             Ok(0)
         }
-        async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+        async fn execute_batch(
+            &self,
+            _unit: Option<UnitToken>,
+            _statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<()> {
             Ok(())
         }
-        async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+        async fn query_row(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Option<Row>> {
             Ok(None)
         }
-        async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+        async fn query_all(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Vec<Row>> {
             // Separate body read (old code path): the rival already landed.
             Ok(vec![Self::kv_row(6)])
         }
         async fn query_batch(
             &self,
+            _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
             self.batches.fetch_add(1, Ordering::SeqCst);
@@ -2405,10 +2564,10 @@ mod tests {
                 }],
             ])
         }
-        async fn begin_unit(&self) -> Result<()> {
-            Ok(())
+        async fn begin_unit(&self) -> Result<UnitToken> {
+            Ok(UnitToken::mint(1))
         }
-        async fn end_unit(&self, _commit: bool) -> Result<()> {
+        async fn end_unit(&self, _unit: UnitToken, _commit: bool) -> Result<()> {
             Ok(())
         }
     }
@@ -2453,21 +2612,41 @@ mod tests {
         }
         #[async_trait]
         impl SqlExecutor for CountingExec {
-            async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+            async fn execute(
+                &self,
+                _unit: Option<UnitToken>,
+                _sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<u64> {
                 Ok(0)
             }
-            async fn execute_batch(&self, _statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+            async fn execute_batch(
+                &self,
+                _unit: Option<UnitToken>,
+                _statements: Vec<(String, Vec<SqlValue>)>,
+            ) -> Result<()> {
                 Ok(())
             }
-            async fn query_row(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+            async fn query_row(
+                &self,
+                _unit: Option<UnitToken>,
+                _sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<Option<Row>> {
                 Ok(None)
             }
-            async fn query_all(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<Vec<Row>> {
+            async fn query_all(
+                &self,
+                _unit: Option<UnitToken>,
+                _sql: &str,
+                _params: Vec<SqlValue>,
+            ) -> Result<Vec<Row>> {
                 self.alls.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
             }
             async fn query_batch(
                 &self,
+                _unit: Option<UnitToken>,
                 statements: Vec<(String, Vec<SqlValue>)>,
             ) -> Result<Vec<Vec<Row>>> {
                 self.batches.fetch_add(1, Ordering::SeqCst);
@@ -2503,10 +2682,10 @@ mod tests {
                     })
                     .collect())
             }
-            async fn begin_unit(&self) -> Result<()> {
-                Ok(())
+            async fn begin_unit(&self) -> Result<UnitToken> {
+                Ok(UnitToken::mint(1))
             }
-            async fn end_unit(&self, _commit: bool) -> Result<()> {
+            async fn end_unit(&self, _unit: UnitToken, _commit: bool) -> Result<()> {
                 Ok(())
             }
         }
@@ -2651,10 +2830,19 @@ mod tests {
 
     #[async_trait]
     impl SqlExecutor for BarrierExec {
-        async fn execute(&self, _sql: &str, _params: Vec<SqlValue>) -> Result<u64> {
+        async fn execute(
+            &self,
+            _unit: Option<UnitToken>,
+            _sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<u64> {
             Ok(1)
         }
-        async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
+        async fn execute_batch(
+            &self,
+            _unit: Option<UnitToken>,
+            statements: Vec<(String, Vec<SqlValue>)>,
+        ) -> Result<()> {
             let mut state = self.state.lock().await;
             for (sql, params) in &statements {
                 if sql.starts_with("INSERT") {
@@ -2696,7 +2884,12 @@ mod tests {
             }
             Ok(())
         }
-        async fn query_row(&self, sql: &str, _params: Vec<SqlValue>) -> Result<Option<Row>> {
+        async fn query_row(
+            &self,
+            _unit: Option<UnitToken>,
+            sql: &str,
+            _params: Vec<SqlValue>,
+        ) -> Result<Option<Row>> {
             // Watermarks and the commit-state probe; anything else is absent.
             let state = self.state.lock().await;
             if sql.contains("rine_meta") {
@@ -2708,7 +2901,12 @@ mod tests {
                 values: vec![SqlValue::Int(state.rev)],
             }))
         }
-        async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+        async fn query_all(
+            &self,
+            _unit: Option<UnitToken>,
+            sql: &str,
+            params: Vec<SqlValue>,
+        ) -> Result<Vec<Row>> {
             let state = self.state.lock().await;
             // History-shaped read (old separate-body path): newest row at
             // or below the requested revision (last bind) per key.
@@ -2746,6 +2944,7 @@ mod tests {
         }
         async fn query_batch(
             &self,
+            _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
             // Pin the whole batch to the state at batch start: the executor
@@ -2801,10 +3000,10 @@ mod tests {
             }
             Ok(out)
         }
-        async fn begin_unit(&self) -> Result<()> {
-            Ok(())
+        async fn begin_unit(&self) -> Result<UnitToken> {
+            Ok(UnitToken::mint(1))
         }
-        async fn end_unit(&self, _commit: bool) -> Result<()> {
+        async fn end_unit(&self, _unit: UnitToken, _commit: bool) -> Result<()> {
             Ok(())
         }
     }

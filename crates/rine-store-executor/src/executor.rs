@@ -59,6 +59,36 @@ impl Row {
     }
 }
 
+/// Proof of commit-unit participation, minted by
+/// [`begin_unit`](SqlExecutor::begin_unit).
+///
+/// Every executor call that belongs to an open commit unit carries the token
+/// the unit's driver received; every other call passes `None`. The executor
+/// validates the token against the currently open unit and rejects stale or
+/// foreign tokens loudly instead of silently joining the wrong transaction.
+/// A call with `None` never touches the unit's session or transaction — even
+/// while the unit is open — so a concurrent List, event read, or compaction
+/// delete can neither observe uncommitted staged rows nor be absorbed into a
+/// unit that later rolls back. `end_unit` consumes the unit; the token must
+/// not be reused afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitToken {
+    generation: u64,
+}
+
+impl UnitToken {
+    /// Mint a token for `generation`. Executors only: the generation must
+    /// be the one stored alongside the currently open unit.
+    pub fn mint(generation: u64) -> Self {
+        Self { generation }
+    }
+
+    /// The generation this token was minted for. Executors only.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 #[async_trait]
 pub trait SqlExecutor: Send + Sync {
     /// Optional durable single-Put path. Defaults to `None` (unsupported):
@@ -69,13 +99,46 @@ pub trait SqlExecutor: Send + Sync {
     }
 
     /// Run INSERT/UPDATE/DELETE/MERGE. Returns affected rows.
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64>;
+    ///
+    /// `unit` is `Some` only for calls participating in the open commit
+    /// unit; anything else (including compaction deletes racing a unit)
+    /// passes `None` and runs in its own session/transaction, so it is
+    /// never absorbed into a unit that may roll back.
+    async fn execute(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<u64>;
     /// Execute all statements in one database transaction.
-    async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()>;
+    ///
+    /// Same participation rule as [`execute`](Self::execute): `Some` joins
+    /// the open unit, `None` commits in its own transaction.
+    async fn execute_batch(
+        &self,
+        unit: Option<UnitToken>,
+        statements: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<()>;
     /// Run SELECT expecting zero or one row.
-    async fn query_row(&self, sql: &str, params: Vec<SqlValue>) -> Result<Option<Row>>;
+    ///
+    /// Same participation rule as [`execute`](Self::execute): `Some`
+    /// observes the unit's staged writes, `None` observes only committed
+    /// state and never blocks the unit's commit.
+    async fn query_row(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Option<Row>>;
     /// Run SELECT returning all rows.
-    async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>>;
+    ///
+    /// Same participation rule as [`execute`](Self::execute).
+    async fn query_all(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<Row>>;
     /// Run related reads together under one read snapshot.
     ///
     /// The contract is read-only *and* snapshot-consistent: every statement
@@ -84,20 +147,31 @@ pub trait SqlExecutor: Send + Sync {
     /// commit — on any node, with any number of readers. Implementations
     /// must not accept writes through this path. Oracle pins one SCN with
     /// `SET TRANSACTION READ ONLY` (plus ORA-01466 backoff); SQLite wraps
-    /// the batch in one read transaction. Inside an open commit unit
-    /// (`begin_unit`..`end_unit`) the call rides the unit's session, whose
-    /// table lock already excludes rival writers.
-    async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>>;
+    /// the batch in one read transaction.
+    ///
+    /// Same participation rule as [`execute`](Self::execute): `Some`
+    /// observes the unit's staged writes (the unit's table lock already
+    /// excludes rival writers, so no separate snapshot is needed); `None`
+    /// always takes a fresh snapshot and never touches the unit's session.
+    async fn query_batch(
+        &self,
+        unit: Option<UnitToken>,
+        statements: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<Vec<Vec<Row>>>;
 
     /// Open a commit unit: serialize writers across nodes until
-    /// [`end_unit`](Self::end_unit). Validation reads and batched writes issued
-    /// between the two run atomically.
-    async fn begin_unit(&self) -> Result<()>;
+    /// [`end_unit`](Self::end_unit). Validation reads and batched writes
+    /// issued between the two — all carrying the returned token — run
+    /// atomically. Opening a second unit while one is open is a logic bug
+    /// and fails loudly; units never nest.
+    async fn begin_unit(&self) -> Result<UnitToken>;
 
     /// Close the commit unit opened by [`begin_unit`](Self::begin_unit).
     /// `commit == true` makes the unit's writes durable, `false` rolls back
     /// everything (including nothing, when validation rejected the batch).
-    async fn end_unit(&self, _commit: bool) -> Result<()>;
+    /// The token must be the one `begin_unit` returned; anything else
+    /// (including a token from an already-closed unit) fails loudly.
+    async fn end_unit(&self, unit: UnitToken, _commit: bool) -> Result<()>;
 }
 
 #[cfg(test)]

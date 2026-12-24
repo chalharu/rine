@@ -95,8 +95,8 @@ async fn live_backend_crud_and_compact() {
     // Fresh schema on every run (ignore ORA-00942 when a table is absent).
     // Leases are global to the table, not the keyspace, so `rine_leases`
     // resets here too instead of leaking ids across runs.
-    let _ = db.execute("DROP TABLE rine", vec![]).await;
-    let _ = db.execute("DROP TABLE rine_leases", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_leases", vec![]).await;
 
     let backend = OracleBackend::new(Arc::new(db));
     // Creation path: table was just dropped, so this builds the schema.
@@ -179,10 +179,11 @@ async fn live_read_after_recreate() {
     const INSERT: &str = "INSERT INTO rine_regen (name, created, deleted, create_revision, prev_revision, lease, version, value) VALUES (:1, :2, :3, :4, :5, :6, :7, :8)";
     const LIVE: &str = "SELECT id, name, created, deleted, create_revision, prev_revision, lease, version, value FROM rine_regen WHERE name = :1 AND deleted = 0";
 
-    let _ = db.execute("DROP TABLE rine_regen", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_regen", vec![]).await;
     for generation in 1i64..=2 {
-        db.execute(CREATE, vec![]).await.expect("create");
+        db.execute(None, CREATE, vec![]).await.expect("create");
         db.execute(
+            None,
             INSERT,
             vec![
                 SqlValue::Str("foo".into()),
@@ -198,7 +199,7 @@ async fn live_read_after_recreate() {
         .await
         .expect("insert");
         let row = db
-            .query_row(LIVE, vec![SqlValue::Str("foo".into())])
+            .query_row(None, LIVE, vec![SqlValue::Str("foo".into())])
             .await
             .expect("query_row");
         assert!(
@@ -206,7 +207,7 @@ async fn live_read_after_recreate() {
             "gen {generation}: row must be visible via query_row"
         );
         let rows = db
-            .query_all(LIVE, vec![SqlValue::Str("foo".into())])
+            .query_all(None, LIVE, vec![SqlValue::Str("foo".into())])
             .await
             .expect("query_all");
         assert_eq!(
@@ -214,7 +215,7 @@ async fn live_read_after_recreate() {
             1,
             "gen {generation}: query_all must see the row"
         );
-        db.execute("DROP TABLE rine_regen", vec![])
+        db.execute(None, "DROP TABLE rine_regen", vec![])
             .await
             .expect("drop");
     }
@@ -297,21 +298,47 @@ async fn live_stale_point_read_is_conflict() {
 /// reads must all succeed with correct rows instead of serializing behind
 /// one shared connection.
 /// Ending a unit that was never begun is a no-op: no session is pinned,
-/// so there is nothing to commit or roll back.
+/// Stale and foreign tokens fail loudly instead of silently joining the
+/// wrong transaction: reusing a consumed token and nesting a second unit
+/// are both logic bugs. Uses a real session so the validation runs the
+/// production path, not a fake.
 #[tokio::test]
-async fn live_end_unit_without_begin_is_noop() {
+async fn live_stale_and_nested_unit_tokens_fail_loudly() {
     if !live_enabled() {
         eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
         return;
     }
     let _serial = SERIAL.lock().await;
     let db = connect_retry().await;
-    db.end_unit(true).await.expect("commit noop");
-    db.end_unit(false).await.expect("rollback noop");
+    let tok = db.begin_unit().await.expect("begin");
+    // Units never nest: a second begin while one is open fails loudly
+    // instead of orphaning the pinned session.
+    let err = db.begin_unit().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected loud nested-unit error, got {err:?}"
+    );
+    db.end_unit(tok, true).await.expect("commit");
+    // The consumed token is stale: reuse fails loudly, and a read carrying
+    // it never touches another unit's session.
+    let err = db.end_unit(tok, false).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected loud stale-token error, got {err:?}"
+    );
+    let err = db
+        .query_all(Some(tok), "SELECT 1 FROM DUAL", vec![])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected loud stale-token error, got {err:?}"
+    );
 }
 
-/// Locking a missing table fails the unit before anything is pinned:
-/// the flag stays clear and a later `end_unit` is still a no-op.
+/// Locking a missing table fails the unit before anything is pinned: the
+/// slot stays empty, so a second begin fails the same way (TableMissing)
+/// rather than tripping on a stuck unit.
 #[tokio::test]
 async fn live_begin_unit_on_missing_table_fails_cleanly() {
     if !live_enabled() {
@@ -320,13 +347,17 @@ async fn live_begin_unit_on_missing_table_fails_cleanly() {
     }
     let _serial = SERIAL.lock().await;
     let db = connect_retry().await;
-    let _ = db.execute("DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
     let err = db.begin_unit().await.unwrap_err();
     assert!(
         matches!(err, Error::TableMissing(_)),
         "expected TableMissing, got {err:?}"
     );
-    db.end_unit(true).await.expect("end after failed begin");
+    let err = db.begin_unit().await.unwrap_err();
+    assert!(
+        matches!(err, Error::TableMissing(_)),
+        "failed begin must not pin a unit, got {err:?}"
+    );
     OracleBackend::new(Arc::new(db))
         .initialize()
         .await
@@ -441,6 +472,7 @@ async fn live_key_order_matches_byte_order() {
     let db2 = connect_retry().await;
     let row = db2
         .query_row(
+            None,
             "SELECT 1 FROM user_indexes WHERE index_name = 'RINE_CREATED_INDEX'",
             vec![],
         )
@@ -721,6 +753,7 @@ async fn live_snapshot_survives_neighbouring_ddl() {
     // schema already indexes `(created)` alone.)
     let ddl = connect_retry().await;
     ddl.execute(
+        None,
         "CREATE INDEX rine_tmp_ddl_probe ON rine(name, created)",
         vec![],
     )
@@ -737,7 +770,7 @@ async fn live_snapshot_survives_neighbouring_ddl() {
         .await
         .expect("snapshot read right after DDL must succeed");
     assert_eq!(rows.1.len(), 1);
-    ddl.execute("DROP INDEX rine_tmp_ddl_probe", vec![])
+    ddl.execute(None, "DROP INDEX rine_tmp_ddl_probe", vec![])
         .await
         .expect("drop ddl probe");
 }
@@ -755,6 +788,7 @@ async fn live_sessions_pin_binary_nls() {
     for param in ["NLS_SORT", "NLS_COMP"] {
         let row = db
             .query_row(
+                None,
                 "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = :1",
                 vec![SqlValue::Str(param.into())],
             )
@@ -790,7 +824,7 @@ async fn live_storage_stats_reports_db_failure() {
         .expect("attach");
     let exec = OracleDb::connect(&connect_parts().0, &connect_parts().1, &connect_parts().2)
         .expect("raw connect");
-    exec.execute("DROP TABLE rine_meta", vec![])
+    exec.execute(None, "DROP TABLE rine_meta", vec![])
         .await
         .expect("drop meta");
     assert!(
@@ -830,4 +864,145 @@ async fn live_lease_attach_rejects_invalid_keys() {
             .keys
             .is_empty()
     );
+}
+
+/// Commit-unit participation is explicit: a `List` issued while a unit holds
+/// staged writes must not observe them, and an outsider write racing the
+/// unit must not be absorbed into it (a later rollback must not erase it).
+/// This is the cross-node proof the fake-based test cannot give: the probe
+/// `List` runs on a *different pooled session* (never the unit's), so a
+/// regression to flag-inferred routing shows the staged row here. Uses the
+/// same deterministic structure as the SQLite twin (no sleeps or timeouts).
+#[tokio::test]
+async fn live_unit_isolation_holds_against_concurrent_outsiders() {
+    use rine_store_executor::Dialect;
+    use rine_store_oracle::OracleDialect;
+
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let b = Arc::new(OracleBackend::new(Arc::new(db.clone())));
+    b.initialize().await.unwrap();
+
+    // Seed K=v0 through the public API.
+    kv_create(b.as_ref(), Bytes::from("live-unit-k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    let opts = || ListOptions {
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    };
+    let names = |kvs: &[rine_etcd::backend::KeyValue]| {
+        kvs.iter().map(|kv| kv.key.clone()).collect::<Vec<_>>()
+    };
+    let (before_rev, before_kvs, _) = b.list(b"live-unit-k", None, opts()).await.unwrap();
+    assert!(names(&before_kvs).contains(&Bytes::from("live-unit-k")));
+
+    // Head snapshot before opening the unit (outsider reads never join
+    // the unit's session, so setup queries stay outside it).
+    let head = db
+        .query_all(None, &OracleDialect::commit_state_sql(0), vec![])
+        .await
+        .unwrap();
+    let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+    let tok = db.begin_unit().await.unwrap();
+    // Stage a new row at the next revision through the unit only.
+    let staged = vec![(
+        OracleDialect::insert_event_sql(),
+        vec![
+            SqlValue::Int(head_id + 1),
+            SqlValue::Str("live-unit-staged".into()),
+            SqlValue::Int(head_rev + 1),
+            SqlValue::Int(0),
+            SqlValue::Int(head_rev + 1),
+            SqlValue::Int(0),
+            SqlValue::Int(0),
+            SqlValue::Int(1),
+            SqlValue::Bytes(b"v1".to_vec()),
+        ],
+    )];
+    db.execute_batch(Some(tok), staged).await.unwrap();
+
+    // Outsider List on a different pooled session while the unit is open:
+    // staged rows stay invisible even though the unit never blocks readers.
+    let mut probe = tokio::spawn({
+        let b = Arc::clone(&b);
+        async move { b.list(b"live-unit-", Some(b"live-unit."), opts()).await }
+    });
+    // Outsider write while the unit is open: its own session/transaction,
+    // never absorbed into the unit.
+    let outsider = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let head = db
+                .query_all(None, &OracleDialect::commit_state_sql(0), vec![])
+                .await
+                .unwrap();
+            let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+            db.execute_batch(
+                None,
+                vec![(
+                    OracleDialect::insert_event_sql(),
+                    vec![
+                        SqlValue::Int(head_id + 2),
+                        SqlValue::Str("live-unit-outsider".into()),
+                        SqlValue::Int(head_rev + 1),
+                        SqlValue::Int(0),
+                        SqlValue::Int(head_rev + 1),
+                        SqlValue::Int(0),
+                        SqlValue::Int(0),
+                        SqlValue::Int(1),
+                        SqlValue::Bytes(b"w".to_vec()),
+                    ],
+                )],
+            )
+            .await
+        }
+    });
+    // Collect the probe while the unit is still open: the select drives it
+    // promptly, so a pre-fix (flag-inferred) routing completes here with
+    // the staged row visible. Post-fix the probe runs on its own pooled
+    // session and completes here; the unit closes exactly once below.
+    let completed_during_unit = tokio::select! {
+        r = &mut probe => Some(r.unwrap().unwrap()),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => None,
+    };
+    // Roll back the unit: staged rows must vanish, the outsider write stays.
+    db.end_unit(tok, false).await.unwrap();
+
+    let (_, during_kvs, _) = match completed_during_unit {
+        Some(d) => d,
+        None => probe.await.unwrap().unwrap(),
+    };
+    assert!(
+        !names(&during_kvs).contains(&Bytes::from("live-unit-staged")),
+        "outsider List observed uncommitted staged rows"
+    );
+    outsider.await.unwrap().unwrap();
+    let (after_rev, after_kvs, _) = b
+        .list(b"live-unit-", Some(b"live-unit."), opts())
+        .await
+        .unwrap();
+    let got: std::collections::HashMap<Bytes, Bytes> = after_kvs
+        .iter()
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    assert_eq!(
+        got.get(&Bytes::from("live-unit-k")),
+        Some(&Bytes::from("v0"))
+    );
+    assert!(
+        !got.contains_key(&Bytes::from("live-unit-staged")),
+        "rolled-back staged row survived"
+    );
+    assert_eq!(
+        got.get(&Bytes::from("live-unit-outsider")),
+        Some(&Bytes::from("w"))
+    );
+    assert_eq!(after_rev, before_rev + 1);
 }
