@@ -594,6 +594,16 @@ async fn live_leases_live_in_the_backend() {
 /// `BarrierExec` unit tests. 100 rounds of back-to-back commit-while-list
 /// plus one wide-list phase make a straddle overwhelmingly likely on
 /// non-snapshot reads.
+
+/// Bounded end for a `prefix/` scan: etcd's lone-`[0]` end means
+/// unbounded above, so tests that need isolation increment the trailing
+/// slash instead.
+fn prefix_end(prefix: &str) -> Vec<u8> {
+    let mut end = prefix.as_bytes().to_vec();
+    *end.last_mut().expect("non-empty prefix") += 1;
+    end
+}
+
 #[tokio::test]
 async fn live_two_sessions_see_one_snapshot() {
     if !live_enabled() {
@@ -619,8 +629,9 @@ async fn live_two_sessions_see_one_snapshot() {
     }
     for i in 0..100 {
         let prefix = format!("{ns}/");
+        let end = prefix_end(&prefix);
         let (read_res, _) = tokio::join!(
-            reader.list(prefix.as_bytes(), Some(&[0]), ListOptions::default(),),
+            reader.list(prefix.as_bytes(), Some(&end), ListOptions::default(),),
             kv_create(
                 &writer,
                 Bytes::from(format!("{ns}/w{i}")),
@@ -648,8 +659,13 @@ async fn live_two_sessions_see_one_snapshot() {
         .expect("create");
     }
     let big_prefix = format!("{ns}/big");
+    let big_end = prefix_end(&big_prefix);
     let (header, rows, count) = tokio::join!(
-        reader.list(big_prefix.as_bytes(), Some(&[0]), ListOptions::default(),),
+        reader.list(
+            big_prefix.as_bytes(),
+            Some(&big_end),
+            ListOptions::default(),
+        ),
         async {
             for i in 200..220 {
                 kv_create(
@@ -712,13 +728,13 @@ async fn live_snapshot_survives_neighbouring_ddl() {
     .await
     .expect("ddl");
     // A snapshot opened after the DDL commit must succeed (retrying past
-    // ORA-01466 when the timestamps still collide).
+    // ORA-01466 when the timestamps still collide). The bounded end keeps
+    // the assertion exact no matter what other tests wrote: `[0]` alone
+    // would scan unbounded above (etcd convention).
+    let prefix = format!("{ns}/");
+    let end = prefix_end(&prefix);
     let rows = backend
-        .list(
-            format!("{ns}/").as_bytes(),
-            Some(&[0]),
-            ListOptions::default(),
-        )
+        .list(prefix.as_bytes(), Some(&end), ListOptions::default())
         .await
         .expect("snapshot read right after DDL must succeed");
     assert_eq!(rows.1.len(), 1);
