@@ -392,7 +392,7 @@ jobs:
       # Release-vs-release only; the debug smoke in the e2e jobs is not
       # comparable and stays out of the table.
       - name: install oracledb (perf oracle reset only)
-        run: pip install --quiet oracledb
+        run: pip install --quiet --only-binary :all: oracledb==26.2.0
       - name: compare on SQLite
         env:
           BACKEND: sqlite

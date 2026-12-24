@@ -25,9 +25,16 @@ def main() -> int:
     dsn = os.environ["RINE_ORACLE_CONNECT"]
     conn = oracledb.connect(user=user, password=password, dsn=dsn)
     cur = conn.cursor()
-    for table in ("rine", "rine_meta", "rine_leases"):
+    # Fixed literal statements (never formatted): the only tables this
+    # script may touch, so no input can reach the SQL.
+    statements = {
+        "rine": "TRUNCATE TABLE rine",
+        "rine_meta": "TRUNCATE TABLE rine_meta",
+        "rine_leases": "TRUNCATE TABLE rine_leases",
+    }
+    for table, stmt in statements.items():
         try:
-            cur.execute(f"TRUNCATE TABLE {table}")
+            cur.execute(stmt)
             print(f"xe-reset: truncated {table}", flush=True)
         except Exception as e:  # noqa: BLE001 - table may not exist yet
             print(f"xe-reset: {table}: {e}", flush=True)
