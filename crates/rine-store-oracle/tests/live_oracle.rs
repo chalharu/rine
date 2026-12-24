@@ -702,11 +702,15 @@ async fn live_snapshot_survives_neighbouring_ddl() {
     .await
     .expect("create");
     // Neighbouring DDL from another session, committed in the same second
-    // as the read below.
+    // as the read below. (A column set with no pre-existing index: the
+    // schema already indexes `(created)` alone.)
     let ddl = connect_retry().await;
-    ddl.execute("CREATE INDEX rine_tmp_ddl_probe ON rine(created)", vec![])
-        .await
-        .expect("ddl");
+    ddl.execute(
+        "CREATE INDEX rine_tmp_ddl_probe ON rine(name, created)",
+        vec![],
+    )
+    .await
+    .expect("ddl");
     // A snapshot opened after the DDL commit must succeed (retrying past
     // ORA-01466 when the timestamps still collide).
     let rows = backend
