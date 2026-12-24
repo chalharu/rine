@@ -259,6 +259,13 @@ jobs:
           ETCD_ENDPOINT: 127.0.0.1:2379
           ETCD_EXTENDED: "1"
         run: go test -mod=readonly -v -count=1 -timeout=3m -run '^(TestConformance|TestExtendedConformance)$' .
+      - name: clientv3 performance smoke (Oracle XE, log-only, no thresholds)
+        working-directory: e2e
+        env:
+          GOTOOLCHAIN: auto
+          ETCD_ENDPOINT: 127.0.0.1:2379
+          ETCD_PERF: "1"
+        run: go test -mod=readonly -v -count=1 -timeout=8m -run '^TestPerformance$' .
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log
