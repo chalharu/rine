@@ -114,7 +114,21 @@ impl SessionPool {
     }
 
     fn connect_blocking(&self) -> Result<oracledb::Connection, Error> {
-        oracledb::connect(self.config.clone()).map_err(cvt_error)
+        // Byte-ordered key comparison must not depend on the database's
+        // NLS defaults: a linguistic `NLS_SORT` would reorder `ORDER BY
+        // name` versus byte order and silently scramble Range results.
+        // Pinned per session (pooled sessions keep their settings), so
+        // `ORDER BY name` stays a byte-order index scan on every checkout.
+        // (`NLSSORT()` per query would be immune to later `ALTER SESSION`
+        // too, but it defeats the index; nothing in this backend changes
+        // NLS after establishment.)
+        let conn = oracledb::connect(self.config.clone()).map_err(cvt_error)?;
+        conn.execute(
+            "ALTER SESSION SET NLS_SORT=BINARY NLS_COMP=BINARY",
+            &[] as &[&dyn ToDbValue],
+        )
+        .map_err(cvt_error)?;
+        Ok(conn)
     }
 
     /// Settle a pooled call: map the driver error, and return the session
@@ -273,6 +287,49 @@ impl OracleDb {
             unit: Arc::new(Mutex::new(None)),
             in_unit: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Pooled read-only snapshot with ORA-01466 backoff (shared by the fast
+    /// path and the slow-path fallback of `query_batch`).
+    async fn query_batch_snapshot(
+        &self,
+        statements: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<Vec<Vec<Row>>> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let pool = Arc::clone(&self.pool);
+            let claim = pool.claim().await?;
+            let attempt_statements = statements.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                query_batch_snapshot_once(&pool, claim, &attempt_statements)
+            })
+            .await
+            .map_err(|e| Error::Backend(e.into()))?;
+            match outcome {
+                Ok(rows) => return Ok(rows),
+                Err(SnapshotAttempt::Fatal(e)) => return Err(e),
+                Err(SnapshotAttempt::Retry) => match snapshot_backoff(attempt) {
+                    Some(delay) => {
+                        tracing::warn!(
+                            attempt,
+                            ?delay,
+                            "oracle read snapshot hit ORA-01466; retrying on a fresh snapshot"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                    None => {
+                        return Err(Error::Backend(
+                            format!(
+                                "oracle read snapshot unavailable after {MAX_SNAPSHOT_ATTEMPTS} \
+                                 attempts (ORA-01466: DDL committed inside the snapshot window)"
+                            )
+                            .into(),
+                        ));
+                    }
+                },
+            }
+        }
     }
 
     /// Run `op` on a pooled session, or on the unit-pinned session when this
@@ -438,30 +495,99 @@ fn query_all_on(
     Ok(out)
 }
 
-/// One pooled session for `query_batch` (blocking): every statement runs
-/// back-to-back on the same connection. No read transaction is opened on
-/// purpose — on Oracle XE a `SET TRANSACTION READ ONLY` snapshot
-/// deterministically fails with ORA-01466 for seconds after neighbouring
-/// DDL (DROP/CREATE churn, rolling-upgrade index adds), while
-/// statement-level reads ride through it. Mutual consistency of a batch
-/// comes from the
-/// caller holding the commit exclusion (`SqlBackend.writes`) for the whole
-/// batch on a single node: no commit or compaction watermark can land
-/// between the statements. A shared database with rival nodes would need a
-/// real snapshot mechanism; that HA setup is explicitly unverified
-/// (see README) and out of scope here.
-fn query_batch_blocking(
+/// Read-only snapshot attempts before giving up: DDL commits carry
+/// second-granularity timestamps, so a fresh snapshot can still collide with
+/// a DDL from the same second — spacing retries past one second lets the DDL
+/// age out. Worst case a read stalls ~6.5s after neighbouring DDL
+/// (steady-state apiserver traffic never DDLs, so this only bites schema
+/// converges and upgrades); exhaustion is a loud backend error, never a
+/// silently inconsistent read.
+const MAX_SNAPSHOT_ATTEMPTS: u32 = 4;
+
+/// Backoff between snapshot attempts (1-based): every sleep exceeds one
+/// second so a same-second DDL timestamp cannot collide twice in a row.
+/// `None` past the last attempt: the caller fails loudly instead of
+/// retrying forever.
+fn snapshot_backoff(attempt: u32) -> Option<Duration> {
+    match attempt {
+        1 => Some(Duration::from_millis(1500)),
+        2 => Some(Duration::from_secs(2)),
+        3 => Some(Duration::from_secs(3)),
+        _ => None,
+    }
+}
+
+/// Outcome of one snapshot attempt: success, a retryable ORA-01466
+/// collision (DDL committed inside the snapshot window), or a hard failure.
+/// The distinction is made here, where the driver error code is still in
+/// scope — generic code above never parses messages.
+enum SnapshotAttempt {
+    Retry,
+    Fatal(Error),
+}
+
+/// One read-only snapshot (blocking): `SET TRANSACTION READ ONLY`, then
+/// every statement on the same session, so the whole batch observes one SCN
+/// no matter how many rival nodes commit in between. ORA-01466 means a DDL
+/// committed inside the snapshot window — roll back and let the caller retry
+/// on a fresh snapshot. Any other failure ends the attempt; the session
+/// returns to the pool only when the transaction closed cleanly, otherwise
+/// it is dropped so no dirty session is ever reused.
+fn query_batch_snapshot_once(
     pool: &SessionPool,
     claim: Claim,
-    statements: Vec<(String, Vec<SqlValue>)>,
-) -> Result<Vec<Vec<Row>>> {
-    let (conn, permit) = pool.establish(claim)?;
+    statements: &[(String, Vec<SqlValue>)],
+) -> Result<Vec<Vec<Row>>, SnapshotAttempt> {
+    let (conn, permit) = pool.establish(claim).map_err(SnapshotAttempt::Fatal)?;
+    let empty: Vec<&dyn ToDbValue> = Vec::new();
+    match conn.execute("SET TRANSACTION READ ONLY", &empty) {
+        Ok(_) => {}
+        Err(e) if e.db_error_code() == Some(1466) => {
+            // No transaction started; the session is clean.
+            pool.push_idle(conn, permit);
+            return Err(SnapshotAttempt::Retry);
+        }
+        Err(e) => {
+            let dead = is_session_dead(&e);
+            let err = cvt_error(e);
+            if !dead {
+                pool.push_idle(conn, permit);
+            }
+            return Err(SnapshotAttempt::Fatal(err));
+        }
+    }
     let mut out = Vec::with_capacity(statements.len());
-    for (sql, params) in &statements {
+    for (sql, params) in statements {
         match query_all_on(&conn, sql, params) {
             Ok(rows) => out.push(rows),
-            Err(e) => return pool.settle(conn, permit, Err(e)),
+            Err(e) if e.db_error_code() == Some(1466) => {
+                // End the poisoned snapshot, then retry fresh. A failed
+                // rollback leaves the session unusable: drop it with the
+                // connection instead of returning it to the pool.
+                if conn.rollback().is_err() {
+                    return Err(SnapshotAttempt::Retry);
+                }
+                pool.push_idle(conn, permit);
+                return Err(SnapshotAttempt::Retry);
+            }
+            Err(e) => {
+                let dead = is_session_dead(&e);
+                let err = cvt_error(e);
+                let _ = conn.rollback();
+                if !dead {
+                    pool.push_idle(conn, permit);
+                }
+                return Err(SnapshotAttempt::Fatal(err));
+            }
         }
+    }
+    // Success: the read-only transaction must end before the session is
+    // reused (a leftover open transaction would break the next
+    // `SET TRANSACTION`). A failed close drops the session.
+    if conn.rollback().is_err() {
+        return Err(SnapshotAttempt::Fatal(Error::Backend(
+            "read snapshot close failed; session dropped".into(),
+        )));
     }
     pool.push_idle(conn, permit);
     Ok(out)
@@ -675,60 +801,64 @@ impl SqlExecutor for OracleDb {
             .await
     }
 
-    /// Run related reads back-to-back on one pooled session.
+    /// Run related reads under one read-only snapshot on a pooled session.
     ///
-    /// No read transaction is opened (a `SET TRANSACTION READ ONLY`
-    /// snapshot deterministically raises ORA-01466 on XE for seconds after
-    /// neighbouring DDL). Mutual consistency of the batch comes from the
-    /// caller: `SqlBackend` holds its commit exclusion for the whole batch,
-    /// so on a single node no commit or compaction watermark can land
-    /// between the statements. Inside a commit unit the call rides the
+    /// `SET TRANSACTION READ ONLY` pins one SCN for the whole batch, so
+    /// rival nodes committing mid-batch cannot skew header/rows/count — no
+    /// caller-side exclusion needed. ORA-01466 (DDL committed inside the
+    /// snapshot window) retries on a fresh snapshot with second-plus
+    /// backoff; exhaustion is a loud backend error (gRPC Internal), never a
+    /// silently inconsistent read. Inside a commit unit the call rides the
     /// unit-pinned session instead: the unit holds
     /// `LOCK TABLE rine IN EXCLUSIVE MODE`, so no rival writer exists at
-    /// all. A shared database with rival nodes would need a real snapshot
-    /// mechanism; that HA setup is explicitly unverified (see README).
+    /// all and no separate snapshot is needed.
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>> {
         if statements.is_empty() {
             return Ok(Vec::new());
         }
         if !self.in_unit.load(Ordering::SeqCst) {
-            let pool = Arc::clone(&self.pool);
-            let claim = pool.claim().await?;
-            return tokio::task::spawn_blocking(move || {
-                query_batch_blocking(&pool, claim, statements)
-            })
-            .await
-            .map_err(|e| Error::Backend(e.into()))?;
+            return self.query_batch_snapshot(statements).await;
         }
+        // Slow path: a unit was advertised. Decide under the slot lock and
+        // hold it across a pinned op so `end_unit` cannot take the session
+        // mid-operation; when the unit just ended, fall back to a pooled
+        // snapshot like the fast path.
         let pool = Arc::clone(&self.pool);
         let unit = Arc::clone(&self.unit);
         let claim = pool.claim().await?;
-        tokio::task::spawn_blocking(move || {
+        let (pinned_rows, statements) = tokio::task::spawn_blocking(move || {
             let guard = unit
                 .lock()
                 .map_err(|_| Error::Backend("db mutex poisoned".into()))?;
-            if let Some(pinned) = guard.as_ref() {
-                let Claim {
-                    conn,
-                    permit: _permit,
-                    ..
-                } = claim;
-                if let Some(c) = conn {
-                    pool.push_idle(c, _permit);
-                }
-                // Unit holds the table lock: no concurrent commit can slip
-                // between these statements.
-                return statements
-                    .iter()
-                    .map(|(sql, params)| query_all_on(&pinned.conn, sql, params))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(cvt_error);
+            if guard.as_ref().is_none() {
+                return Ok((None, statements));
             }
-            drop(guard);
-            query_batch_blocking(&pool, claim, statements)
+            let Claim {
+                conn,
+                permit: _permit,
+                ..
+            } = claim;
+            if let Some(c) = conn {
+                pool.push_idle(c, _permit);
+            }
+            // Still pinned: run with the unit. The table lock excludes
+            // rival commits, so no separate snapshot is needed; a DDL
+            // landing exactly here surfaces as a loud 01466 instead of
+            // risking the unit's staged writes with a rollback.
+            let pinned = guard.as_ref().expect("slot checked above");
+            let rows: Vec<Vec<Row>> = statements
+                .iter()
+                .map(|(sql, params)| query_all_on(&pinned.conn, sql, params))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(cvt_error)?;
+            Ok((Some(rows), Vec::new()))
         })
         .await
-        .map_err(|e| Error::Backend(e.into()))?
+        .map_err(|e| Error::Backend(e.into()))??;
+        match pinned_rows {
+            Some(rows) => Ok(rows),
+            None => self.query_batch_snapshot(statements).await,
+        }
     }
 
     /// Serialize writers across nodes: `LOCK TABLE ... IN EXCLUSIVE MODE`
@@ -855,6 +985,22 @@ mod tests {
 
     fn int(v: i64) -> SqlValue {
         SqlValue::Int(v)
+    }
+
+    #[test]
+    fn snapshot_retry_uses_second_plus_backoff_then_gives_up() {
+        // DDL timestamps are second-granular: every sleep must exceed one
+        // second, and the attempts must be bounded.
+        assert_eq!(MAX_SNAPSHOT_ATTEMPTS, 4);
+        for attempt in 1..=3u32 {
+            let delay = snapshot_backoff(attempt).expect("attempts 1-3 retry");
+            assert!(
+                delay > Duration::from_secs(1),
+                "attempt {attempt} sleeps {delay:?}, must exceed 1s"
+            );
+        }
+        assert_eq!(snapshot_backoff(4), None);
+        assert_eq!(snapshot_backoff(99), None);
     }
 
     #[test]

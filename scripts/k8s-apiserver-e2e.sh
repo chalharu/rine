@@ -13,6 +13,11 @@
 # The script starts rine, apiserver, runs CRUD/Watch/CRD/restart checks,
 # and cleans up. Every check echoes a marker so CI logs prove real API
 # traffic (not just "apiserver started").
+#
+# Platform: linux/amd64 binaries are pinned above (CI runs on amd64);
+# arm64 runners would need different binaries and checksums.
+# Transport: rine serves TLS (self-signed CA below, like production);
+# apiserver dials it via --etcd-servers=https with --etcd-cafile.
 set -euo pipefail
 
 K8S_VERSION="${K8S_VERSION:-v1.34.1}"
@@ -24,7 +29,28 @@ RINE_ENDPOINT="${RINE_ENDPOINT:-127.0.0.1:2379}"
 APISERVER_PORT="${APISERVER_PORT:-16443}"
 
 WORKDIR="$(mktemp -d)"
-trap 'kill "$APIPID" 2>/dev/null || true; kill "$RINEPID" 2>/dev/null || true; rm -rf "$WORKDIR"' EXIT
+# Initialized before the trap: an early failure must not trip `set -u`
+# in the trap itself.
+APIPID=""
+RINEPID=""
+# On failure, leave the evidence in the log before cleaning up.
+finish() {
+  local code=$?
+  if [[ $code -ne 0 ]]; then
+    echo "=== e2e FAILED (exit $code): dumping server logs ==="
+    for log in "$WORKDIR/rine.log" "$WORKDIR/rine2.log" "$WORKDIR/apiserver.log" "$WORKDIR/watch.err"; do
+      if [[ -f $log ]]; then
+        echo "--- $log (tail) ---"
+        tail -50 "$log"
+      fi
+    done
+  fi
+  kill "$APIPID" 2>/dev/null || true
+  kill "$RINEPID" 2>/dev/null || true
+  rm -rf "$WORKDIR"
+  exit "$code"
+}
+trap finish EXIT
 mkdir -p "$WORKDIR/bin" "$WORKDIR/certs"
 
 echo "=== k8s-apiserver e2e: backend=$BACKEND k8s=$K8S_VERSION ==="
@@ -158,14 +184,19 @@ STALE_RESP=$(curl -sS --cacert "$WORKDIR/certs/ca.crt" -H "Authorization: Bearer
 grep -q '"reason": "Conflict"' <<<"$STALE_RESP"
 echo "stale write correctly rejected with Conflict"
 
-echo "--- 4. Watch delivers events without loss ---"
-timeout 20 "$K" get configmaps -n rinee2e --watch -o json --request-timeout=15s >"$WORKDIR/watch.json" 2>"$WORKDIR/watch.err" &
+echo "--- 4. Watch delivers every created event ---"
+timeout 30 "$K" get configmaps -n rinee2e --watch -o json --request-timeout=25s >"$WORKDIR/watch.json" 2>"$WORKDIR/watch.err" &
 WPID=$!
 sleep 3
-"$K" create configmap watched -n rinee2e --from-literal=k=v
-wait $WPID || true
-grep -q '"name": "watched"' "$WORKDIR/watch.json"
-echo "watch saw the new configmap"
+for i in 1 2 3 4 5; do
+  "$K" create configmap "watched-$i" -n rinee2e --from-literal=k=v
+  sleep 1
+done
+wait "$WPID" || true
+seen=$(grep -c '"name": "watched-' "$WORKDIR/watch.json" || true)
+echo "watch saw $seen/5 created configmaps"
+[[ $seen -eq 5 ]]
+echo "watch delivered all 5 events without loss"
 
 echo "--- 5. List resourceVersion monotonic ---"
 # NOTE: `kubectl get -o json` normalizes lists to kind=List with an empty

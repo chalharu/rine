@@ -64,13 +64,6 @@ impl Dialect for SqliteDialect {
         "?".into()
     }
 
-    fn events_sql() -> String {
-        format!(
-            "SELECT {COLS} FROM rine WHERE created >= ? AND created <= ? ORDER BY id",
-            COLS = Self::cols(),
-        )
-    }
-
     /// Commit lookup in one statement, mirroring the Oracle fast path:
     /// current revision, highest physical id, then one row per matched key
     /// (latest physical id plus its live revision, NULL when deleted/absent).
@@ -145,7 +138,7 @@ mod tests {
         let owned = [
             SqliteDialect::list_history_sql(Some(b"x")),
             SqliteDialect::commit_state_sql(2),
-            SqliteDialect::events_sql(),
+            SqliteDialect::events_with_prev_sql(),
             rows.unwrap(),
             count.unwrap(),
             SqliteDialect::lease_update_sql(),

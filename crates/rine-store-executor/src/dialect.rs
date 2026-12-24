@@ -21,12 +21,6 @@ pub trait Dialect: Send + Sync + 'static {
         format!("INSERT INTO rine ({}) VALUES ({binds})", Self::cols())
     }
 
-    /// Predecessor rows for several ids at once.
-    fn predecessor_set_sql(n: usize) -> String {
-        let binds = (1..=n).map(Self::bind).collect::<Vec<_>>().join(", ");
-        format!("SELECT {} FROM rine WHERE id IN ({binds})", Self::cols())
-    }
-
     /// `WHERE` predicate for the end-of-range convention (`None`/`[]` = single
     /// key, `[0]` = `>= key`, else `[key, end)`), with bind placeholders.
     /// Returns the predicate and the number of key binds (2 for `[key, end)`).
@@ -64,8 +58,27 @@ pub trait Dialect: Send + Sync + 'static {
     fn create_meta_table_sql() -> &'static str;
     fn meta_probe_sql() -> &'static str;
 
-    /// Event log slice for watch replay.
-    fn events_sql() -> String;
+    /// Event log slice with inline predecessors for watch replay: one
+    /// statement returns each event plus its predecessor row (all NULL when
+    /// there is none), so event and `prev_kv` come from the same snapshot —
+    /// no second lookup that a rival commit could slip between. Column
+    /// layout is [`cols`](Self::cols) twice: event at 0..9, predecessor at
+    /// 9..18 (`row_to_event` in the backend relies on this).
+    fn events_with_prev_sql() -> String {
+        let (first, second) = (Self::bind(1), Self::bind(2));
+        let qualify = |alias: &str| {
+            Self::cols()
+                .split(", ")
+                .map(|c| format!("{alias}.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (events, prevs) = (qualify("e"), qualify("p"));
+        format!(
+            "SELECT {events}, {prevs} FROM rine e LEFT JOIN rine p ON p.id = e.prev_revision \
+             WHERE e.created >= {first} AND e.created <= {second} ORDER BY e.id"
+        )
+    }
 
     /// Historical range read: live rows at `revision == cur` semantics are
     /// handled by the caller; this covers point lookups, `>= key`, and

@@ -106,6 +106,7 @@ pub(crate) struct Metrics {
     current_rev: Gauge,
     compact_rev: Gauge,
     oldest_rev: Gauge,
+    stats_ok: Gauge,
     commit_duration: Histogram,
     grpc_handled: CounterVec,
     grpc_handling: HistogramVec,
@@ -210,6 +211,10 @@ impl Metrics {
                 "rine_mvcc_oldest_revision",
                 "oldest retained revision (MIN(created), indexed lookup)",
             ),
+            stats_ok: gauge(
+                "rine_mvcc_storage_stats_ok",
+                "whether the last storage stats read succeeded (0 freezes the rine_mvcc_* series at their last good values)",
+            ),
             mvcc_range: counter("etcd_mvcc_range_total", "Total number of Range requests."),
             mvcc_put: counter("etcd_mvcc_put_total", "Total number of Put requests."),
             mvcc_delete: counter(
@@ -270,12 +275,23 @@ impl Metrics {
         let size = backend.db_size().await as f64;
         self.db_size.set(size);
         self.db_size_in_use.set(size);
-        let stats = backend.storage_stats().await;
-        self.history_rows.set(stats.history_rows as f64);
-        self.live_keys.set(stats.live_keys as f64);
-        self.current_rev.set(stats.current_revision as f64);
-        self.compact_rev.set(stats.compacted_revision as f64);
-        self.oldest_rev.set(stats.oldest_revision as f64);
+        // A failed stats read must be observable, not papered over with
+        // defaults: the series freeze at their last good values and the
+        // ok flag drops to 0.
+        match backend.storage_stats().await {
+            Ok(stats) => {
+                self.history_rows.set(stats.history_rows as f64);
+                self.live_keys.set(stats.live_keys as f64);
+                self.current_rev.set(stats.current_revision as f64);
+                self.compact_rev.set(stats.compacted_revision as f64);
+                self.oldest_rev.set(stats.oldest_revision as f64);
+                self.stats_ok.set(1.0);
+            }
+            Err(e) => {
+                tracing::warn!("storage stats read failed: {e:#}");
+                self.stats_ok.set(0.0);
+            }
+        }
         let mut buf = Vec::new();
         TextEncoder::new()
             .encode(&self.registry.gather(), &mut buf)

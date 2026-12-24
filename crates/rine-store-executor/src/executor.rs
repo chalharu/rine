@@ -76,17 +76,17 @@ pub trait SqlExecutor: Send + Sync {
     async fn query_row(&self, sql: &str, params: Vec<SqlValue>) -> Result<Option<Row>>;
     /// Run SELECT returning all rows.
     async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>>;
-    /// Run related reads together on one connection, back-to-back.
+    /// Run related reads together under one read snapshot.
     ///
-    /// The contract is read-only: implementations must not accept writes
-    /// through this path. Statements are statement-level consistent; the
-    /// mutual consistency of a whole batch comes from the caller holding
-    /// the commit exclusion for the batch on a single node (no commit or
-    /// compaction watermark can land between the statements). Inside an
-    /// open commit unit (`begin_unit`..`end_unit`) the call rides the
-    /// unit's session (which already serializes writers). A shared
-    /// database with rival nodes would need a real snapshot mechanism;
-    /// that HA setup is explicitly unverified (see README).
+    /// The contract is read-only *and* snapshot-consistent: every statement
+    /// in the batch must observe the same committed state, so header,
+    /// rows, and count (or watermarks and body) can never straddle a rival
+    /// commit — on any node, with any number of readers. Implementations
+    /// must not accept writes through this path. Oracle pins one SCN with
+    /// `SET TRANSACTION READ ONLY` (plus ORA-01466 backoff); SQLite wraps
+    /// the batch in one read transaction. Inside an open commit unit
+    /// (`begin_unit`..`end_unit`) the call rides the unit's session, whose
+    /// table lock already excludes rival writers.
     async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>>;
 
     /// Open a commit unit: serialize writers across nodes until

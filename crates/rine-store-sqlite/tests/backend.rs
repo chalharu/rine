@@ -209,12 +209,16 @@ async fn sqlite_ensure_schema_adds_created_index_without_data_loss() {
     db.execute("CREATE TABLE rine_leases (id INTEGER PRIMARY KEY, granted_ttl INTEGER DEFAULT 0, expires_at_ms INTEGER DEFAULT 0, keys BLOB)", vec![])
         .await
         .unwrap();
+    // Pre-existing *data* before any backend startup: insert straight
+    // into the old-schema tables, then let `initialize` converge.
+    db.execute(
+        "INSERT INTO rine (name, created, deleted, create_revision, prev_revision, lease, version, value) \
+         VALUES ('idx', 2, 0, 2, 0, 0, 1, x'76')",
+        vec![],
+    )
+    .await
+    .unwrap();
     let b = SqliteBackend::new(Arc::new(db.clone()));
-    b.initialize().await.unwrap();
-    kv_create(&b, Bytes::from("idx"), Bytes::from("v"), 0)
-        .await
-        .unwrap();
-    // Second initialize converges the missing index on the pre-existing DB.
     b.initialize().await.unwrap();
     let row = db
         .query_row(
@@ -261,7 +265,7 @@ async fn sqlite_rejects_non_utf8_and_overlong_keys_explicitly() {
 #[tokio::test]
 async fn sqlite_storage_stats_track_write_delete_compact() {
     let b = backend().await;
-    let mut stats = b.storage_stats().await;
+    let mut stats = b.storage_stats().await.unwrap();
     assert_eq!((stats.live_keys, stats.history_rows), (0, 0));
     assert_eq!(stats.current_revision, 1);
     kv_create(&b, Bytes::from("a"), Bytes::from("1"), 0)
@@ -270,17 +274,17 @@ async fn sqlite_storage_stats_track_write_delete_compact() {
     kv_create(&b, Bytes::from("b"), Bytes::from("1"), 0)
         .await
         .unwrap();
-    stats = b.storage_stats().await;
+    stats = b.storage_stats().await.unwrap();
     assert_eq!(stats.live_keys, 2);
     assert_eq!(stats.history_rows, 2);
     assert!(stats.current_revision >= 3);
     assert_eq!(stats.oldest_revision, 2);
     let (del_rev, _) = kv_delete(&b, b"a").await.unwrap();
-    stats = b.storage_stats().await;
+    stats = b.storage_stats().await.unwrap();
     assert_eq!(stats.live_keys, 1);
     assert_eq!(stats.history_rows, 3);
     b.compact(del_rev).await.unwrap();
-    stats = b.storage_stats().await;
+    stats = b.storage_stats().await.unwrap();
     assert_eq!(stats.live_keys, 1);
     assert!(stats.history_rows <= 3);
     assert_eq!(stats.compacted_revision, del_rev);
@@ -571,18 +575,24 @@ async fn sqlite_leases_live_in_the_backend() {
     let mut ids = b.lease_ids().await.unwrap();
     ids.sort_unstable();
     assert_eq!(ids, vec![auto.min(42), auto.max(42)]);
-    // Expiry takes only the past-due leases with their keys (binary names
-    // round-trip through the BLOB codec); the second take is empty, so
-    // rival expiry loops never work the same lease twice.
+    // Expiry takes only the past-due leases with their keys; the second
+    // take is empty, so rival expiry loops never work the same lease twice.
+    // Binary names still round-trip through the BLOB codec (see the codec
+    // unit test), but they cannot attach: unrepresentable keys are refused
+    // explicitly instead of sticking around forever.
     let short = b.lease_grant(0, 0, 1_000).await.unwrap();
     b.lease_attach(short, b"gone".to_vec()).await.unwrap();
-    b.lease_attach(short, vec![0, 255, 1, 2]).await.unwrap();
+    let err = b.lease_attach(short, vec![0, 255, 1, 2]).await.unwrap_err();
+    assert!(
+        matches!(err, rine_etcd::error::Error::InvalidKey(_)),
+        "binary lease key must be refused, got: {err:?}"
+    );
     let taken = b.lease_take_expired(1_001).await.unwrap();
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].0, short);
     let mut keys = taken[0].1.clone();
     keys.sort();
-    assert_eq!(keys, vec![vec![0, 255, 1, 2], b"gone".to_vec()]);
+    assert_eq!(keys, vec![b"gone".to_vec()]);
     assert!(b.lease_take_expired(1_001).await.unwrap().is_empty());
     assert!(b.lease_lookup(auto).await.unwrap().is_some());
     // Revoke hands back keys and drops the lease; unknown revokes are empty.

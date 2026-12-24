@@ -59,13 +59,6 @@ impl Dialect for OracleDialect {
         format!(":{index}")
     }
 
-    fn events_sql() -> String {
-        format!(
-            "SELECT {COLS} FROM rine WHERE created >= :1 AND created <= :2 ORDER BY id",
-            COLS = Self::cols(),
-        )
-    }
-
     fn set_deleted_by_id_sql() -> &'static str {
         "UPDATE rine SET deleted = :1 WHERE id = :2 AND deleted = 0"
     }
@@ -153,7 +146,7 @@ mod tests {
         let owned = [
             OracleDialect::list_history_sql(Some(b"x")),
             OracleDialect::commit_state_sql(2),
-            OracleDialect::events_sql(),
+            OracleDialect::events_with_prev_sql(),
             rows.unwrap(),
             count.unwrap(),
             OracleDialect::lease_update_sql(),

@@ -332,6 +332,87 @@ jobs:
         run: cargo build --locked -p rine
       - name: real kube-apiserver against rine
         run: bash scripts/k8s-apiserver-e2e.sh
+  perf-compare:
+    name: base/head release benchmark comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    services:
+      oracle:
+        image: gvenzl/oracle-xe:21.3.0-slim@sha256:ecdf4302ac3d134e1bac5ef6e0c223c2d0f4d4d2b6d551aa79b2346f1ab8f792
+        env:
+          ORACLE_PASSWORD: TestPass123_
+          APP_USER: rine
+          APP_USER_PASSWORD: RinePass123_
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd healthcheck.sh --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      RINE_ORACLE_CONNECT: 127.0.0.1:1521/XEPDB1
+      RINE_ORACLE_USER: rine
+      RINE_ORACLE_PASSWORD: RinePass123_
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - *checkout
+      - name: checkout base (d693ef9)
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: d693ef9
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - *rust-cache
+      - name: wait for Oracle XE (TCP + PDB open)
+        run: |
+          for i in $(seq 1 60); do
+            if (echo > /dev/tcp/127.0.0.1/1521) 2>/dev/null; then
+              echo "port 1521 open after $((i * 10))s"
+              exit 0
+            fi
+            echo "waiting for 1521... ($i/60)"
+            sleep 10
+          done
+          echo "Oracle XE did not open port 1521 in time"
+          exit 1
+      - name: build head (release)
+        run: cargo build --release --locked -p rine
+      - name: build base (release)
+        working-directory: base
+        run: cargo build --release --locked -p rine
+      - name: download upstream etcd (release, pinned)
+        run: |
+          curl -sL --proto '=https' --tlsv1.2 https://github.com/etcd-io/etcd/releases/download/v3.5.35/etcd-v3.5.35-linux-amd64.tar.gz -o /tmp/etcd.tgz
+          tar xzf /tmp/etcd.tgz -C /tmp
+          /tmp/etcd-v3.5.35-linux-amd64/etcd --version
+      # Same runner, same database, same client: alternating head/base
+      # isolates server differences. Release-vs-release only; the debug
+      # smoke in the e2e jobs is not comparable and stays out of the table.
+      - name: compare on SQLite
+        env:
+          BACKEND: sqlite
+          HEAD_RINE: ./target/release/rine
+          BASE_RINE: ./base/target/release/rine
+          REF_ETCD: /tmp/etcd-v3.5.35-linux-amd64/etcd
+          WITH_REF: "1"
+          GOTOOLCHAIN: auto
+        run: |
+          bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-sqlite.log
+          { echo "## perf-compare (SQLite, release)"; sed -n '/### median/,$p' /tmp/perf-sqlite.log; } >> "$GITHUB_STEP_SUMMARY"
+      - name: compare on Oracle XE
+        env:
+          BACKEND: oracle
+          HEAD_RINE: ./target/release/rine
+          BASE_RINE: ./base/target/release/rine
+          REF_ETCD: /tmp/etcd-v3.5.35-linux-amd64/etcd
+          WITH_REF: "0"
+          GOTOOLCHAIN: auto
+        run: |
+          bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-oracle.log
+          { echo "## perf-compare (Oracle XE, release)"; sed -n '/### median/,$p' /tmp/perf-oracle.log; } >> "$GITHUB_STEP_SUMMARY"
   sonarcloud:
     name: SonarCloud analysis
     runs-on: ubuntu-latest

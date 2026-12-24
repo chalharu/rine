@@ -441,8 +441,11 @@ async fn live_key_order_matches_byte_order() {
 }
 
 /// `query_batch` (header + rows + count) observes one read-only snapshot:
-/// concurrent commits from another session never produce a header older
+/// concurrent commits from the same process never produce a header older
 /// than a row, nor a count that disagrees with an unlimited list.
+/// (Cross-connection proof lives in `live_two_sessions_see_one_snapshot`;
+/// a same-process clone would serialize on the process exclusion and prove
+/// nothing about rival nodes.)
 #[tokio::test]
 async fn live_query_batch_is_consistent_under_concurrent_write() {
     if !live_enabled() {
@@ -576,4 +579,236 @@ async fn live_leases_live_in_the_backend() {
     backend.lease_detach(id, b"live-k").await.unwrap();
     assert!(backend.lease_revoke(id).await.unwrap().is_empty());
     assert!(backend.lease_lookup(id).await.unwrap().is_none());
+}
+
+/// 指摘1: reads from one session stay consistent while a *separate*
+/// session (separate connection, rival node) commits between the
+/// statements of a batch. Statement-level reads would intermittently
+/// return a header older than a listed row or a count that disagrees
+/// with an unlimited list; the read-only snapshot pins the whole batch.
+/// A same-`OracleDb` clone would serialize on the process exclusion, so
+/// this test deliberately uses two connections.
+///
+/// Probabilistic by nature (it needs a commit to land inside a read
+/// window); the deterministic interleave is covered by the
+/// `BarrierExec` unit tests. 100 rounds of back-to-back commit-while-list
+/// plus one wide-list phase make a straddle overwhelmingly likely on
+/// non-snapshot reads.
+#[tokio::test]
+async fn live_two_sessions_see_one_snapshot() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let reader = OracleBackend::new(Arc::new(connect_retry().await));
+    reader.initialize().await.expect("ensure_schema");
+    let writer = OracleBackend::new(Arc::new(connect_retry().await));
+    writer.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-2sess{}-{}", std::process::id(), run_nanos());
+    for i in 0..4 {
+        kv_create(
+            &writer,
+            Bytes::from(format!("{ns}/base{i}")),
+            Bytes::from("v"),
+            0,
+        )
+        .await
+        .expect("create");
+    }
+    for i in 0..100 {
+        let prefix = format!("{ns}/");
+        let (read_res, _) = tokio::join!(
+            reader.list(prefix.as_bytes(), Some(&[0]), ListOptions::default(),),
+            kv_create(
+                &writer,
+                Bytes::from(format!("{ns}/w{i}")),
+                Bytes::from("v"),
+                0,
+            ),
+        );
+        let (header, rows, count) = read_res.expect("list");
+        let max_row = rows.iter().map(|kv| kv.mod_revision).max().unwrap_or(1);
+        assert!(
+            header >= max_row,
+            "round {i}: header {header} older than a listed row {max_row}"
+        );
+        assert_eq!(count, rows.len() as i64, "round {i}: count must match");
+    }
+    // Wide list (longer read window) while a burst of commits lands.
+    for i in 0..200 {
+        kv_create(
+            &writer,
+            Bytes::from(format!("{ns}/big{i:03}")),
+            Bytes::from("v"),
+            0,
+        )
+        .await
+        .expect("create");
+    }
+    let big_prefix = format!("{ns}/big");
+    let (header, rows, count) = tokio::join!(
+        reader.list(big_prefix.as_bytes(), Some(&[0]), ListOptions::default(),),
+        async {
+            for i in 200..220 {
+                kv_create(
+                    &writer,
+                    Bytes::from(format!("{ns}/big{i:03}")),
+                    Bytes::from("v"),
+                    0,
+                )
+                .await
+                .expect("create");
+            }
+        },
+    )
+    .0
+    .expect("wide list");
+    let max_row = rows.iter().map(|kv| kv.mod_revision).max().unwrap_or(1);
+    assert!(
+        header >= max_row,
+        "wide list: header {header} older than a listed row {max_row}"
+    );
+    assert_eq!(count, rows.len() as i64, "wide list: count must match");
+}
+
+/// 指摘1: a snapshot read issued immediately after neighbouring DDL must
+/// succeed — ORA-01466 retries on a fresh snapshot with second-plus
+/// backoff instead of failing the read. This is the scenario that
+/// defeated the first snapshot attempt (immediate retries kept failing
+/// for seconds); it passes trivially on pre-snapshot drivers, so it is
+/// a recovery proof, not a fail-before test (that role belongs to the
+/// deterministic `BarrierExec` unit tests plus the two-session test
+/// above).
+#[tokio::test]
+async fn live_snapshot_survives_neighbouring_ddl() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+
+    let ns = format!("live-ddl{}-{}", std::process::id(), run_nanos());
+    kv_create(
+        &backend,
+        Bytes::from(format!("{ns}/k")),
+        Bytes::from("v"),
+        0,
+    )
+    .await
+    .expect("create");
+    // Neighbouring DDL from another session, committed in the same second
+    // as the read below.
+    let ddl = connect_retry().await;
+    ddl.execute("CREATE INDEX rine_tmp_ddl_probe ON rine(created)", vec![])
+        .await
+        .expect("ddl");
+    // A snapshot opened after the DDL commit must succeed (retrying past
+    // ORA-01466 when the timestamps still collide).
+    let rows = backend
+        .list(
+            format!("{ns}/").as_bytes(),
+            Some(&[0]),
+            ListOptions::default(),
+        )
+        .await
+        .expect("snapshot read right after DDL must succeed");
+    assert_eq!(rows.1.len(), 1);
+    ddl.execute("DROP INDEX rine_tmp_ddl_probe", vec![])
+        .await
+        .expect("drop ddl probe");
+}
+
+/// 指摘6: every pooled session pins byte-order NLS settings, so
+/// `ORDER BY name` cannot depend on database NLS defaults.
+#[tokio::test]
+async fn live_sessions_pin_binary_nls() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    for param in ["NLS_SORT", "NLS_COMP"] {
+        let row = db
+            .query_row(
+                "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = :1",
+                vec![SqlValue::Str(param.into())],
+            )
+            .await
+            .expect("nls probe")
+            .expect("parameter present");
+        assert_eq!(
+            row.get_str(0).expect("value"),
+            "BINARY",
+            "{param} must be pinned"
+        );
+    }
+}
+
+/// 指摘5: a stats read that cannot reach the database surfaces as an
+/// error instead of defaults masquerading as a small healthy store.
+#[tokio::test]
+async fn live_storage_stats_reports_db_failure() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    backend.storage_stats().await.expect("stats work");
+    // Pull the watermark table: the next scrape must fail loudly, then
+    // `initialize` converges the schema back.
+    backend
+        .lease_attach(1, b"stats-probe".to_vec())
+        .await
+        .expect("attach");
+    let exec = OracleDb::connect(&connect_parts().0, &connect_parts().1, &connect_parts().2)
+        .expect("raw connect");
+    exec.execute("DROP TABLE rine_meta", vec![])
+        .await
+        .expect("drop meta");
+    assert!(
+        backend.storage_stats().await.is_err(),
+        "stats over a missing watermark table must error, not default"
+    );
+    backend.initialize().await.expect("schema converges back");
+    backend.storage_stats().await.expect("stats work again");
+}
+
+/// 指摘6: lease attach refuses unrepresentable keys explicitly.
+#[tokio::test]
+async fn live_lease_attach_rejects_invalid_keys() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    let id = backend
+        .lease_grant(3600, 0, 1_700_000_000_000)
+        .await
+        .expect("grant");
+    let err = backend
+        .lease_attach(id, vec![0xff, 0xfe])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    assert!(
+        backend
+            .lease_lookup(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .keys
+            .is_empty()
+    );
 }

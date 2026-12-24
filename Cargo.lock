@@ -1742,6 +1742,7 @@ dependencies = [
  "rine-store-conformance",
  "rine-store-executor",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

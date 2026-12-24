@@ -188,8 +188,21 @@ pub trait Backend: Send + Sync + 'static {
     /// counters or O(1)/index-only engine stats (marked approximate in
     /// HELP when they are) are acceptable. Defaults are zeros so
     /// test-only fakes keep compiling.
-    async fn storage_stats(&self) -> StorageStats {
-        StorageStats::default()
+    ///
+    /// Fallible: a backend whose stats cannot be read reports `Err` and
+    /// the scraper flags it, instead of serving defaults that look like a
+    /// small healthy store.
+    async fn storage_stats(&self) -> Result<StorageStats> {
+        Ok(StorageStats::default())
+    }
+
+    /// Reject a key this backend cannot store. SQL backends refuse
+    /// non-UTF-8 and overlong keys explicitly instead of mangling or
+    /// colliding them; the in-memory backend keeps raw byte keys. Checked
+    /// on every path that records a key: commits, lists, watch creates
+    /// (key and range end), and lease attaches.
+    fn validate_key(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
     }
 
     /// Events in [from, to] for watch replay.

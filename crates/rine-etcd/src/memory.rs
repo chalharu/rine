@@ -311,7 +311,7 @@ impl Backend for MemoryBackend {
             .sum()
     }
 
-    async fn storage_stats(&self) -> crate::backend::StorageStats {
+    async fn storage_stats(&self) -> Result<crate::backend::StorageStats> {
         let g = self.inner.read().await;
         let live = g.kvs.len() as i64;
         let history_events: i64 = g.history.values().map(|v| v.len() as i64).sum();
@@ -329,13 +329,13 @@ impl Backend for MemoryBackend {
         for kv in g.compacted.values() {
             oldest = oldest.min(kv.mod_revision);
         }
-        crate::backend::StorageStats {
+        Ok(crate::backend::StorageStats {
             history_rows,
             live_keys: live,
             current_revision: g.rev,
             compacted_revision: g.compact_rev,
             oldest_revision: oldest.max(1),
-        }
+        })
     }
 
     async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>> {
@@ -617,19 +617,19 @@ mod tests {
             compacted_revision: 0,
             oldest_revision: 1,
         };
-        assert_eq!(b.storage_stats().await, empty);
+        assert_eq!(b.storage_stats().await.unwrap(), empty);
         put(&b, b"a", b"1").await;
         put(&b, b"b", b"1").await;
-        let stats = b.storage_stats().await;
+        let stats = b.storage_stats().await.unwrap();
         assert_eq!(stats.live_keys, 2);
         assert_eq!(stats.history_rows, 4);
         assert_eq!(stats.current_revision, 3);
         del(&b, b"a").await;
-        let stats = b.storage_stats().await;
+        let stats = b.storage_stats().await.unwrap();
         assert_eq!(stats.live_keys, 1);
         assert_eq!(stats.history_rows, 4);
         b.compact(stats.current_revision).await.unwrap();
-        let stats = b.storage_stats().await;
+        let stats = b.storage_stats().await.unwrap();
         assert_eq!(stats.live_keys, 1);
         assert_eq!(stats.history_rows, 2);
         assert_eq!(stats.compacted_revision, stats.current_revision);
