@@ -220,16 +220,20 @@ pub trait Backend: Send + Sync + 'static {
     /// Unconditional means last-writer-wins: no read set is recorded and a
     /// concurrently moved predecessor never conflicts (it links onto the
     /// latest state instead), unlike [`commit`](Self::commit)'s optimistic
-    /// guards. Backends with a real commit unit (the SQL one-shot paths)
-    /// fold everything into a single backend round trip. The default
-    /// instead composes [`list`](Self::list), [`commit`](Self::commit) and
-    /// the lease primitives — the same round trips as the KV layer's
-    /// fetch-then-commit flow, kept for uniform routing and lease
-    /// semantics; it still skips the group machinery (no linger, no
-    /// batching). Either way the commit step carries `commit`'s
-    /// cancel-safety, and the post-commit lease steps are best-effort like
-    /// the KV layer's existing post-commit lease handling (a lease failure
-    /// surfaces but never unpublishes the write).
+    /// guards. One commit unit is the contract — not one backend round
+    /// trip: the SQLite override still takes several round trips inside
+    /// its unit, and Oracle stays on its existing solo path behind the
+    /// gate, so no current backend folds this into a single round trip.
+    /// The default instead composes [`list`](Self::list),
+    /// [`commit`](Self::commit) and the lease primitives — the same round
+    /// trips as the KV layer's fetch-then-commit flow, kept for uniform
+    /// routing and lease semantics; it still skips the group machinery (no
+    /// linger, no batching). Either way the commit step carries `commit`'s
+    /// cancel-safety. The default is not detached (unlike the SQL
+    /// overrides): dropping it between the commit and the lease steps
+    /// leaves a committed write whose lease steps never run — best-effort
+    /// like the KV layer's existing post-commit lease handling (a lease
+    /// failure surfaces but never unpublishes the write).
     async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
         self.validate_key(&req.key)?;
         let (_, rows, _) = self.list(&req.key, None, ListOptions::default()).await?;
@@ -289,8 +293,9 @@ pub trait Backend: Send + Sync + 'static {
     /// [`put_one`](Self::put_one): predecessor fetch, tombstone write, and
     /// lease detach share the unit. A missing key is a no-op reporting
     /// `deleted: false` (no tombstone is stored), exactly like the
-    /// fetch-then-commit flow. The default composes the same primitives;
-    /// backends with a real commit unit override this to fold them into one.
+    /// fetch-then-commit flow. The default composes the same primitives
+    /// without a unit (same drop story as `put_one`); backends with a real
+    /// commit unit override this to fold them into one commit unit.
     async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
         self.validate_key(&key)?;
         let (_, rows, _) = self.list(&key, None, ListOptions::default()).await?;

@@ -284,15 +284,34 @@ impl KvService {
     /// way; only the RPC response changes. This also affects plain Txn
     /// traffic by construction: every grouped write funnels through here.
     async fn apply_lease_vec(&self, changes: Vec<(Bytes, LeaseId, LeaseId)>) -> Result<(), Error> {
+        let mut first: Option<Error> = None;
         for (key, old, new) in changes {
+            // Every change runs even when an earlier one failed: the kv
+            // rows are already committed, so stopping early would leave a
+            // later key bound with no expiry-deletion entry — a silent
+            // leak. Only the first error surfaces; the write stays
+            // committed either way.
             if old != 0 {
-                self.backend.lease_detach(old, &key).await?;
+                let err = self.backend.lease_detach(old, &key).await.err();
+                if first.is_none() {
+                    first = err;
+                }
             }
-            if new != 0 && !self.backend.lease_attach(new, key.to_vec()).await? {
-                return Err(Error::LeaseNotFound(new));
+            if new != 0 {
+                let err = match self.backend.lease_attach(new, key.to_vec()).await {
+                    Ok(true) => None,
+                    Ok(false) => Some(Error::LeaseNotFound(new)),
+                    Err(e) => Some(e),
+                };
+                if first.is_none() {
+                    first = err;
+                }
             }
         }
-        Ok(())
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Rewrite staged (`base + 1`) header revisions with the assigned one.
@@ -2422,6 +2441,10 @@ mod eval_tests {
         /// (`Ok(false)`) instead of failing: the grant exists at check time
         /// but is gone by the post-commit attach.
         vanish: std::sync::atomic::AtomicBool,
+        /// Per-lease variant of `vanish`: only these ids report vanished,
+        /// so a test can fail one change in a multi-lease batch while the
+        /// rest attach normally.
+        vanish_ids: std::sync::Mutex<Vec<LeaseId>>,
     }
     #[async_trait::async_trait]
     impl Backend for FailLeaseBackend {
@@ -2431,7 +2454,7 @@ mod eval_tests {
                     "injected lease failure".into(),
                 ));
             }
-            if self.vanish.load(Ordering::SeqCst) {
+            if self.vanish.load(Ordering::SeqCst) || self.vanish_ids.lock().unwrap().contains(&id) {
                 return Ok(false);
             }
             self.inner.lease_attach(id, key).await
@@ -3052,6 +3075,7 @@ mod eval_tests {
                 inner: MemoryBackend::new(),
                 fail: std::sync::atomic::AtomicBool::new(false),
                 vanish: std::sync::atomic::AtomicBool::new(false),
+                vanish_ids: std::sync::Mutex::new(Vec::new()),
             },
             fast_one: std::sync::atomic::AtomicBool::new(true),
             put_ones: std::sync::atomic::AtomicUsize::new(0),
@@ -3220,12 +3244,18 @@ mod eval_tests {
         let mut req = put_req(b"lease-group", b"v");
         req.lease = lease;
         let group = run_put(&svc, req).await;
+        // Prove the first leg actually took the grouped route (a cold
+        // streak never reaches `put_one`): without this, both legs could
+        // pass through the same route and the parity would prove nothing.
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
         // Fast lane: the streak gate routes the same RPC to `put_one`.
         svc.solo_streak
             .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
         let mut req = put_req(b"lease-fast", b"v");
         req.lease = lease;
         let fast = run_put(&svc, req).await;
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
         assert!(
             group.is_err() && fast.is_err(),
             "both routes must error on a vanished lease (group ok: {}, fast ok: {})",
@@ -3250,6 +3280,58 @@ mod eval_tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
+    }
+
+    /// Every lease change runs even when an earlier one fails: the kv rows
+    /// are already committed, so stopping at the first vanished lease
+    /// would leave the later key attached with no expiry-deletion entry —
+    /// a silent leak. The first error still surfaces and the write stays
+    /// committed. Fails before the fix (the second attach never runs, so
+    /// the live lease holds no keys); passes after.
+    #[tokio::test]
+    async fn apply_lease_vec_processes_all_changes_after_first_failure() {
+        use crate::etcdserverpb::request_op::Request;
+        // The build-time lease check passes (both grants exist); only the
+        // post-commit attach of `bad` reports vanished, so the group
+        // commits and the fix is what carries the second attach through.
+        let (svc, spy) = spy_service().await;
+        let bad = svc.backend.lease_grant(60, 0, 0).await.unwrap();
+        let good = svc.backend.lease_grant(60, 0, 0).await.unwrap();
+        spy.inner.vanish_ids.lock().unwrap().push(bad);
+        let put = |key: &'static [u8], lease: LeaseId| RequestOp {
+            request: Some(Request::RequestPut({
+                let mut r = put_req(key, b"v");
+                r.lease = lease;
+                r
+            })),
+        };
+        let txn = TxnRequest {
+            compare: vec![],
+            success: vec![put(b"lk1", bad), put(b"lk2", good)],
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Txn(txn, tx)], guard).await;
+        let res = rx.await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        // The second attach ran despite the first failure: lk2 is
+        // registered on the live lease, so it expires with it.
+        let state = svc
+            .backend
+            .lease_lookup(good)
+            .await
+            .unwrap()
+            .expect("live lease present");
+        assert!(state.keys.iter().any(|k| k == b"lk2"));
+        let expired = svc.backend.lease_take_expired(u64::MAX).await.unwrap();
+        assert!(
+            expired
+                .iter()
+                .any(|(id, keys)| *id == good && keys.iter().any(|k| k == b"lk2")),
+            "lk2 must be expiry-deleted with its lease"
+        );
     }
 
     #[tokio::test]
