@@ -566,6 +566,105 @@ async fn sqlite_encoded_memory_uri_reads_own_db() {
     let _ = std::fs::remove_file(decoy.with_extension("db-shm"));
 }
 
+/// Fragment and NUL cuts are not reproduced by the classifier: SQLite
+/// drops `#junk` and truncates at a `%00`-decoded NUL, so these URIs are
+/// memory databases while a naive split hands the read handle a `mode=ro`
+/// URI naming the same-name real file. The decoy file holds `WRONG`;
+/// each URI's own database gets `RIGHT`, and the test asserts `RIGHT`.
+/// Fails before the fallback fix: the read handle lands on a different
+/// database — loud `TableMissing` on this toolchain; on SQLite builds
+/// that resolve the rewritten read URI against the decoy file it reads
+/// `WRONG` silently. Passes after (single connection, no read handle).
+#[tokio::test]
+async fn sqlite_fragment_nul_memory_uri_reads_own_db() {
+    let decoy = std::env::temp_dir().join(format!(
+        "rine-uri-frag-decoy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    // Plant a real WAL database at the decoy path holding a wrong row.
+    {
+        let db = SqliteDb::open(&decoy).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("WRONG"), 0)
+            .await
+            .unwrap();
+    }
+    for uri in [
+        format!("file:{}?mode=memory#junk", decoy.display()),
+        format!("file:{}?mode=memory%00junk", decoy.display()),
+        format!("file:{}?mode%00=memory", decoy.display()),
+    ] {
+        let db = SqliteDb::open(&uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("RIGHT"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("RIGHT"),
+            "fragment/NUL memory URI {uri:?} must not read the decoy file"
+        );
+    }
+    let _ = std::fs::remove_file(&decoy);
+    let _ = std::fs::remove_file(decoy.with_extension("db-wal"));
+    let _ = std::fs::remove_file(decoy.with_extension("db-shm"));
+}
+
+/// A fragment after a memory path is dropped by SQLite too:
+/// `file::memory:#x` opens the single connection. Fails before the
+/// fallback fix (the split's read handle opens a different, empty
+/// database and reads fail); passes after.
+#[tokio::test]
+async fn sqlite_memory_path_with_fragment_stays_single_connection() {
+    let db = SqliteDb::open("file::memory:#x").unwrap();
+    let backend = SqliteBackend::new(Arc::new(db));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
+/// Empty-path `file:` URIs are private temporary databases in SQLite
+/// (`file:`, `file:?mode=rwc`, `file:?cache=shared`, `file://`,
+/// `file://localhost`): each opens, writes, and reads its own database.
+/// Fails before the Temp routing (the split's WAL switch fails the open
+/// loudly); passes after. `file:%00junk` is SQLite-temp as well and
+/// lands in Temp via the empty-path rule (checked before the raw-`%00`
+/// single-connection rule, whose WAL tune would fail on a temp
+/// database) — same open/write/read proof.
+#[tokio::test]
+async fn sqlite_empty_path_file_uris_open_temp_db() {
+    for uri in [
+        "file:?mode=rwc",
+        "file:?cache=shared",
+        "file://",
+        "file://localhost",
+        "file:%00junk",
+    ] {
+        let db = SqliteDb::open(uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("v1"),
+            "empty-path URI {uri:?}"
+        );
+    }
+}
+
 /// An encoded `:memory:` path is memory too: `file:%3Amemory%3A` opens
 /// the single connection. Fails before the decoding fix (the read handle
 /// opens a different, empty database and reads fail); passes after.

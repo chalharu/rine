@@ -113,6 +113,22 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The path part of a `file:` URI: text before `?`, minus an optional
+/// `//authority` prefix (an authority with no `/` after it leaves an
+/// empty path — `file://`, `file://localhost`). A leading `/` surviving
+/// the authority strip is kept; classification only compares against
+/// `:memory:` and emptiness, so the exact absolute form does not matter.
+fn file_uri_path_part(rest: &str) -> &str {
+    let before_q = match rest.split_once('?') {
+        Some((p, _)) => p,
+        None => rest,
+    };
+    match before_q.strip_prefix("//") {
+        Some(h) => h.split_once('/').map(|(_, p)| p).unwrap_or(""),
+        None => before_q,
+    }
+}
+
 /// Classify a `file:` URI as memory (`Some(true)`) or real-file
 /// (`Some(false)`); `None` when `s` is not a `file:` URI. Memory means a
 /// `:memory:` path part (`file::memory:`, `file::memory:?cache=shared`,
@@ -122,20 +138,27 @@ fn percent_decode(s: &str) -> Option<String> {
 /// everything else with the prefix names a real file
 /// (`file:/tmp/rine.db?mode=rwc`, also `cache=shared` on a file — still
 /// a file). Anything undecodable takes the safe side (single connection):
-/// never a silent wrong database. The write handle (rusqlite sets
-/// `SQLITE_OPEN_URI`) interprets all of this, so the read handle must
-/// either carry the URI flag too or not exist (memory kinds).
+/// never a silent wrong database. The same safe side applies to URIs
+/// carrying a literal `#` or `%00`: SQLite cuts the URI at a fragment
+/// (`#junk` is dropped) and at a NUL byte (`%00` decodes to NUL inside
+/// its component and truncates the name), and the classifier does not
+/// reproduce either cut — so `file:y?mode=memory#junk` and friends take
+/// the single connection instead of risking the split's file landing on
+/// a different database than the write handle's. The write handle
+/// (rusqlite sets `SQLITE_OPEN_URI`) interprets all of this, so the read
+/// handle must either carry the URI flag too or not exist (memory kinds).
 fn file_uri_is_memory(s: &str) -> Option<bool> {
     let rest = s.strip_prefix("file:")?;
-    let (before_q, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (rest, ""),
+    // `%00` has no cased hex digits, so one literal covers every case
+    // variant; a raw NUL byte in the path string truncates the same way.
+    if rest.contains('#') || rest.contains("%00") || rest.contains('\0') {
+        return Some(true);
+    }
+    let query = match rest.split_once('?') {
+        Some((_, q)) => q,
+        None => "",
     };
-    // Drop an optional `//authority` prefix; only the path part matters.
-    let path = before_q
-        .strip_prefix("//")
-        .and_then(|h| h.split_once('/').map(|(_, p)| p))
-        .unwrap_or(before_q);
+    let path = file_uri_path_part(rest);
     let Some(path) = percent_decode(path) else {
         return Some(true);
     };
@@ -197,14 +220,34 @@ fn read_uri_for(s: &str) -> String {
     }
 }
 
-/// How `open` serves a path: private temp DB (`""`, `file:`), one
-/// connection with the normal `tune` (memory kinds, non-UTF-8 paths), or
-/// the split (real files; `uri` selects the URI flag for the read
-/// handle). Non-UTF-8 paths take the single connection by mechanism, not
-/// by claim: one handle can never read a different database than it
-/// writes, while a literal read handle could mismatch a URI-interpreting
-/// write handle. Single-connection branches wait out the `tx` scope on
-/// out-of-unit reads, like the in-memory case.
+/// Whether a `file:` URI names the empty path once SQLite interprets
+/// it: the path part (see `file_uri_path_part`), percent-decoded and cut
+/// at the first NUL (SQLite truncates names there, so `file:%00junk` is
+/// the empty path too). Empty-path URIs — `file:?mode=rwc`,
+/// `file:?cache=shared`, `file://`, `file://localhost`, `file:%00junk`
+/// (when it reaches here; a raw `%00` usually takes the single
+/// connection first) — are private temporary databases like `file:`.
+/// `false` when `s` is not a `file:` URI.
+fn file_uri_path_is_empty(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("file:") else {
+        return false;
+    };
+    let path = file_uri_path_part(rest);
+    let Some(decoded) = percent_decode(path) else {
+        return false;
+    };
+    decoded.split('\0').next().is_some_and(str::is_empty)
+}
+
+/// How `open` serves a path: private temp DB (`""`, `file:`, empty-path
+/// `file:` URIs), one connection with the normal `tune` (memory kinds,
+/// `#`/`%00` URIs, non-UTF-8 paths), or the split (real files; `uri`
+/// selects the URI flag for the read handle). Non-UTF-8 paths take the
+/// single connection by mechanism, not by claim: one handle can never
+/// read a different database than it writes, while a literal read handle
+/// could mismatch a URI-interpreting write handle. Single-connection
+/// branches wait out the `tx` scope on out-of-unit reads, like the
+/// in-memory case.
 enum OpenKind {
     /// Private temporary database: WAL is impossible (`journal_mode`
     /// stays `delete`), so only busy_timeout and FULL sync apply.
@@ -228,11 +271,21 @@ fn classify_open(raw: &std::ffi::OsStr) -> OpenKind {
         // `:memory:` is the shared-name memory database.
         "file:" => OpenKind::Temp,
         ":memory:" => OpenKind::Single,
-        _ => match file_uri_is_memory(s) {
-            Some(true) => OpenKind::Single,
-            Some(false) => OpenKind::Split { uri: true },
-            None => OpenKind::Split { uri: false },
-        },
+        _ => {
+            // An empty decoded path is a private temporary database in
+            // SQLite (`file:?mode=rwc`, `file://`, `file:%00junk` whose
+            // name NUL-truncates to empty, ...) — Temp before anything
+            // else. The split's WAL switch would fail the open loudly
+            // here, and so would Single's WAL tune on a temp database.
+            if file_uri_path_is_empty(s) {
+                return OpenKind::Temp;
+            }
+            match file_uri_is_memory(s) {
+                Some(true) => OpenKind::Single,
+                Some(false) => OpenKind::Split { uri: true },
+                None => OpenKind::Split { uri: false },
+            }
+        }
     }
 }
 
@@ -258,9 +311,10 @@ impl SqliteDb {
     /// Open (or create) a SQLite database. Plain paths and real-file `file:`
     /// URIs get the split (one write connection plus one read-only
     /// connection); memory databases (`:memory:`, memory `file:` URIs),
-    /// the empty path (a private temporary database), and non-UTF-8 paths
-    /// fall back to the single connection, where out-of-unit reads wait
-    /// out the `tx` scope like the in-memory case below.
+    /// `file:` URIs carrying `#` or `%00`, and non-UTF-8 paths fall back
+    /// to the single connection, where out-of-unit reads wait out the
+    /// `tx` scope like the in-memory case below. The empty path and
+    /// empty-path `file:` URIs are private temporary databases.
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         let raw = path.as_ref().as_os_str();
         let uri = match classify_open(raw) {
@@ -1101,6 +1155,19 @@ mod tests {
         assert_eq!(file_uri_is_memory("/tmp/rine.db"), None);
         assert_eq!(file_uri_is_memory(":memory:"), None);
         assert_eq!(file_uri_is_memory(""), None);
+        // Fragment and NUL cuts are not reproduced: any literal `#` or
+        // `%00` takes the safe side (single connection).
+        assert_eq!(file_uri_is_memory("file:y?mode=memory#junk"), Some(true));
+        assert_eq!(file_uri_is_memory("file:y?mode=memory%00junk"), Some(true));
+        assert_eq!(file_uri_is_memory("file:y?mode%00=memory"), Some(true));
+        assert_eq!(file_uri_is_memory("file::memory:#x"), Some(true));
+        assert_eq!(file_uri_is_memory("file::memory:%00junk"), Some(true));
+        assert_eq!(file_uri_is_memory("file:/tmp/a.db#frag"), Some(true));
+        // Encoded `#` is data, not a fragment — still a real file.
+        assert_eq!(
+            file_uri_is_memory("file:/tmp/a%23b.db?mode=rwc"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1120,6 +1187,19 @@ mod tests {
         assert_eq!(kind("file:%3Amemory%3A"), "single");
         assert_eq!(kind("file:/tmp/rine.db?mode=rwc"), "split:true");
         assert_eq!(kind("/tmp/rine.db"), "split:false");
+        // Fragment/NUL URIs take the safe side (single connection).
+        assert_eq!(kind("file:y?mode=memory#junk"), "single");
+        assert_eq!(kind("file:y?mode=memory%00junk"), "single");
+        assert_eq!(kind("file::memory:#x"), "single");
+        assert_eq!(kind("file:/tmp/a.db#frag"), "single");
+        // Empty-path `file:` URIs are private temporary databases —
+        // including `file:%00junk`, whose name NUL-truncates to empty
+        // (Temp, not Single: the WAL tune would fail on a temp database).
+        assert_eq!(kind("file:?mode=rwc"), "temp");
+        assert_eq!(kind("file:?cache=shared"), "temp");
+        assert_eq!(kind("file://"), "temp");
+        assert_eq!(kind("file://localhost"), "temp");
+        assert_eq!(kind("file:%00junk"), "temp");
         // Non-UTF-8 takes the single connection by mechanism (one handle
         // can never read a different database than it writes).
         #[cfg(unix)]
