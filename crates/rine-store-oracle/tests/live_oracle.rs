@@ -17,6 +17,7 @@ use rine_etcd::{
 };
 use rine_store_conformance::{
     crud, history_compact_events, kv_create, kv_get, kv_update, point_count_only_reports_row,
+    solo_delete_parity,
 };
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
@@ -159,6 +160,26 @@ async fn live_backend_crud_and_compact() {
         .await
         .unwrap();
     assert_eq!((header, rows.len(), count), (revision, 0, 0));
+}
+
+/// Solo delete/overwrite parity on live XE: tombstone deletes, absent-key
+/// no-ops, stale predecessors conflicting, and lease attach surviving the
+/// commit. Passes through the guarded path today; the `COMMIT_DEL` fast
+/// path must preserve every assertion.
+#[tokio::test]
+async fn live_solo_delete_parity() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_leases", vec![]).await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    let ns = format!("live-solo-p{}-{}", std::process::id(), run_nanos());
+    solo_delete_parity(&backend, &ns).await;
 }
 
 /// Reads must stay correct across DROP + CREATE of the table on one connection.

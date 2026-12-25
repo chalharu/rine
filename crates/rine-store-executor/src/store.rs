@@ -1887,6 +1887,45 @@ mod tests {
         }
     }
 
+    /// Without a fast delete path the solo delete still commits through the
+    /// guarded path: tombstone stored, key gone, revision advances.
+    #[tokio::test]
+    async fn commit_solo_delete_without_fast_path_uses_guarded_path() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let r1 = backend
+            .commit(ReadSet::default(), vec![put_event("kd")])
+            .await
+            .unwrap();
+        let key = Bytes::from("kd");
+        let prev = || KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: r1,
+            mod_revision: r1,
+            version: 1,
+            lease: 0,
+        };
+        let r2 = backend
+            .commit(
+                ReadSet {
+                    points: vec![(key.clone(), Some(r1))],
+                    ranges: vec![],
+                },
+                vec![Event {
+                    revision: 0,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(prev()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(r2 > r1);
+        assert!(exec.live_rev("kd").await.is_none());
+    }
+
     /// A commit lookup with no rows surfaces a backend error.
     #[tokio::test]
     async fn commit_rejects_missing_metadata() {
