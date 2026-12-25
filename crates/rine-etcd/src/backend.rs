@@ -216,19 +216,20 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Unconditional single-key put in one commit unit: predecessor fetch,
-    /// validation, write, and lease transitions share the unit, so one
-    /// backend round trip serves the whole RPC instead of one per step.
+    /// validation, write, and lease transitions share the unit.
     /// Unconditional means last-writer-wins: no read set is recorded and a
     /// concurrently moved predecessor never conflicts (it links onto the
     /// latest state instead), unlike [`commit`](Self::commit)'s optimistic
-    /// guards. The commit step carries `commit`'s cancel-safety; the
-    /// post-commit lease steps are best-effort like the KV layer's
-    /// existing post-commit lease handling (a lease failure surfaces but
-    /// never unpublishes the write). The default composes
-    /// [`list`](Self::list), [`commit`](Self::commit) and the lease
-    /// primitives (same round trips as the KV layer's fetch-then-commit
-    /// flow); backends with a real commit unit override this to fold
-    /// everything into one unit.
+    /// guards. Backends with a real commit unit (the SQL one-shot paths)
+    /// fold everything into a single backend round trip. The default
+    /// instead composes [`list`](Self::list), [`commit`](Self::commit) and
+    /// the lease primitives — the same round trips as the KV layer's
+    /// fetch-then-commit flow, kept for uniform routing and lease
+    /// semantics; it still skips the group machinery (no linger, no
+    /// batching). Either way the commit step carries `commit`'s
+    /// cancel-safety, and the post-commit lease steps are best-effort like
+    /// the KV layer's existing post-commit lease handling (a lease failure
+    /// surfaces but never unpublishes the write).
     async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
         self.validate_key(&req.key)?;
         let (_, rows, _) = self.list(&req.key, None, ListOptions::default()).await?;

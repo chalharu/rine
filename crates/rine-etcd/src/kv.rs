@@ -278,13 +278,18 @@ impl KvService {
 
     /// Lease attach/detach for committed events. Runs after the commit
     /// resolves, both on the solo path and once per request in a group.
+    /// A vanished `new` lease surfaces as `LeaseNotFound` — the same answer
+    /// the unary fast lane (`put_one`) gives — instead of silently keeping
+    /// a key bound to a dead lease. The write itself stays committed either
+    /// way; only the RPC response changes. This also affects plain Txn
+    /// traffic by construction: every grouped write funnels through here.
     async fn apply_lease_vec(&self, changes: Vec<(Bytes, LeaseId, LeaseId)>) -> Result<(), Error> {
         for (key, old, new) in changes {
             if old != 0 {
                 self.backend.lease_detach(old, &key).await?;
             }
-            if new != 0 {
-                self.backend.lease_attach(new, key.to_vec()).await?;
+            if new != 0 && !self.backend.lease_attach(new, key.to_vec()).await? {
+                return Err(Error::LeaseNotFound(new));
             }
         }
         Ok(())
@@ -2413,6 +2418,10 @@ mod eval_tests {
     struct FailLeaseBackend {
         inner: MemoryBackend,
         fail: std::sync::atomic::AtomicBool,
+        /// When set, `lease_attach` reports the lease as vanished
+        /// (`Ok(false)`) instead of failing: the grant exists at check time
+        /// but is gone by the post-commit attach.
+        vanish: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
     impl Backend for FailLeaseBackend {
@@ -2421,6 +2430,9 @@ mod eval_tests {
                 return Err(crate::error::Error::Backend(
                     "injected lease failure".into(),
                 ));
+            }
+            if self.vanish.load(Ordering::SeqCst) {
+                return Ok(false);
             }
             self.inner.lease_attach(id, key).await
         }
@@ -3039,6 +3051,7 @@ mod eval_tests {
             inner: FailLeaseBackend {
                 inner: MemoryBackend::new(),
                 fail: std::sync::atomic::AtomicBool::new(false),
+                vanish: std::sync::atomic::AtomicBool::new(false),
             },
             fast_one: std::sync::atomic::AtomicBool::new(true),
             put_ones: std::sync::atomic::AtomicUsize::new(0),
@@ -3189,6 +3202,54 @@ mod eval_tests {
         assert_eq!(group_err.code(), fast_err.code());
         assert_eq!(group_err.code(), tonic::Code::Internal);
         assert_eq!(svc.backend.current_revision().await, 3);
+    }
+
+    /// A lease that vanishes between the existence check and the
+    /// post-commit attach answers identically on both unary routes:
+    /// `FailedPrecondition` (`LeaseNotFound`), with the write committed
+    /// either way. Before the `apply_lease_vec` fix the grouped route
+    /// answered success while the fast lane errored, so the same RPC
+    /// changed meaning at streak 4.
+    #[tokio::test]
+    async fn vanished_lease_answers_identically_on_both_unary_paths() {
+        let (svc, spy) = spy_service().await;
+        let lease = svc.backend.lease_grant(60, 0, 60_000).await.unwrap();
+        spy.inner.vanish.store(true, Ordering::SeqCst);
+        // Grouped route: build, commit, then the KV layer's post-commit
+        // lease step meets the vanished lease.
+        let mut req = put_req(b"lease-group", b"v");
+        req.lease = lease;
+        let group = run_put(&svc, req).await;
+        // Fast lane: the streak gate routes the same RPC to `put_one`.
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut req = put_req(b"lease-fast", b"v");
+        req.lease = lease;
+        let fast = run_put(&svc, req).await;
+        assert!(
+            group.is_err() && fast.is_err(),
+            "both routes must error on a vanished lease (group ok: {}, fast ok: {})",
+            group.is_ok(),
+            fast.is_ok()
+        );
+        let (group_err, fast_err) = (group.unwrap_err(), fast.unwrap_err());
+        assert_eq!(group_err.code(), fast_err.code());
+        assert_eq!(group_err.code(), tonic::Code::FailedPrecondition);
+        assert!(group_err.message().contains("lease not found"));
+        assert!(fast_err.message().contains("lease not found"));
+        // Both writes stayed committed: only the response changed.
+        let (_, rows, _) = svc
+            .backend
+            .list(b"lease-group", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (_, rows, _) = svc
+            .backend
+            .list(b"lease-fast", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
     }
 
     #[tokio::test]

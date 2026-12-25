@@ -1494,6 +1494,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             .collect()
     }
 
+    /// Whether the KV layer may route solo unary writes here instead of
+    /// the normal solo path: true unless this executor's own solo commit
+    /// already runs fewer round trips than the one-unit override.
+    fn supports_fast_one(&self) -> bool {
+        self.exec.supports_fast_one()
+    }
+
     /// Unconditional single-key put in one commit unit: predecessor fetch,
     /// ignore-flag resolution, lease existence check, and the write share
     /// the unit opened here, so this costs one unit instead of
@@ -1505,10 +1512,6 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     /// still surfaces to the caller (like the KV layer's post-commit
     /// lease step) but never unpublishes the write. Watchers receive the
     /// committed event with its in-unit predecessor.
-    fn supports_fast_one(&self) -> bool {
-        self.exec.supports_fast_one()
-    }
-
     async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
         check_sql_key(&req.key)?;
         let this = self.clone();
@@ -2304,6 +2307,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stats_of(&backend), (1, 0));
+    }
+
+    /// Dropping the `delete_one` future mid-unit cannot strand the unit:
+    /// same pairing guarantee as `put_one_drop_closes_the_unit` — the
+    /// spawned inner task still runs the tombstone unit to completion.
+    #[tokio::test]
+    async fn delete_one_drop_closes_the_unit() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("dropped-del"),
+                value: Bytes::from("v"),
+                lease: 0,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap();
+        // Park the commit unit inside `execute_batch`.
+        let release = Arc::new(tokio::sync::Notify::new());
+        *exec.block_batch.lock().await = Some(release.clone());
+        let handle = tokio::spawn({
+            let backend = backend.clone();
+            async move { backend.delete_one(Bytes::from("dropped-del"), false).await }
+        });
+        // Wait until the inner task holds the unit open in execute_batch.
+        for _ in 0..1000 {
+            if exec.entered_batch.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            exec.entered_batch.load(Ordering::SeqCst),
+            "inner task never reached the commit unit"
+        );
+        // Aborting the caller drops its future at the join; the detached
+        // unit must still commit and pair end_unit once released.
+        handle.abort();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while exec.end_commit_count.load(Ordering::SeqCst) == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached delete_one never paired end_unit");
+        assert!(exec.live_rev("dropped-del").await.is_none());
+        // The unit closed: a follow-up write commits cleanly.
+        *exec.block_batch.lock().await = None;
+        backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("after"),
+                value: Bytes::from("v"),
+                lease: 0,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 3);
     }
 
     /// Dropping the `put_one` future mid-unit cannot strand the unit: the
