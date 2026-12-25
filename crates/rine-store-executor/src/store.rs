@@ -424,11 +424,7 @@ impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
             .map_err(|error| Error::Backend(error.into()))?
     }
 
-    async fn delete_one_inner(
-        &self,
-        key: Bytes,
-        want_prev_kv: bool,
-    ) -> Result<DeleteOneResponse> {
+    async fn delete_one_inner(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
         let name = key_str(&key);
         let post_key = key.clone();
         let out = self
@@ -2415,7 +2411,10 @@ mod tests {
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
         // Committed first: the event published and the counters advanced.
         let events = rx.try_recv().expect("committed write must publish");
-        let event = events.iter().find(|e| e.key == Bytes::from("leased-put")).expect("put event");
+        let event = events
+            .iter()
+            .find(|e| e.key == Bytes::from("leased-put"))
+            .expect("put event");
         assert_eq!(event.kv.as_ref().unwrap().lease, lease);
         assert_eq!(backend.stats.history.load(Ordering::SeqCst), 1);
         assert_eq!(backend.stats.live.load(Ordering::SeqCst), 1);
@@ -2444,10 +2443,16 @@ mod tests {
         // Drain the put's publication; only the delete may remain.
         rx.try_recv().unwrap();
         exec.fail_lease_write.store(true, Ordering::SeqCst);
-        let err = backend.delete_one(Bytes::from("leased-del"), false).await.unwrap_err();
+        let err = backend
+            .delete_one(Bytes::from("leased-del"), false)
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
         let events = rx.try_recv().expect("committed tombstone must publish");
-        let event = events.iter().find(|e| e.key == Bytes::from("leased-del")).expect("delete event");
+        let event = events
+            .iter()
+            .find(|e| e.key == Bytes::from("leased-del"))
+            .expect("delete event");
         assert!(event.deleted);
         assert_eq!(backend.stats.history.load(Ordering::SeqCst), 2);
         assert_eq!(backend.stats.live.load(Ordering::SeqCst), 0);
@@ -2594,12 +2599,18 @@ mod tests {
         /// keys), mirroring the real table.
         async fn store_lease(&self, params: &[SqlValue]) -> Result<()> {
             let (id, ttl, expiry, blob) = match params {
-                [SqlValue::Int(ttl), SqlValue::Int(expiry), SqlValue::Bytes(blob), SqlValue::Int(id)] => {
-                    (*id, *ttl, *expiry, blob)
-                }
-                [SqlValue::Int(id), SqlValue::Int(ttl), SqlValue::Int(expiry), SqlValue::Bytes(blob)] => {
-                    (*id, *ttl, *expiry, blob)
-                }
+                [
+                    SqlValue::Int(ttl),
+                    SqlValue::Int(expiry),
+                    SqlValue::Bytes(blob),
+                    SqlValue::Int(id),
+                ] => (*id, *ttl, *expiry, blob),
+                [
+                    SqlValue::Int(id),
+                    SqlValue::Int(ttl),
+                    SqlValue::Int(expiry),
+                    SqlValue::Bytes(blob),
+                ] => (*id, *ttl, *expiry, blob),
                 _ => return Err(Error::Backend("bad lease params".into())),
             };
             let expires_at_ms = u64::try_from(expiry)

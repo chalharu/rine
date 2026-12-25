@@ -3129,6 +3129,31 @@ mod eval_tests {
         assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
     }
 
+    /// Transaction traffic never takes the fast lane, even solo and armed:
+    /// the apiserver (Txn-centered) path keeps its build plus group commit
+    /// exactly as before.
+    #[tokio::test]
+    async fn txn_never_takes_fast_lane() {
+        use crate::etcdserverpb::{RequestOp, TxnRequest, request_op::Request};
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let req = TxnRequest {
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"t1", b"v"))),
+            }],
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Txn(req, tx)], guard).await;
+        let resp = rx.await.unwrap().unwrap();
+        assert_eq!(resp.responses.len(), 1);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.delete_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
     /// A post-commit lease outage answers the same on both paths: the
     /// write stays published, the client sees `Internal` either way.
     #[tokio::test]
