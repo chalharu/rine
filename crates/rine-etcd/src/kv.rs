@@ -997,11 +997,13 @@ impl KvService {
     /// sequentially and commit in one backend unit, while a solo write takes
     /// the exact previous path.
     ///
-    /// The drained group runs detached from this RPC's lifetime: a client
-    /// timeout cancels only the wait below, never the group — cancelling
-    /// the leader mid-group would otherwise drop every queued job (including
-    /// unrelated joiners) with `Internal` instead of answering them. The
-    /// lock still serializes groups exactly as before.
+    /// Everything past the lock runs detached from this RPC's lifetime: a
+    /// client timeout cancels only the wait below, never the group. The
+    /// detached task lingers, drains, and runs the group promptly, so a
+    /// leader cancelled mid-linger neither strands its jobs in the queue
+    /// (to be completed later by an unrelated write under changed state)
+    /// nor drops drained joiners with `Internal`. The lock still serializes
+    /// groups exactly as before.
     async fn submit(&self, job: PendingRpc) {
         {
             let mut queue = self.pending.lock().await;
@@ -1013,23 +1015,21 @@ impl KvService {
             // there is nothing to lead.
             return;
         }
-        // Adaptive linger: on slow backends the leader holds the lock a
-        // moment so late joiners land in this group instead of starting
-        // their own unit. Fast backends compute ZERO here and skip it.
-        // The sleep runs before the drain: aborting mid-linger leaves every
-        // job queued for the next leader instead of dropping drained ones.
-        let linger = self.linger_delay();
-        if !linger.is_zero() {
-            tokio::time::sleep(linger).await;
-        }
-        let jobs: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
-        if jobs.is_empty() {
-            // Drained by a rival between the peek and the drain.
-            return;
-        }
-        tracing::debug!(size = jobs.len(), "building write group");
         let this = self.clone();
         let handle = tokio::spawn(async move {
+            // Adaptive linger: on slow backends the leader holds the lock a
+            // moment so late joiners land in this group instead of starting
+            // their own unit. Fast backends compute ZERO here and skip it.
+            let linger = this.linger_delay();
+            if !linger.is_zero() {
+                tokio::time::sleep(linger).await;
+            }
+            let jobs: Vec<PendingRpc> = this.pending.lock().await.drain(..).collect();
+            if jobs.is_empty() {
+                // Drained by a rival between the peek and the drain.
+                return;
+            }
+            tracing::debug!(size = jobs.len(), "building write group");
             this.run_group(jobs, guard).await;
         });
         // Detached on our own cancellation; a panicking group is loud here
@@ -1951,6 +1951,114 @@ mod eval_tests {
         assert!(pre[&Bytes::from("del")].is_none());
     }
 
+    /// Commit gate for cancellation tests: blocks `commit`/`commit_batch`
+    /// until released, so a group can be held mid-flight deterministically.
+    struct GateBackend {
+        inner: MemoryBackend,
+        entered: std::sync::atomic::AtomicBool,
+        released: std::sync::atomic::AtomicBool,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl Backend for GateBackend {
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn commit(
+            &self,
+            reads: ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.entered.store(true, Ordering::SeqCst);
+            if !self.released.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.commit(reads, events).await
+        }
+        async fn commit_batch(
+            &self,
+            batches: Vec<(ReadSet, Vec<Event>)>,
+        ) -> Vec<crate::error::Result<Revision>> {
+            self.entered.store(true, Ordering::SeqCst);
+            if !self.released.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            self.inner.commit_batch(batches).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        async fn storage_stats(&self) -> crate::error::Result<crate::backend::StorageStats> {
+            self.inner.storage_stats().await
+        }
+        fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.validate_key(key)
+        }
+        async fn events(
+            &self,
+            from: Revision,
+            to: Revision,
+        ) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
     /// A stale prefetch is only a hint: the build records the stale
     /// observation, and the commit revalidates it into a conflict instead
     /// of committing over the rival write.
@@ -1985,116 +2093,11 @@ mod eval_tests {
     /// answered instead of dropped with `Internal`.
     #[tokio::test]
     async fn cancelled_leader_does_not_drop_queued_joiners() {
-        use std::{sync::atomic::AtomicBool, time::Duration};
-        struct GateBackend {
-            inner: MemoryBackend,
-            entered: AtomicBool,
-            released: AtomicBool,
-            release: tokio::sync::Notify,
-        }
-        #[async_trait::async_trait]
-        impl Backend for GateBackend {
-            async fn current_revision(&self) -> Revision {
-                self.inner.current_revision().await
-            }
-            async fn initialize(&self) -> crate::error::Result<()> {
-                self.inner.initialize().await
-            }
-            async fn list(
-                &self,
-                prefix: &[u8],
-                range_end: Option<&[u8]>,
-                opts: ListOptions,
-            ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
-                self.inner.list(prefix, range_end, opts).await
-            }
-            async fn commit(
-                &self,
-                reads: ReadSet,
-                events: Vec<Event>,
-            ) -> crate::error::Result<Revision> {
-                self.entered.store(true, Ordering::SeqCst);
-                if !self.released.load(Ordering::SeqCst) {
-                    self.release.notified().await;
-                }
-                self.inner.commit(reads, events).await
-            }
-            async fn commit_batch(
-                &self,
-                batches: Vec<(ReadSet, Vec<Event>)>,
-            ) -> Vec<crate::error::Result<Revision>> {
-                self.entered.store(true, Ordering::SeqCst);
-                if !self.released.load(Ordering::SeqCst) {
-                    self.release.notified().await;
-                }
-                self.inner.commit_batch(batches).await
-            }
-            async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
-                self.inner.compact(rev).await
-            }
-            async fn db_size(&self) -> i64 {
-                self.inner.db_size().await
-            }
-            async fn storage_stats(&self) -> crate::error::Result<crate::backend::StorageStats> {
-                self.inner.storage_stats().await
-            }
-            fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
-                self.inner.validate_key(key)
-            }
-            async fn events(
-                &self,
-                from: Revision,
-                to: Revision,
-            ) -> crate::error::Result<Vec<Event>> {
-                self.inner.events(from, to).await
-            }
-            fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
-                self.inner.subscribe()
-            }
-            async fn lease_grant(
-                &self,
-                ttl: i64,
-                requested: LeaseId,
-                now_ms: u64,
-            ) -> crate::error::Result<LeaseId> {
-                self.inner.lease_grant(ttl, requested, now_ms).await
-            }
-            async fn lease_lookup(
-                &self,
-                id: LeaseId,
-            ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
-                self.inner.lease_lookup(id).await
-            }
-            async fn lease_keepalive(
-                &self,
-                id: LeaseId,
-                now_ms: u64,
-            ) -> crate::error::Result<Option<i64>> {
-                self.inner.lease_keepalive(id, now_ms).await
-            }
-            async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
-                self.inner.lease_attach(id, key).await
-            }
-            async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
-                self.inner.lease_detach(id, key).await
-            }
-            async fn lease_take_expired(
-                &self,
-                now_ms: u64,
-            ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
-                self.inner.lease_take_expired(now_ms).await
-            }
-            async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
-                self.inner.lease_revoke(id).await
-            }
-            async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
-                self.inner.lease_ids().await
-            }
-        }
+        use std::time::Duration;
         let gate = Arc::new(GateBackend {
             inner: MemoryBackend::new(),
-            entered: AtomicBool::new(false),
-            released: AtomicBool::new(false),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
         });
         let mut svc = service().await;
@@ -2220,6 +2223,68 @@ mod eval_tests {
         let rr = range_resp(resp);
         assert_eq!(rr.count, 1);
         assert!(rr.kvs.is_empty(), "count_only leaked rows");
+    }
+
+    /// A leader cancelled mid-linger neither strands its job nor leaves it
+    /// for a later write: the detached group drains and runs it promptly,
+    /// exactly once.
+    #[tokio::test]
+    async fn cancelled_leader_during_linger_executes_promptly() {
+        use std::time::Duration;
+        let gate = Arc::new(GateBackend {
+            inner: MemoryBackend::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut svc = service().await;
+        svc.backend = gate.clone();
+        // Slow backend: the leader lingers 25ms, so the abort below lands
+        // mid-linger, before any drain.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        let svc = Arc::new(svc);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let leader = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Put(put_req(b"la", b"v"), tx))
+                    .await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        leader.abort();
+        drop(rx);
+        // No further submit happens from here: the detached group must
+        // still drain and run the job on its own.
+        gate.released.store(true, Ordering::SeqCst);
+        gate.release.notify_waiters();
+        let mut found = None;
+        for _ in 0..200 {
+            let (_, rows, _) = svc
+                .backend
+                .list(b"la", None, ListOptions::default())
+                .await
+                .unwrap();
+            if let Some(kv) = rows.into_iter().next() {
+                found = Some(kv);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let kv = found.expect("cancelled job executes without follow-up writes");
+        assert_eq!(kv.value, Bytes::from("v"));
+        // A subsequent unrelated write executes alone: the cancelled job
+        // was consumed, not left pending to complete later.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        svc.submit(PendingRpc::Put(put_req(b"lb", b"v"), tx))
+            .await;
+        rx.await.unwrap().unwrap();
+        let (_, rows, _) = svc
+            .backend
+            .list(b"la", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.into_iter().next().unwrap().version, 1);
     }
 
     #[tokio::test]
