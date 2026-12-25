@@ -198,6 +198,184 @@ func (f *perfFixture) txnWidePhase() {
 	})
 }
 
+// Overwrite an existing key: the solo-put shape (fetch predecessor, link
+// onto it) rather than the fresh-create shape the Put phase measures.
+// Split out to keep the phase methods' nesting within the project's
+// cognitive-complexity budget.
+func (f *perfFixture) overwriteOp(rpc context.Context, key string) error {
+	_, err := f.c.Put(rpc, key, f.value)
+	return err
+}
+
+// Sequential (1 worker) and parallel (8 workers) overwrites of existing
+// keys: the solo put fast path serves these in one commit unit each.
+func (f *perfFixture) overwritePhase(name string, workers, nkeys int) {
+	f.t.Helper()
+	f.t.Run(name, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		keys := make([]string, nkeys)
+		for i := range keys {
+			keys[i] = f.p + name + "/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p50, p95, p99, rate, err := measure(ctx, workers, keys, f.overwriteOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d overwrites (%d workers): %.1f ops/s, p50=%v p95=%v p99=%v",
+			nkeys, workers, rate, p50, p95, p99)
+		perfResult(t, name, float64(nkeys), rate, p50, p95, p99)
+	})
+}
+
+// One sequential DeleteRange over an existing key.
+func (f *perfFixture) deleteSeqOp(rpc context.Context, key string) error {
+	resp, err := f.c.Delete(rpc, key)
+	if err != nil {
+		return err
+	}
+	if resp.Deleted != 1 {
+		return fmt.Errorf("delete of existing key %q removed %d", key, resp.Deleted)
+	}
+	return nil
+}
+
+// Sequential deletes of pre-created keys: the solo delete fast path
+// serves each in one commit unit.
+func (f *perfFixture) deleteSeqPhase() {
+	f.t.Helper()
+	f.t.Run("DeleteSeq", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const delkeys = 200
+		keys := make([]string, delkeys)
+		for i := range keys {
+			keys[i] = f.p + "d/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.deleteSeqOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d sequential deletes: %.1f ops/s, p50=%v p95=%v p99=%v",
+			delkeys, rate, p50, p95, p99)
+		perfResult(t, "DeleteSeq", float64(delkeys), rate, p50, p95, p99)
+	})
+}
+
+// One apiserver-style CAS delete: Get then version-guarded DeleteRange in
+// a Txn (3 RPCs), the shape apiserver deletions take.
+func (f *perfFixture) deleteCASOp(rpc context.Context, key string) error {
+	g, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(g.Kvs) != 1 {
+		return fmt.Errorf("delete-cas setup: %q has %d kvs", key, len(g.Kvs))
+	}
+	txn, err := f.c.Txn(rpc).If(
+		clientv3.Compare(clientv3.Version(key), "=", g.Kvs[0].Version),
+	).Then(
+		clientv3.OpDelete(key),
+	).Commit()
+	if err != nil {
+		return err
+	}
+	if !txn.Succeeded {
+		return fmt.Errorf("delete-cas on key %q did not succeed", key)
+	}
+	return nil
+}
+
+// Sequential version-guarded CAS deletes over pre-created keys.
+func (f *perfFixture) deleteCASPhase() {
+	f.t.Helper()
+	f.t.Run("DeleteCAS", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const delkeys = 200
+		keys := make([]string, delkeys)
+		for i := range keys {
+			keys[i] = f.p + "c/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.deleteCASOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d sequential CAS deletes: %.1f ops/s, p50=%v p95=%v p99=%v",
+			delkeys, rate, p50, p95, p99)
+		perfResult(t, "DeleteCAS", float64(delkeys), rate, p50, p95, p99)
+	})
+}
+
+// Grow one key to `versions` revisions, then hammer it sequentially:
+// solo latency must not grow with history (point lookups only), while a
+// history-sized GROUP BY snapshot would.
+func (f *perfFixture) growHistory(ctx context.Context, t *testing.T, key string, versions int) {
+	t.Helper()
+	for i := range versions {
+		if _, err := f.c.Put(ctx, key, strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Repeated overwrites of a history-grown key (1 worker): the solo put
+// fast path must not slow down as the event log grows.
+func (f *perfFixture) grownOverwritePhase() {
+	f.t.Helper()
+	f.t.Run("GrownOverwrite", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		const grownops = 200
+		key := f.p + "grown/put"
+		f.growHistory(ctx, t, key, 2000)
+		keys := make([]string, grownops)
+		for i := range keys {
+			keys[i] = key
+		}
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.overwriteOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d overwrites on 2000-version history: %.1f ops/s, p50=%v p95=%v p99=%v",
+			grownops, rate, p50, p95, p99)
+		perfResult(t, "GrownOverwrite", float64(grownops), rate, p50, p95, p99)
+	})
+}
+
+// Delete-plus-recreate cycles (2 RPCs/op, stated) on a history-grown key:
+// each delete runs against thousands of prior versions.
+func (f *perfFixture) grownDeleteOp(rpc context.Context, key string) error {
+	if _, err := f.c.Delete(rpc, key); err != nil {
+		return err
+	}
+	_, err := f.c.Put(rpc, key, f.value)
+	return err
+}
+
+// Repeated delete cycles on a history-grown key (1 worker): the solo
+// delete fast path must not slow down as the event log grows.
+func (f *perfFixture) grownDeletePhase() {
+	f.t.Helper()
+	f.t.Run("GrownDelete", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		const grownops = 100
+		key := f.p + "grown/del"
+		f.growHistory(ctx, t, key, 2000)
+		keys := make([]string, grownops)
+		for i := range keys {
+			keys[i] = key
+		}
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.grownDeleteOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d delete cycles on 2000-version history: %.1f ops/s, p50=%v p95=%v p99=%v",
+			grownops, rate, p50, p95, p99)
+		perfResult(t, "GrownDelete", float64(grownops), rate, p50, p95, p99)
+	})
+}
+
 // One apiserver-style CAS: Get then conditional Put on ModRevision
 // (2 RPCs on a 2-byte value). Split out of casRun to keep that method's
 // nesting within the project's cognitive-complexity budget.
@@ -567,6 +745,12 @@ func TestPerformance(t *testing.T) {
 		}
 		f.txnPhase()
 		f.txnWidePhase()
+		f.overwritePhase("Overwrite1", 1, 200)
+		f.overwritePhase("Overwrite8", 8, 1000)
+		f.deleteSeqPhase()
+		f.deleteCASPhase()
+		f.grownOverwritePhase()
+		f.grownDeletePhase()
 		f.casRun("CAS", 1, 200)
 		f.casRun("CASParallel", 8, 200)
 		f.getPhase()
