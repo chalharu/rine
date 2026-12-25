@@ -17,7 +17,7 @@ use rine_etcd::{
 };
 use rine_store_conformance::{
     crud, history_compact_events, kv_create, kv_get, kv_update, point_count_only_reports_row,
-    solo_delete_parity,
+    solo_delete_parity, unary_one_parity,
 };
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
@@ -259,6 +259,25 @@ async fn live_commit_del_fast_path() {
     let state = backend.lease_lookup(lease).await.unwrap().unwrap();
     assert!(state.keys.contains(&lk.to_vec()));
     backend.lease_detach(lease, &lk).await.unwrap();
+}
+
+/// Unary `put_one`/`delete_one` parity on live XE: passes through the
+/// composed default today; the one-unit override must preserve every
+/// assertion.
+#[tokio::test]
+async fn live_unary_one_parity() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_leases", vec![]).await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    let ns = format!("live-one-p{}-{}", std::process::id(), run_nanos());
+    unary_one_parity(&backend, &ns).await;
 }
 
 /// Reads must stay correct across DROP + CREATE of the table on one connection.

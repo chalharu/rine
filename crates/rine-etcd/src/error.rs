@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::backend::LeaseId;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("revision compacted: requested {requested}, compacted {compacted}")]
@@ -29,6 +31,14 @@ pub enum Error {
     /// Oracle. Both are rejected explicitly at the backend boundary instead.
     #[error("invalid key: {0}")]
     InvalidKey(String),
+    /// Single-key write named an unknown lease. Maps to
+    /// `FailedPrecondition`, like the KV layer's lease check.
+    #[error("requested lease not found: {0}")]
+    LeaseNotFound(LeaseId),
+    /// Single-key write with an unusable argument combination (e.g.
+    /// `ignore_value` on a missing key). Maps to `InvalidArgument`.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -44,6 +54,10 @@ pub fn status_err(e: Error) -> tonic::Status {
             tonic::Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
         }
         Error::Conflict => tonic::Status::aborted("storage revision changed during transaction"),
+        Error::LeaseNotFound(_) => {
+            tonic::Status::failed_precondition("etcdserver: requested lease not found")
+        }
+        Error::InvalidArgument(s) => tonic::Status::invalid_argument(s),
         Error::Backend(s) => tonic::Status::internal(s.to_string()),
         Error::InvalidKey(s) => tonic::Status::invalid_argument(s),
         Error::TableMissing(s) | Error::AlreadyExists(s) | Error::LockContention(s) => {
@@ -85,6 +99,14 @@ mod status_tests {
         );
         assert_eq!(
             status_err(Error::InvalidKey("k".into())).code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            status_err(Error::LeaseNotFound(7)).code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            status_err(Error::InvalidArgument("bad".into())).code(),
             tonic::Code::InvalidArgument
         );
     }

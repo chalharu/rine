@@ -235,6 +235,90 @@ pub async fn solo_delete_parity<B: Backend>(b: &B, ns: &str) {
     b.lease_detach(lease, &lk).await.unwrap();
 }
 
+/// Unary fast-lane parity: `put_one`/`delete_one` behave identically
+/// whether the backend folds them into one commit unit or composes them
+/// from fetch-then-commit. Covers overwrites, absent-key deletes, leases,
+/// `prev_kv` requests, and the ignore flags (including their missing-key
+/// and unknown-lease errors).
+pub async fn unary_one_parity<B: Backend>(b: &B, ns: &str) {
+    use rine_etcd::backend::PutOneRequest;
+
+    let one = |key: Bytes, value: Bytes, lease: LeaseId, want_prev_kv: bool| PutOneRequest {
+        key,
+        value,
+        lease,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv,
+    };
+    // Fresh put: no predecessor to return.
+    let k = key(ns, "one");
+    let r1 = b.put_one(one(k.clone(), val("v1"), 0, true)).await.unwrap();
+    assert!(r1.prev_kv.is_none());
+    // Overwrite with prev_kv: version bumps, create stays.
+    let r2 = b.put_one(one(k.clone(), val("v2"), 0, true)).await.unwrap();
+    assert!(r2.revision > r1.revision);
+    let prev = r2.prev_kv.unwrap();
+    assert_eq!(prev.value, val("v1"));
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!((kv.version, kv.create_revision), (2, r1.revision));
+    // Unknown lease fails before anything is stored.
+    let err = b
+        .put_one(one(key(ns, "leased"), val("v"), 999_999, false))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseNotFound(999_999)));
+    assert!(kv_get(b, &key(ns, "leased"), 0).await.unwrap().1.is_none());
+    // Ignore flags resolve from the predecessor ...
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let lease = b.lease_grant(60, 0, now_ms).await.unwrap();
+    let kr = key(ns, "keep");
+    b.put_one(one(kr.clone(), val("orig"), lease, false))
+        .await
+        .unwrap();
+    let kept = b
+        .put_one(PutOneRequest {
+            ignore_value: true,
+            ignore_lease: true,
+            ..one(kr.clone(), val("other"), 0, false)
+        })
+        .await
+        .unwrap();
+    let (_, kv) = kv_get(b, &kr, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!(kv.value, val("orig"));
+    assert_eq!(kv.lease, lease);
+    assert_eq!(kv.mod_revision, kept.revision);
+    // ... but on a missing key they are invalid (nothing to keep).
+    let err = b
+        .put_one(PutOneRequest {
+            ignore_value: true,
+            ..one(key(ns, "missing"), val("v"), 0, false)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)));
+    // Delete with prev_kv, then an absent-key no-op.
+    let d1 = b.delete_one(k.clone(), true).await.unwrap();
+    assert!(d1.deleted);
+    assert_eq!(d1.prev_kv.unwrap().value, val("v2"));
+    assert!(kv_get(b, &k, 0).await.unwrap().1.is_none());
+    let cur = b.current_revision().await;
+    let d2 = b.delete_one(k.clone(), true).await.unwrap();
+    assert!(!d2.deleted);
+    assert!(d2.prev_kv.is_none());
+    assert_eq!(d2.revision, cur);
+    // Deleting the leased key detaches it.
+    let dk = b.delete_one(kr.clone(), false).await.unwrap();
+    assert!(dk.deleted);
+    let state = b.lease_lookup(lease).await.unwrap().unwrap();
+    assert!(!state.keys.contains(&kr.to_vec()));
+}
+
 /// Committed events reach subscribers.
 pub async fn watch_stream<B: Backend>(b: &B, ns: &str) {
     let mut rx = b.subscribe();

@@ -8,7 +8,7 @@ use rine_etcd::backend::{Backend, ListOptions};
 use rine_store_conformance::{
     commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud,
     history_compact_events, kv_create, kv_delete, kv_get, kv_update, point_count_only_reports_row,
-    solo_delete_parity, watch_stream,
+    solo_delete_parity, unary_one_parity, unary_one_watcher_parity, watch_stream,
 };
 use rine_store_executor::SqlExecutor;
 use rine_store_sqlite::{SqliteBackend, SqliteDb};
@@ -55,6 +55,11 @@ async fn conformance_point_count_only_reports_row() {
 #[tokio::test]
 async fn conformance_solo_delete_parity() {
     solo_delete_parity(&backend().await, "t").await;
+}
+
+#[tokio::test]
+async fn conformance_unary_one_parity() {
+    unary_one_parity(&backend().await, "t").await;
 }
 
 #[tokio::test]
