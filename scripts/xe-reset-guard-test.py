@@ -5,23 +5,27 @@ Proves three behaviors against a real database (all SQL below is fixed
 and literal — table names are constants, never formatted):
 
 1. A TRUNCATE blocked by a rival lock (ORA-00054, not ORA-00942) makes
-   xe-reset.py exit nonzero instead of silently benchmarking stale data.
-2. Missing tables (first run) exit zero with an explicit note.
+   xe-reset exit nonzero instead of silently benchmarking stale data.
+2. Missing tables (first run) exit zero with an explicit note per table.
 3. A normal reset exits zero with a zero-row read-back per table.
 
-Leaves no tables behind: everything created here is dropped in a
-finally block, so the benchmark server that runs afterwards recreates
-the real schema. Usage: RINE_ORACLE_USER/PASSWORD/CONNECT set (the CI
-job environment), then `python3 scripts/xe-reset-guard-test.py`.
+xe_reset is imported in-process (not spawned) so `coverage run` measures
+both this file and xe-reset.py for the Sonar Python coverage report;
+exit codes are xe_reset.main() return values, stdout is captured. Leaves
+no tables behind: everything created here is dropped in a finally block,
+so the benchmark server that runs afterwards recreates the real schema.
+Usage: RINE_ORACLE_USER/PASSWORD/CONNECT set (the CI job environment),
+then `coverage run scripts/xe-reset-guard-test.py`.
 """
 
+import contextlib
+import importlib.util
+import io
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 TABLES = ("rine", "rine_meta", "rine_leases")
-
 
 # All SQL in this file is fixed and literal (constants, never formatted),
 # so no input can reach the database except the connection credentials.
@@ -36,15 +40,11 @@ LOCK_RINE = "LOCK TABLE rine IN EXCLUSIVE MODE"
 RESET_PY = str(Path(__file__).with_name("xe-reset.py"))
 
 
-def run_reset():
-    proc = subprocess.run(
-        [sys.executable, RESET_PY],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    return proc.returncode, proc.stdout + proc.stderr
+def load_reset():
+    spec = importlib.util.spec_from_file_location("xe_reset", RESET_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main() -> int:
@@ -55,7 +55,14 @@ def main() -> int:
     dsn = os.environ["RINE_ORACLE_CONNECT"]
     conn = oracledb.connect(user=user, password=password, dsn=dsn)
     cur = conn.cursor()
+    reset = load_reset()
     failures = []
+
+    def run_reset():
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = reset.main()
+        return code, buf.getvalue()
 
     def check(name, cond, detail=""):
         print(f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True)
@@ -72,7 +79,7 @@ def main() -> int:
     try:
         drop_all()
 
-        # 1. Rival lock: TRUNCATE must fail with ORA-00054 and the script
+        # 1. Rival lock: TRUNCATE must fail with ORA-00054 and the reset
         # must exit nonzero (tolerating only ORA-00942 is the whole point).
         cur.execute(CREATE_RINE)
         cur.execute(LOCK_RINE)

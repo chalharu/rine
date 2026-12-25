@@ -102,6 +102,17 @@ jobs:
           done
           echo "Oracle XE did not open port 1521 in time"
           exit 1
+      - name: install oracle test deps (pinned, binary-only)
+        run: pip install --quiet --only-binary ":all:" oracledb==26.2.0 coverage==7.18.0
+      - name: xe-reset guard (negative + positive, XE, measured)
+        env:
+          RINE_ORACLE_USER: rine
+          RINE_ORACLE_PASSWORD: RinePass123_
+          RINE_ORACLE_CONNECT: 127.0.0.1:1521/XEPDB1
+        run: |
+          coverage run scripts/xe-reset-guard-test.py
+          mkdir -p coverage
+          coverage xml -o coverage/coverage-xe.xml
       - *install-llvm-cov
       - name: full workspace tests against live XE
         run: |
@@ -115,6 +126,12 @@ jobs:
         with:
           name: coverage-oracle
           path: coverage/lcov-oracle.info
+          if-no-files-found: error
+      - name: upload python coverage
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage-py-xe
+          path: coverage/coverage-xe.xml
           if-no-files-found: error
   sqlite-e2e:
     name: official client e2e (SQLite and upstream etcd)
@@ -448,8 +465,6 @@ jobs:
       # label); the gate summary records the reason each time.
       - name: install oracledb (perf oracle reset only)
         run: pip install --quiet --only-binary ":all:" oracledb==26.2.0
-      - name: xe-reset guard (negative + positive, XE)
-        run: python3 scripts/xe-reset-guard-test.py
       - name: compare on SQLite
         env:
           BACKEND: sqlite
