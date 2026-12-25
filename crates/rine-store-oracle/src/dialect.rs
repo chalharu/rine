@@ -173,6 +173,7 @@ mod tests {
             OracleDialect::set_deleted_by_id_sql(),
         ]) {
             assert!(sql.contains(":1"), "{sql}");
+            assert!(!sql.contains('?'), "{sql}");
         }
         // Point count_only still fetches the row (the caller records the
         // point observation from it, then drops the rows); range

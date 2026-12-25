@@ -11,7 +11,7 @@
 
 use bytes::Bytes;
 use rine_etcd::{
-    backend::{Backend, Event, KeyValue, LeaseId, ListOptions, ReadSet, Revision},
+    backend::{Backend, Event, KeyValue, LeaseId, ListOptions, PutOneRequest, ReadSet, Revision},
     error::{Error, Result},
 };
 
@@ -240,17 +240,18 @@ pub async fn solo_delete_parity<B: Backend>(b: &B, ns: &str) {
 /// from fetch-then-commit. Covers overwrites, absent-key deletes, leases,
 /// `prev_kv` requests, and the ignore flags (including their missing-key
 /// and unknown-lease errors).
-pub async fn unary_one_parity<B: Backend>(b: &B, ns: &str) {
-    use rine_etcd::backend::PutOneRequest;
-
-    let one = |key: Bytes, value: Bytes, lease: LeaseId, want_prev_kv: bool| PutOneRequest {
+fn one(key: Bytes, value: Bytes, lease: LeaseId, want_prev_kv: bool) -> PutOneRequest {
+    PutOneRequest {
         key,
         value,
         lease,
         ignore_value: false,
         ignore_lease: false,
         want_prev_kv,
-    };
+    }
+}
+
+pub async fn unary_one_parity<B: Backend>(b: &B, ns: &str) {
     // Fresh put: no predecessor to return.
     let k = key(ns, "one");
     let r1 = b.put_one(one(k.clone(), val("v1"), 0, true)).await.unwrap();
@@ -293,6 +294,10 @@ pub async fn unary_one_parity<B: Backend>(b: &B, ns: &str) {
     assert_eq!(kv.value, val("orig"));
     assert_eq!(kv.lease, lease);
     assert_eq!(kv.mod_revision, kept.revision);
+    // Lease attach is effective, not just accepted: the lease row holds
+    // the key afterwards.
+    let attached = b.lease_lookup(lease).await.unwrap().unwrap();
+    assert!(attached.keys.contains(&kr.to_vec()));
     // ... but on a missing key they are invalid (nothing to keep).
     let err = b
         .put_one(PutOneRequest {
@@ -317,6 +322,51 @@ pub async fn unary_one_parity<B: Backend>(b: &B, ns: &str) {
     assert!(dk.deleted);
     let state = b.lease_lookup(lease).await.unwrap().unwrap();
     assert!(!state.keys.contains(&kr.to_vec()));
+    // Key validation is enforced on the fast lane exactly like the commit
+    // entry: overlong and non-UTF-8 keys are refused before any write.
+    let long = Bytes::from(vec![b'k'; 631]);
+    let bad = Bytes::from(vec![0xff, 0xfe]);
+    for key in [long, bad] {
+        let err = b
+            .put_one(one(key.clone(), val("v"), 0, false))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+        let err = b.delete_one(key, false).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    }
+}
+
+/// Watchers observe `put_one`/`delete_one` writes with their in-unit
+/// predecessors, on both the composed default and the one-unit override.
+pub async fn unary_one_watcher_parity<B: Backend>(b: &B, ns: &str) {
+    let k = key(ns, "watch-one");
+    let mut sub = b.subscribe();
+    let r1 = b.put_one(one(k.clone(), val("a"), 0, true)).await.unwrap();
+    assert!(r1.prev_kv.is_none());
+    let r2 = b.put_one(one(k.clone(), val("b"), 0, true)).await.unwrap();
+    let r3 = b.delete_one(k.clone(), true).await.unwrap();
+    assert!(r3.deleted);
+    for (want_rev, want_prev, want_deleted) in [
+        (r1.revision, false, false),
+        (r2.revision, true, false),
+        (r3.revision, true, true),
+    ] {
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(10), sub.recv())
+            .await
+            .expect("watch event arrives")
+            .unwrap();
+        let ev = batch.iter().find(|e| e.key == k).expect("key event");
+        assert_eq!(ev.revision, want_rev);
+        assert_eq!(ev.prev_kv.is_some(), want_prev);
+        assert_eq!(ev.deleted, want_deleted);
+    }
+    assert_eq!(r2.prev_kv.unwrap().value, val("a"));
+    assert_eq!(
+        r3.prev_kv.unwrap().value,
+        val("b"),
+        "tombstone carries the overwritten value"
+    );
 }
 
 /// Committed events reach subscribers.

@@ -63,6 +63,54 @@ async fn conformance_unary_one_parity() {
 }
 
 #[tokio::test]
+async fn conformance_unary_one_watcher_parity() {
+    unary_one_watcher_parity(&backend().await, "t").await;
+}
+
+/// `put_one`/`delete_one` advance the stats counters exactly like commits:
+/// history on every write, live only for created or removed keys.
+#[tokio::test]
+async fn sqlite_unary_one_advances_stats() {
+    use rine_etcd::backend::PutOneRequest;
+    let db = SqliteDb::open_in_memory().unwrap();
+    let backend = SqliteBackend::new(std::sync::Arc::new(db));
+    backend.initialize().await.unwrap();
+    let put = |key: &[u8], value: &[u8]| PutOneRequest {
+        key: Bytes::from(key.to_vec()),
+        value: Bytes::from(value.to_vec()),
+        lease: 0,
+        ignore_value: false,
+        ignore_lease: false,
+        want_prev_kv: false,
+    };
+    let stats = || async {
+        let s = backend.storage_stats().await.unwrap();
+        (s.history_rows, s.live_keys)
+    };
+    backend.put_one(put(b"sk", b"v")).await.unwrap();
+    assert_eq!(stats().await, (1, 1));
+    backend.put_one(put(b"sk", b"v2")).await.unwrap();
+    assert_eq!(stats().await, (2, 1));
+    assert!(
+        backend
+            .delete_one(Bytes::from("sk"), false)
+            .await
+            .unwrap()
+            .deleted
+    );
+    assert_eq!(stats().await, (3, 0));
+    // An absent-key no-op stores nothing: counters stand still.
+    assert!(
+        !backend
+            .delete_one(Bytes::from("nope"), false)
+            .await
+            .unwrap()
+            .deleted
+    );
+    assert_eq!(stats().await, (3, 0));
+}
+
+#[tokio::test]
 async fn sqlite_db_size_tracks_file_growth() {
     // Page accounting must hold at least the bytes just stored.
     let b = backend().await;

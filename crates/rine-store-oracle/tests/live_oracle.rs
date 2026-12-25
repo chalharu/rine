@@ -17,7 +17,7 @@ use rine_etcd::{
 };
 use rine_store_conformance::{
     crud, history_compact_events, kv_create, kv_get, kv_update, point_count_only_reports_row,
-    solo_delete_parity, unary_one_parity,
+    solo_delete_parity, unary_one_parity, unary_one_watcher_parity,
 };
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
@@ -261,9 +261,9 @@ async fn live_commit_del_fast_path() {
     backend.lease_detach(lease, &lk).await.unwrap();
 }
 
-/// Unary `put_one`/`delete_one` parity on live XE: passes through the
-/// composed default today; the one-unit override must preserve every
-/// assertion.
+/// Unary `put_one`/`delete_one` parity on live XE: exercises the one-unit
+/// override directly, so every assertion must hold on that path (the KV
+/// layer keeps Oracle unary writes on the existing solo route instead).
 #[tokio::test]
 async fn live_unary_one_parity() {
     if !live_enabled() {
@@ -278,6 +278,7 @@ async fn live_unary_one_parity() {
     backend.initialize().await.expect("ensure_schema");
     let ns = format!("live-one-p{}-{}", std::process::id(), run_nanos());
     unary_one_parity(&backend, &ns).await;
+    unary_one_watcher_parity(&backend, &format!("{ns}-w")).await;
 }
 
 /// Reads must stay correct across DROP + CREATE of the table on one connection.
