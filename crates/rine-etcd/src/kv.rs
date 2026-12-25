@@ -1334,12 +1334,19 @@ impl KvService {
     }
 
     /// Build one queued RPC and append it. True when the group is full.
+    /// A job cancelled before its build — while guard-waiting, or while an
+    /// earlier build ran (joiner re-drain) — is skipped here instead of
+    /// being built on state it must not observe. Both the initial drain
+    /// and the joiner re-drain funnel through this choke point.
     async fn build_next(
         &self,
         job: PendingRpc,
         staged: &[Event],
         pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Option<BuiltJob> {
+        if job.responder_closed() {
+            return None;
+        }
         self.build_job(job, staged, pre).await
     }
 
@@ -1513,7 +1520,9 @@ impl KvService {
     /// Failure-branch retry for a conflicted group transaction: the group
     /// already committed, so the backend now shows the new state — rebuild
     /// the failure branch against it with no overlay and commit it solo,
-    /// exactly like the pre-grouping path.
+    /// exactly like the pre-grouping path. A job cancelled while its group
+    /// committed never reaches the retry: rebuilding it would commit the
+    /// failure branch on post-cancel state.
     async fn retry_txn(&self, job: BuiltJob) {
         let (req, respond) = match job {
             BuiltJob::Txn { req, respond, .. } => (req, respond),
@@ -1522,6 +1531,9 @@ impl KvService {
                 return;
             }
         };
+        if respond.is_closed() {
+            return;
+        }
         let mut retry = self.batch().await;
         let mut responses = Vec::with_capacity(req.failure.len());
         for op in &req.failure {
@@ -2093,12 +2105,15 @@ mod eval_tests {
     /// Commit gate for cancellation tests: blocks `commit`/`commit_batch`
     /// until released, so a group can be held mid-flight deterministically.
     /// Counts `list` calls so prefetch-round tests can prove reuse.
+    /// Optionally also blocks backend `list` calls (the build-window
+    /// prefetch) on the same release, so a group can be held mid-build.
     struct GateBackend {
         inner: MemoryBackend,
         entered: std::sync::atomic::AtomicBool,
         released: std::sync::atomic::AtomicBool,
         release: tokio::sync::Notify,
         lists: std::sync::atomic::AtomicUsize,
+        block_lists: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
     impl Backend for GateBackend {
@@ -2115,6 +2130,9 @@ mod eval_tests {
             opts: ListOptions,
         ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
             self.lists.fetch_add(1, Ordering::SeqCst);
+            while self.block_lists.load(Ordering::SeqCst) && !self.released.load(Ordering::SeqCst) {
+                self.release.notified().await;
+            }
             self.inner.list(prefix, range_end, opts).await
         }
         async fn commit(
@@ -2532,6 +2550,7 @@ mod eval_tests {
             released: std::sync::atomic::AtomicBool::new(true),
             release: tokio::sync::Notify::new(),
             lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
@@ -2590,6 +2609,7 @@ mod eval_tests {
             released: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
             lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
@@ -2733,6 +2753,7 @@ mod eval_tests {
             released: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
             lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
@@ -2800,6 +2821,7 @@ mod eval_tests {
             released: std::sync::atomic::AtomicBool::new(true),
             release: tokio::sync::Notify::new(),
             lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
@@ -2873,6 +2895,229 @@ mod eval_tests {
         assert_eq!(kv.value, Bytes::from("vS"));
         assert_eq!(kv.version, 2, "cancelled CAS succeeded in a later group");
         drop(g);
+    }
+
+    /// A joiner that arrives while the preceding group builds — then times
+    /// out — is skipped at build time instead of being absorbed into that
+    /// group: cancelling during the build window can never commit on the
+    /// state the release lands afterwards. The state change goes through a
+    /// direct backend commit: any submit would sweep the stranded job into
+    /// its own group pre-state and hide the bug.
+    #[tokio::test]
+    async fn cancelled_build_window_joiner_never_succeeds() {
+        use crate::etcdserverpb::{
+            compare::{CompareResult, CompareTarget, TargetUnion},
+            request_op::Request,
+        };
+        use std::time::Duration;
+        let gate = Arc::new(GateBackend {
+            inner: MemoryBackend::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(true),
+            release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut svc = service().await;
+        svc.backend = gate.clone();
+        seed(&svc, b"c", b"v1").await;
+        // Arm the build-window hold: the seed already passed through.
+        gate.entered.store(false, Ordering::SeqCst);
+        gate.block_lists.store(true, Ordering::SeqCst);
+        gate.released.store(false, Ordering::SeqCst);
+        let svc = Arc::new(svc);
+        // Preceding group parks in its build-window prefetch.
+        let (gtx, _grx) = tokio::sync::oneshot::channel();
+        let g = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Put(put_req(b"g", b"v"), gtx)).await;
+            })
+        };
+        for _ in 0..100 {
+            if gate.lists.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.lists.load(Ordering::SeqCst) >= 1);
+        // Joiner arrives mid-build, then times out. Its compare is false
+        // now and turns true with the state change below.
+        let cas = TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Version as i32,
+                key: b"c".to_vec(),
+                target_union: Some(TargetUnion::Version(2)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"c", b"vF"))),
+            }],
+            ..Default::default()
+        };
+        let (ftx, frx) = tokio::sync::oneshot::channel();
+        let f = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Txn(cas, ftx)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        f.abort();
+        drop(frx);
+        // State change, then release: the group finishes its build and
+        // commits. The cancelled joiner must not observe it.
+        let (_, rows, _) = gate
+            .inner
+            .list(b"c", None, ListOptions::default())
+            .await
+            .unwrap();
+        let cur = rows.into_iter().next().unwrap();
+        gate.inner
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 0,
+                    key: Bytes::from_static(b"c"),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key: Bytes::from_static(b"c"),
+                        value: Bytes::from_static(b"vS"),
+                        create_revision: cur.create_revision,
+                        mod_revision: 0,
+                        version: cur.version + 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        gate.released.store(true, Ordering::SeqCst);
+        gate.release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(10), g)
+            .await
+            .expect("preceding group commits")
+            .unwrap();
+        let (_, rows, _) = svc
+            .backend
+            .list(b"c", None, ListOptions::default())
+            .await
+            .unwrap();
+        let kv = rows.into_iter().next().unwrap();
+        assert_eq!(kv.value, Bytes::from("vS"));
+        assert_eq!(
+            kv.version, 2,
+            "cancelled joiner committed in the build window"
+        );
+    }
+
+    /// A job cancelled while its conflicted group committed never runs the
+    /// failure-branch retry: rebuilding it would commit on post-cancel
+    /// state. The conflict here is real (a rival lands between build and
+    /// commit), and the cancel lands deterministically while the group is
+    /// parked in its commit.
+    #[tokio::test]
+    async fn cancelled_conflict_retry_never_commits() {
+        use crate::etcdserverpb::{
+            compare::{CompareResult, CompareTarget, TargetUnion},
+            request_op::Request,
+        };
+        use std::time::Duration;
+        let gate = Arc::new(GateBackend {
+            inner: MemoryBackend::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(true),
+            release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+            block_lists: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut svc = service().await;
+        svc.backend = gate.clone();
+        seed(&svc, b"r", b"v1").await;
+        gate.entered.store(false, Ordering::SeqCst);
+        gate.released.store(false, Ordering::SeqCst);
+        let svc = Arc::new(svc);
+        // Txn whose compare holds at build time.
+        let txn = TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Version as i32,
+                key: b"r".to_vec(),
+                target_union: Some(TargetUnion::Version(1)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"r", b"vR"))),
+            }],
+            failure: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"rf", b"vF"))),
+            }],
+        };
+        let (ttx, trx) = tokio::sync::oneshot::channel();
+        let t = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Txn(txn, ttx)).await;
+            })
+        };
+        for _ in 0..100 {
+            if gate.entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.entered.load(Ordering::SeqCst));
+        // Rival lands between build and commit: the group will conflict.
+        let (_, rows, _) = gate
+            .inner
+            .list(b"r", None, ListOptions::default())
+            .await
+            .unwrap();
+        let cur = rows.into_iter().next().unwrap();
+        gate.inner
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 0,
+                    key: Bytes::from_static(b"r"),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key: Bytes::from_static(b"r"),
+                        value: Bytes::from_static(b"vW"),
+                        create_revision: cur.create_revision,
+                        mod_revision: 0,
+                        version: cur.version + 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        // Cancel while the group is parked in its commit, then release:
+        // the conflict surfaces, and the retry must not run it.
+        t.abort();
+        drop(trx);
+        gate.released.store(true, Ordering::SeqCst);
+        gate.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_, rows, _) = svc
+            .backend
+            .list(b"rf", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "cancelled txn ran its failure-branch retry after cancel"
+        );
+        let (_, rows, _) = svc
+            .backend
+            .list(b"r", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.into_iter().next().unwrap().value, Bytes::from("vW"));
     }
 
     #[tokio::test]
