@@ -169,7 +169,7 @@ def num(s):
     if s.endswith('s'): return float(s[:-1]) * 1000
     return float(s)
 
-phases = ['Put', 'Txn', 'CAS', 'CASParallel', 'Get', 'Range',
+phases = ['Put', 'Txn', 'TxnWide', 'CAS', 'CASParallel', 'Get', 'Range',
           'GetMixed', 'ListMixed', 'Watch', 'WatchFanout']
 variants = sorted({v for v, _ in vals}, key=lambda v: {'base': 0, 'head': 1, 'ref': 2}[v])
 

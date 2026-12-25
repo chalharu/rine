@@ -152,6 +152,50 @@ func (f *perfFixture) txnPhase() {
 	})
 }
 
+// Wide multi-op transaction: a version compare plus 20 puts in Then,
+// exercising the transaction-tree prefetch (compare key plus every
+// branch put in one bounded round instead of one read per op).
+// Split out of txnWidePhase to keep that method's nesting within the
+// project's cognitive-complexity budget.
+func (f *perfFixture) txnWideOp(rpc context.Context, key string) error {
+	puts := make([]clientv3.Op, 20)
+	for j := range puts {
+		puts[j] = clientv3.OpPut(key+"/"+strconv.Itoa(j), f.value)
+	}
+	resp, err := f.c.Txn(rpc).If(
+		clientv3.Compare(clientv3.Version(key+"/0"), "=", 0),
+	).Then(puts...).Else(
+		clientv3.OpGet(key + "/0"),
+	).Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		return fmt.Errorf("wide txn on fresh key %q did not succeed", key)
+	}
+	return nil
+}
+
+// Twenty puts per transaction over 200 dedicated keys (8 workers):
+// the prefetch round covers the compare key plus all 20 branch puts.
+func (f *perfFixture) txnWidePhase() {
+	f.t.Helper()
+	f.t.Run("TxnWide", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const widekeys = 200
+		keys := make([]string, widekeys)
+		for i := range keys {
+			keys[i] = f.p + "w/" + strconv.Itoa(i)
+		}
+		p50, p95, p99, rate, err := measure(ctx, 8, keys, f.txnWideOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d wide txns (20 puts, 8 workers): %.1f ops/s, p50=%v p95=%v p99=%v",
+			widekeys, rate, p50, p95, p99)
+		perfResult(t, "TxnWide", float64(widekeys), rate, p50, p95, p99)
+	})
+}
+
 // One apiserver-style CAS: Get then conditional Put on ModRevision
 // (2 RPCs on a 2-byte value). Split out of casRun to keep that method's
 // nesting within the project's cognitive-complexity budget.
@@ -520,6 +564,7 @@ func TestPerformance(t *testing.T) {
 			return
 		}
 		f.txnPhase()
+		f.txnWidePhase()
 		f.casRun("CAS", 1, 200)
 		f.casRun("CASParallel", 8, 200)
 		f.getPhase()

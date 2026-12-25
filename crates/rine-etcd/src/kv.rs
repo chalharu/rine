@@ -1047,6 +1047,17 @@ impl KvService {
             }
             PendingRpc::Txn(req, respond) => {
                 let mut batch = self.batch().await;
+                // Solo transaction: prefetch its point keys in one bounded
+                // round instead of one backend read per op. A group build
+                // already prefetched above, so it reuses that map instead
+                // of reading twice.
+                let owned;
+                let pre = if pre.is_empty() {
+                    owned = self.prefetch_txn(&req).await;
+                    &owned
+                } else {
+                    pre
+                };
                 match self.do_txn(&req, 0, &mut batch, staged, pre).await {
                     Ok(response) => Some(BuiltJob::Txn {
                         req,
@@ -1068,9 +1079,14 @@ impl KvService {
     const MAX_GROUP: usize = 128;
 
     /// Concurrently read the live predecessors of point keys the group is
-    /// likely to touch (top-level puts, single-key deletes, point compares).
-    /// One round trip wall-time instead of one per build; misses and
-    /// failures simply fall back to per-build reads.
+    /// likely to touch: top-level puts, single-key deletes, point gets, and
+    /// every point key under a transaction (compares plus put/delete/get
+    /// keys in both branches, recursively). Bounded parallelism instead of
+    /// one backend read per build; misses and failures simply fall back to
+    /// per-build reads. Range operations stay on the per-build path: they
+    /// need limit/order handling the point cache cannot serve. A hint only:
+    /// commit-time read-set revalidation still decides conflicts, so a
+    /// stale prefetch surfaces as a conflict, never as a wrong commit.
     async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
         let mut keys = Vec::new();
         for job in jobs {
@@ -1079,33 +1095,96 @@ impl KvService {
                 PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
                     keys.push(Bytes::copy_from_slice(&req.key));
                 }
-                PendingRpc::Txn(req, _) => {
-                    for c in &req.compare {
-                        if c.range_end.is_empty() {
-                            keys.push(Bytes::copy_from_slice(&c.key));
-                        }
-                    }
-                }
+                PendingRpc::Txn(req, _) => Self::txn_point_keys(req, &mut keys),
                 _ => {}
             }
         }
-        keys.sort();
-        keys.dedup();
-        let mut out = HashMap::with_capacity(keys.len());
-        if keys.is_empty() {
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Point keys a transaction may read: point compares plus every point
+    /// put, single-key delete, and point get in both branches (nested
+    /// transactions included). Range operations are excluded: the point
+    /// cache cannot serve their limit/order handling.
+    fn txn_point_keys(req: &TxnRequest, out: &mut Vec<Bytes>) {
+        for c in &req.compare {
+            if c.range_end.is_empty() {
+                out.push(Bytes::copy_from_slice(&c.key));
+            }
+        }
+        for op in req.success.iter().chain(&req.failure) {
+            Self::op_point_keys(op, out);
+        }
+    }
+
+    /// Point keys one transaction operation may read, if any.
+    fn op_point_keys(op: &RequestOp, out: &mut Vec<Bytes>) {
+        use crate::etcdserverpb::request_op::Request;
+        match op.request.as_ref() {
+            Some(Request::RequestPut(p)) => out.push(Bytes::copy_from_slice(&p.key)),
+            Some(Request::RequestDeleteRange(d)) if d.range_end.is_empty() => {
+                out.push(Bytes::copy_from_slice(&d.key));
+            }
+            Some(Request::RequestRange(r)) if r.range_end.is_empty() && r.revision <= 0 => {
+                out.push(Bytes::copy_from_slice(&r.key));
+            }
+            Some(Request::RequestTxn(t)) => Self::txn_point_keys(t, out),
+            _ => {}
+        }
+    }
+
+    /// One transaction's point-key predecessors in a single bounded round.
+    /// Used for solo transactions, whose builds would otherwise read one
+    /// key per backend round trip; group builds already prefetched above.
+    async fn prefetch_txn(&self, req: &TxnRequest) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut keys = Vec::new();
+        Self::txn_point_keys(req, &mut keys);
+        self.prefetch_keys(&keys).await
+    }
+
+    /// Max point keys prefetched in one round. Hint-only: keys past the cap
+    /// fall back to per-build reads, so correctness never depends on it.
+    /// Sized above etcd's default max-txn-ops (128) times two branches
+    /// plus compares, so realistic transactions never truncate.
+    const MAX_PREFETCH_KEYS: usize = 512;
+    /// Max concurrent backend reads in one prefetch round. Bounds database
+    /// load (one snapshot per key on Oracle); the rest queue behind it.
+    const PREFETCH_WIDTH: usize = 16;
+
+    /// Concurrently read the live predecessors of `keys` (deduped, capped).
+    /// Pooled backends serve a chunk in parallel; single-connection ones
+    /// serialize it, degenerating to the sequential cost. Either way a miss
+    /// or a failure simply falls back to the per-build read. Keys the
+    /// backend cannot store fail at build with an explicit error, so they
+    /// are validated (not read) here.
+    async fn prefetch_keys(&self, keys: &[Bytes]) -> HashMap<Bytes, Option<KeyValue>> {
+        let mut sorted: Vec<Bytes> = keys.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        // Keys the backend cannot store fail at build with an explicit
+        // error; reading them here would only waste a backend round trip.
+        sorted.retain(|key| self.backend.validate_key(key).is_ok());
+        sorted.truncate(Self::MAX_PREFETCH_KEYS);
+        let mut out = HashMap::with_capacity(sorted.len());
+        if sorted.is_empty() {
             return out;
         }
-        let mut set = tokio::task::JoinSet::new();
-        for key in keys {
-            let backend = self.backend.clone();
-            set.spawn(async move {
-                let res = backend.list(&key, None, ListOptions::default()).await;
-                (key, res)
-            });
-        }
-        while let Some(joined) = set.join_next().await {
-            if let Ok((key, Ok((_, mut kvs, _)))) = joined {
-                out.insert(key, kvs.pop());
+        // Bounded parallelism: one chunk in flight at a time, so an
+        // unbounded key set can never fan out into unbounded queries.
+        for chunk in sorted.chunks(Self::PREFETCH_WIDTH) {
+            let mut set = tokio::task::JoinSet::new();
+            for key in chunk {
+                let backend = self.backend.clone();
+                let key = key.clone();
+                set.spawn(async move {
+                    let res = backend.list(&key, None, ListOptions::default()).await;
+                    (key, res)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok((key, Ok((_, mut kvs, _)))) = joined {
+                    out.insert(key, kvs.pop());
+                }
             }
         }
         out
@@ -1594,6 +1673,80 @@ mod tests {
     }
 
     #[test]
+    fn txn_point_keys_collects_points_recursively() {
+        use crate::etcdserverpb::{
+            Compare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
+            request_op::Request,
+        };
+        let op = |request: Request| RequestOp {
+            request: Some(request),
+        };
+        let req = TxnRequest {
+            compare: vec![
+                Compare {
+                    key: b"cmp-point".to_vec(),
+                    ..Default::default()
+                },
+                Compare {
+                    key: b"cmp-range".to_vec(),
+                    range_end: b"cmp-range0".to_vec(),
+                    ..Default::default()
+                },
+            ],
+            success: vec![
+                op(Request::RequestPut(PutRequest {
+                    key: b"put".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestDeleteRange(DeleteRangeRequest {
+                    key: b"del-range".to_vec(),
+                    range_end: vec![0],
+                    ..Default::default()
+                })),
+                op(Request::RequestRange(RangeRequest {
+                    key: b"get-point".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestTxn(TxnRequest {
+                    compare: vec![Compare {
+                        key: b"nested-cmp".to_vec(),
+                        ..Default::default()
+                    }],
+                    success: vec![op(Request::RequestPut(PutRequest {
+                        key: b"nested-put".to_vec(),
+                        ..Default::default()
+                    }))],
+                    ..Default::default()
+                })),
+            ],
+            failure: vec![op(Request::RequestRange(RangeRequest {
+                key: b"get-ranged".to_vec(),
+                range_end: b"z".to_vec(),
+                ..Default::default()
+            }))],
+        };
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&req, &mut keys);
+        let mut got: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                b"cmp-point".to_vec(),
+                b"del-point".to_vec(),
+                b"get-point".to_vec(),
+                b"nested-cmp".to_vec(),
+                b"nested-put".to_vec(),
+                b"put".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
     fn retarget_rewrites_nested_txn_headers() {
         let mut op = ResponseOp {
             response: Some(Response::ResponseTxn(crate::etcdserverpb::TxnResponse {
@@ -1674,28 +1827,6 @@ mod eval_tests {
                 .await
                 .unwrap()
         );
-    }
-
-    #[tokio::test]
-    async fn linger_scales_with_ema_and_caps() {
-        let svc = service().await;
-        assert!(svc.linger_delay().is_zero());
-        // 16ms EMA -> 1ms linger.
-        svc.commit_ema_us.store(16_000, Ordering::SeqCst);
-        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(1));
-        // 1.6s EMA -> 100ms uncapped, clamped to 25ms.
-        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
-        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
-        // 2ms EMA (fast backend) -> sub-millisecond -> no linger.
-        svc.commit_ema_us.store(2_000, Ordering::SeqCst);
-        assert!(svc.linger_delay().is_zero());
-        // High EMA but a long solo streak -> gated off for sequential writers.
-        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
-        svc.solo_streak.store(4, Ordering::SeqCst);
-        assert!(svc.linger_delay().is_zero());
-        // ...until contention resets the streak.
-        svc.solo_streak.store(0, Ordering::SeqCst);
-        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
     }
 
     async fn seed(svc: &KvService, key: &[u8], value: &[u8]) {
@@ -1804,6 +1935,28 @@ mod eval_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict));
+    }
+
+    #[tokio::test]
+    async fn linger_scales_with_ema_and_caps() {
+        let svc = service().await;
+        assert!(svc.linger_delay().is_zero());
+        // 16ms EMA -> 1ms linger.
+        svc.commit_ema_us.store(16_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(1));
+        // 1.6s EMA -> 100ms uncapped, clamped to 25ms.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
+        // 2ms EMA (fast backend) -> sub-millisecond -> no linger.
+        svc.commit_ema_us.store(2_000, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
+        // High EMA but a long solo streak -> gated off for sequential writers.
+        svc.commit_ema_us.store(1_600_000, Ordering::SeqCst);
+        svc.solo_streak.store(4, Ordering::SeqCst);
+        assert!(svc.linger_delay().is_zero());
+        // ...until contention resets the streak.
+        svc.solo_streak.store(0, Ordering::SeqCst);
+        assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
     }
 
     /// Group sizes drive the solo streak: multi-request groups reset it,
