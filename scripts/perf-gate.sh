@@ -88,6 +88,9 @@ for f in "${FILES[@]}"; do
     MATCHED="$f"
     break
     ;;
+  # Anything else is not perf-relevant; the empty-MATCHED check below
+  # turns that into SKIP (explicit default for S131).
+  *) ;;
   esac
 done
 
