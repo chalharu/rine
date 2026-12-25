@@ -2047,6 +2047,27 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
         assert_eq!(stats_of(&backend), (0, 0));
+        // Delete with no predecessor (absent key): history still advances —
+        // the fast path stores a tombstone — while live stays put, since
+        // only an existing key's removal decrements it.
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let absent = Bytes::from("gone");
+        backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 4,
+                    key: absent,
+                    deleted: true,
+                    kv: None,
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, 0));
     }
 
     /// The single-Put fast path assigns the executor's revision directly.

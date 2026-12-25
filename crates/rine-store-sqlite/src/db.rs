@@ -32,20 +32,35 @@ struct ActiveUnit {
     token: UnitToken,
 }
 
-/// Live SQLite connection. `Clone` shares the same underlying connection.
+/// Live SQLite connection. `Clone` shares the same underlying connections.
 #[derive(Clone)]
 pub struct SqliteDb {
     conn: Arc<Mutex<rusqlite::Connection>>,
-    /// Serializes transaction scopes on the shared connection: an open
-    /// unit and an implicit per-batch transaction must never overlap, or
-    /// the second BEGIN fails with "cannot start a transaction within a
+    /// Read-only connection for out-of-unit reads (file DBs only). Opened
+    /// `SQLITE_OPEN_READ_ONLY` against the same file, after the write
+    /// connection has run `tune` (so WAL recovery, if any, already happened
+    /// on the writable handle). Reads ride this connection without claiming
+    /// the `tx` scope, so they never wait out a writer's hold
+    /// (`BEGIN`..`COMMIT` including fsync). WAL lets these reads run
+    /// concurrently with the write transaction; each batch still reads
+    /// inside one read transaction, so header/rows/count stay mutually
+    /// consistent on committed state. `None` for in-memory DBs, where a
+    /// second connection would be a second database: those keep the
+    /// single-connection behavior, i.e. out-of-unit reads wait out the
+    /// `tx` scope like before.
+    read: Option<Arc<Mutex<rusqlite::Connection>>>,
+    /// Serializes transaction scopes on the write connection: an open
+    /// unit and an implicit per-batch write transaction must never overlap,
+    /// or the second BEGIN fails with "cannot start a transaction within a
     /// transaction". Held across `begin_unit`..`end_unit` (via the open
-    /// `ActiveUnit`) and across each implicit-transaction batch.
+    /// `ActiveUnit`) and across each implicit-transaction write batch.
     /// Statement-level ops are already exclusive through `conn`; only
     /// scopes need this. A call that carries the open unit's token skips
-    /// the scope (the unit already holds it); every other call claims the
-    /// scope, so it runs in its own transaction after the unit closes
-    /// instead of joining the unit's.
+    /// the scope (the unit already holds it); every other *write* claims
+    /// the scope, so it runs in its own transaction after the unit closes
+    /// instead of joining the unit's. Out-of-unit *reads* on file DBs skip
+    /// the scope and use `read` instead; on in-memory DBs they still claim
+    /// it (no second connection exists).
     tx: Arc<tokio::sync::Mutex<()>>,
     /// The currently open commit unit (`None` outside units). A call joins
     /// the unit's transaction only when it presents the token minted for
@@ -64,9 +79,10 @@ impl std::fmt::Debug for SqliteDb {
 }
 
 impl SqliteDb {
-    fn new(conn: rusqlite::Connection) -> Self {
+    fn new(conn: rusqlite::Connection, read: Option<rusqlite::Connection>) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            read: read.map(|c| Arc::new(Mutex::new(c))),
             tx: Arc::new(tokio::sync::Mutex::new(())),
             unit: Arc::new(std::sync::Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
@@ -83,8 +99,21 @@ impl SqliteDb {
         let mut waits = 0;
         loop {
             let conn = rusqlite::Connection::open(&path)?;
-            match Self::tune(&conn) {
-                Ok(()) => return Ok(Self::new(conn)),
+            match Self::tune(&conn).and_then(|()| {
+                // The read connection opens read-only, after the writable
+                // handle has run `tune` (WAL recovery, if any, happens
+                // there — a read-only handle cannot recover a hot WAL and
+                // would fail to open until the writer has). Same PRAGMAs
+                // as the write connection: busy_timeout, synchronous FULL,
+                // WAL (already enabled — this only verifies the mode).
+                let read = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                Self::tune(&read)?;
+                Ok(read)
+            }) {
+                Ok(read) => return Ok(Self::new(conn, Some(read))),
                 Err(e)
                     if matches!(
                         e.sqlite_error_code(),
@@ -101,11 +130,15 @@ impl SqliteDb {
         }
     }
 
-    /// Open a private in-memory database (tests).
+    /// Open a private in-memory database (tests). Single connection: a
+    /// second connection would be a second, empty database (unless both
+    /// ends moved to a shared-cache URI, which would trade this wait for
+    /// new shared-cache/WAL failure modes), so out-of-unit reads still
+    /// wait out the `tx` scope here — documented, not fixed.
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = rusqlite::Connection::open_in_memory()?;
         Self::tune(&conn)?;
-        Ok(Self::new(conn))
+        Ok(Self::new(conn, None))
     }
 
     /// WAL for multi-process visibility, `FULL` sync per commit, and a busy
@@ -133,10 +166,35 @@ impl SqliteDb {
         T: Send + 'static,
         F: FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error> + Send + 'static,
     {
-        let guard = self.conn.clone().lock_owned().await;
+        Self::run_on(&self.conn, op).await
+    }
+
+    /// Run `op` on an arbitrary held connection (write or read).
+    async fn run_on<T, F>(conn: &Arc<Mutex<rusqlite::Connection>>, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+    {
+        let guard = conn.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || op(&guard).map_err(cvt_error))
             .await
             .map_err(|e| Error::Backend(e.into()))?
+    }
+
+    /// Run an out-of-unit read. On file DBs this rides the read-only
+    /// connection with no `tx` scope, so an open unit (or a solo fast-path
+    /// hold) never delays it; on in-memory DBs there is no second
+    /// connection and the read falls back to the write connection behind
+    /// the caller-held scope, exactly like before.
+    async fn run_read<T, F>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error> + Send + 'static,
+    {
+        match &self.read {
+            Some(read) => Self::run_on(read, op).await,
+            None => self.run_blocking(op).await,
+        }
     }
 
     /// Run [`commit_one`] for a single put or tombstone event. Reads the
@@ -146,12 +204,14 @@ impl SqliteDb {
     /// without touching the database when a commit unit is already open:
     /// the group path stages there instead.
     async fn fast_commit_one(&self, event: &Event) -> Result<Option<Revision>> {
+        // Validate before the unit check: the commit entry validates first
+        // and a direct call must still refuse keys the column cannot store,
+        // even when a unit is open (no silent `None` for unrepresentable
+        // keys — the group path would reject them anyway).
+        check_sql_key(&event.key)?;
         if self.unit.lock().unwrap().is_some() {
             return Ok(None);
         }
-        // Defensive: the commit entry validates first, but a direct call
-        // must still refuse keys the column cannot store.
-        check_sql_key(&event.key)?;
         let key = std::str::from_utf8(&event.key)
             .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?
             .to_owned();
@@ -540,10 +600,27 @@ impl SqlExecutor for SqliteDb {
         params: Vec<SqlValue>,
     ) -> Result<Option<Row>> {
         let sql = sql.to_string();
-        // Outsider: claim the scope first so the read observes committed
-        // state only, never the unit's staged rows, without blocking the
-        // unit's own commit (no lock is held while waiting for the scope).
-        let _scope = if self.check_token(unit)?.is_none() {
+        // Outsider: file DBs read on the read-only connection with no
+        // scope, so the read observes committed state only, never the
+        // unit's staged rows, and never waits out the unit's hold. The
+        // single statement is its own snapshot. In-memory DBs have no read
+        // connection: claim the scope first, exactly like before.
+        let outsider = self.check_token(unit)?.is_none();
+        if outsider && self.read.is_some() {
+            return self
+                .run_read(move |conn| {
+                    let mut stmt = conn.prepare_cached(&sql)?;
+                    let ncols = stmt.column_count();
+                    let mut rows =
+                        stmt.query(rusqlite::params_from_iter(params.iter().map(Bind)))?;
+                    match rows.next()? {
+                        Some(row) => Ok(Some(read_row(row, ncols)?)),
+                        None => Ok(None),
+                    }
+                })
+                .await;
+        }
+        let _scope = if outsider {
             Some(self.tx.clone().lock_owned().await)
         } else {
             None
@@ -567,7 +644,13 @@ impl SqlExecutor for SqliteDb {
         params: Vec<SqlValue>,
     ) -> Result<Vec<Row>> {
         let sql = sql.to_string();
-        let _scope = if self.check_token(unit)?.is_none() {
+        // Outsider: file DBs read on the read-only connection with no
+        // scope (see `query_row`); in-memory DBs keep the scope claim.
+        let outsider = self.check_token(unit)?.is_none();
+        if outsider && self.read.is_some() {
+            return self.run_read(move |conn| query(conn, &sql, &params)).await;
+        }
+        let _scope = if outsider {
             Some(self.tx.clone().lock_owned().await)
         } else {
             None
@@ -591,6 +674,24 @@ impl SqlExecutor for SqliteDb {
                 })
                 .await;
         }
+        // Outsider: file DBs run the batch in one read transaction on the
+        // read-only connection with no scope — header, rows, and count
+        // stay mutually consistent on committed state (WAL snapshot), and
+        // a rival unit's hold never delays them. In-memory DBs have no read
+        // connection: claim the scope first, exactly like before.
+        if self.read.is_some() {
+            return self
+                .run_read(move |conn| {
+                    let tx = conn.unchecked_transaction()?;
+                    let out = statements
+                        .iter()
+                        .map(|(sql, params)| query(&tx, sql, params))
+                        .collect::<rusqlite::Result<_>>()?;
+                    tx.commit()?;
+                    Ok(out)
+                })
+                .await;
+        }
         // Implicit read transaction: claim the scope first, so a rival unit
         // cannot open between our BEGIN and COMMIT, and staged rows stay
         // invisible until the unit commits.
@@ -609,7 +710,10 @@ impl SqlExecutor for SqliteDb {
 
     /// Serialize writers across processes: `BEGIN IMMEDIATE` takes the
     /// RESERVED lock up front (waiting up to the busy timeout), so validation
-    /// reads and the following writes run atomically. Readers keep working.
+    /// reads and the following writes run atomically. Readers keep working:
+    /// on file DBs out-of-unit reads ride the read-only connection and
+    /// never wait for this hold; on in-memory DBs they wait out the `tx`
+    /// scope below like before.
     ///
     /// The `tx` scope is claimed before BEGIN and released by `end_unit`,
     /// so an implicit per-batch transaction can never slip in between and

@@ -303,6 +303,87 @@ async fn sqlite_solo_fast_paths_stand_down_while_unit_open() {
             .1
             .is_empty()
     );
+    // And the guarded path still drives a real commit afterwards.
+    kv_create(&backend, key.clone(), Bytes::from("v2"), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .next()
+            .unwrap()
+            .value,
+        Bytes::from("v2")
+    );
+}
+
+/// On a file DB, an out-of-unit read never waits out an open unit: it
+/// rides the read-only connection (WAL snapshot of committed state).
+/// Fails before the read-connection split (the read blocks on the `tx`
+/// scope until `end_unit`); passes after.
+#[tokio::test]
+async fn sqlite_outsider_reads_do_not_wait_for_open_unit() {
+    let path = std::env::temp_dir().join(format!(
+        "rine-read-split-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = SqliteDb::open(&path).unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    // Hold the write scope with an open unit (BEGIN IMMEDIATE on the
+    // write connection, released only by `end_unit` below).
+    let tok = db.begin_unit().await.unwrap();
+    // The outsider read must complete while the unit is still open, and
+    // see the pre-unit committed state.
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the open unit")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+    db.end_unit(tok, true).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// In-memory DBs have no second connection (it would be a second,
+/// empty database), so out-of-unit reads still wait out the `tx` scope.
+/// This pins the documented exception to the read-connection split.
+#[tokio::test]
+async fn sqlite_in_memory_outsider_reads_wait_out_the_scope() {
+    let db = SqliteDb::open_in_memory().unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let tok = db.begin_unit().await.unwrap();
+    let mut read = Box::pin(kv_get(&backend, b"k", 0));
+    // Still blocked after a grace period: the scope is held by the unit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut read)
+            .await
+            .is_err(),
+        "in-memory outsider read must wait out the open unit"
+    );
+    db.end_unit(tok, true).await.unwrap();
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("read never completed after the unit closed")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
 }
 
 /// Direct executor calls validate keys too: overlong and non-UTF-8 keys
@@ -341,6 +422,14 @@ async fn sqlite_solo_fast_paths_validate_keys() {
     };
     let err = SqlExecutor::try_commit_delete(&db, &del).await.unwrap_err();
     assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    // Validation runs before the unit check: an unrepresentable key is an
+    // error even while a unit is open, never a silent stand-down.
+    let tok = db.begin_unit().await.unwrap();
+    let err = SqlExecutor::try_commit_put(&db, &event(Bytes::from(vec![b'k'; 631])))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    db.end_unit(tok, false).await.unwrap();
 }
 
 #[tokio::test]
