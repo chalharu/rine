@@ -205,6 +205,16 @@ pub trait Backend: Send + Sync + 'static {
         out
     }
 
+    /// Whether the KV layer may route solo unary writes through
+    /// [`put_one`](Self::put_one)/[`delete_one`](Self::delete_one).
+    /// Backends whose solo commit already runs in fewer round trips
+    /// than the one-unit override (reached through the normal solo
+    /// path) return `false` to keep the existing route. Defaults to
+    /// `true`.
+    fn supports_fast_one(&self) -> bool {
+        true
+    }
+
     /// Unconditional single-key put in one commit unit: predecessor fetch,
     /// validation, write, and lease transitions share the unit, so one
     /// backend round trip serves the whole RPC instead of one per step.

@@ -114,6 +114,17 @@ pub trait SqlExecutor: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the backend's unary fast lane (`put_one`/`delete_one`)
+    /// beats its own solo path. The shared one-unit override costs one
+    /// fetch plus one commit unit; backends whose solo commit already
+    /// runs in one server round trip (Oracle's `COMMIT_PUT`/`COMMIT_DEL`,
+    /// reached through the normal solo path) lose round trips through
+    /// the override and must return `false` so the KV layer keeps the
+    /// existing route. Defaults to `true`.
+    fn supports_fast_one(&self) -> bool {
+        true
+    }
+
     /// Run INSERT/UPDATE/DELETE/MERGE. Returns affected rows.
     ///
     /// `unit` is `Some` only for calls participating in the open commit

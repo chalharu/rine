@@ -1291,7 +1291,9 @@ impl KvService {
     /// through the backend's one-unit fast lane ([`Backend::put_one`] /
     /// [`delete_one`](Backend::delete_one)) — but only while recent groups
     /// show no contention at all (the same signal that disables the grouping
-    /// linger). Under contention every request batches as before, so joining
+    /// linger) and the backend's own solo path does not already beat the
+    /// fast lane (Oracle keeps its one-round-trip `COMMIT_PUT`/`COMMIT_DEL`
+    /// route). Under contention every request batches as before, so joining
     /// a group is never traded for a solo fast write; a sequential writer
     /// skips the fetch it could never batch anyway. Holds the commit lock
     /// throughout, so the group is equivalent to the same RPCs run one
@@ -1306,6 +1308,7 @@ impl KvService {
         loop {
             if queued.len() == 1
                 && self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE
+                && self.backend.supports_fast_one()
                 && Self::fast_one_eligible(&queued[0])
             {
                 let job = queued.pop_front().expect("length checked above");

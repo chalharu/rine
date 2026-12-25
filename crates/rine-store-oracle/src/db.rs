@@ -765,6 +765,15 @@ END;";
 
 #[async_trait]
 impl SqlExecutor for OracleDb {
+    /// No fast lane on Oracle: the shared one-unit override costs a
+    /// fetch plus a commit unit (four or more pooled-session round
+    /// trips), while the normal solo path serves the same write in two
+    /// (fetch plus one `COMMIT_PUT`/`COMMIT_DEL` round trip). The KV
+    /// layer keeps the existing route, so unary writes never regress.
+    fn supports_fast_one(&self) -> bool {
+        false
+    }
+
     async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
         // Unit driver, not participant: the PL/SQL block opens, commits, and
         // rolls back its own transaction, so it always rides a pooled
