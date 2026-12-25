@@ -516,12 +516,77 @@ async fn sqlite_open_memory_uri_stays_single_connection() {
     }
 }
 
+/// Percent-encoded memory URIs read their own database even when a
+/// same-name real file exists: SQLite decodes the URI before the write
+/// handle opens it, so classification must decode too. The decoy file
+/// holds `WRONG`; the memory database gets `RIGHT`, and the test asserts
+/// `RIGHT`. Fails before the decoding fix: on this toolchain the read
+/// handle lands on a different, empty database (`TableMissing`); on
+/// SQLite builds that open the literal name stripped of its query it
+/// would read the decoy's `WRONG` row instead — both are wrong-database
+/// landings closed by the same single-connection fix. Passes after.
+#[tokio::test]
+async fn sqlite_encoded_memory_uri_reads_own_db() {
+    let decoy = std::env::temp_dir().join(format!(
+        "rine-uri-decoy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    // Plant a real WAL database at the decoy path holding a wrong row.
+    {
+        let db = SqliteDb::open(&decoy).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("WRONG"), 0)
+            .await
+            .unwrap();
+    }
+    for uri in [
+        format!("file:{}?mode=%6demory", decoy.display()),
+        format!("file:{}?mo%64e=memory", decoy.display()),
+    ] {
+        let db = SqliteDb::open(&uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("RIGHT"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("RIGHT"),
+            "encoded memory URI {uri:?} must not read the decoy file"
+        );
+    }
+    let _ = std::fs::remove_file(&decoy);
+    let _ = std::fs::remove_file(decoy.with_extension("db-wal"));
+    let _ = std::fs::remove_file(decoy.with_extension("db-shm"));
+}
+
+/// An encoded `:memory:` path is memory too: `file:%3Amemory%3A` opens
+/// the single connection. Fails before the decoding fix (the read handle
+/// opens a different, empty database and reads fail); passes after.
+#[tokio::test]
+async fn sqlite_encoded_memory_path_stays_single_connection() {
+    let db = SqliteDb::open("file:%3Amemory%3A").unwrap();
+    let backend = SqliteBackend::new(Arc::new(db));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
 /// A real-file `file:` URI keeps the read split: the read handle carries
 /// the URI flag, so it opens the same database the write handle sees.
 /// The unit-held outsider read proves the split end to end — a
 /// misclassification as single-connection would block on the `tx` scope
-/// and trip the timeout. Fails before the URI flag (the read handle opens
-/// the URI as a literal filename and `open()` itself fails); passes after.
+/// and trip the timeout. Fails before the URI flag (`open()` itself fails
+/// at the read handle: `access mode not allowed: rwc`); passes after.
 #[tokio::test]
 async fn sqlite_file_uri_keeps_read_split() {
     let file = std::env::temp_dir().join(format!(
