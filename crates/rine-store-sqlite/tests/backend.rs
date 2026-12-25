@@ -497,6 +497,62 @@ async fn sqlite_open_ephemeral_stays_single_connection() {
     }
 }
 
+/// Memory `file:` URIs (`file::memory:?cache=shared`,
+/// `file:name?mode=memory`) have no shared file either: the read handle
+/// must not exist, so these take the single connection with the normal
+/// `tune`. Fails before the URI classification (the read handle opens the
+/// URI as a literal filename and `open()` itself fails); passes after.
+#[tokio::test]
+async fn sqlite_open_memory_uri_stays_single_connection() {
+    for path in ["file::memory:?cache=shared", "file:memdb1?mode=memory"] {
+        let db = SqliteDb::open(path).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(got.unwrap().value, Bytes::from("v1"), "memory URI {path:?}");
+    }
+}
+
+/// A real-file `file:` URI keeps the read split: the read handle carries
+/// the URI flag, so it opens the same database the write handle sees.
+/// The unit-held outsider read proves the split end to end — a
+/// misclassification as single-connection would block on the `tx` scope
+/// and trip the timeout. Fails before the URI flag (the read handle opens
+/// the URI as a literal filename and `open()` itself fails); passes after.
+#[tokio::test]
+async fn sqlite_file_uri_keeps_read_split() {
+    let file = std::env::temp_dir().join(format!(
+        "rine-file-uri-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let uri = format!("file:{}?mode=rwc", file.display());
+    let db = SqliteDb::open(&uri).unwrap();
+    // The write handle interpreted the URI: the file exists at the URI path.
+    assert!(file.exists(), "write handle must create {uri:?}");
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    let tok = db.begin_unit().await.unwrap();
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the open unit on a file URI")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    db.end_unit(tok, true).await.unwrap();
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(file.with_extension("db-wal"));
+    let _ = std::fs::remove_file(file.with_extension("db-shm"));
+}
+
 /// Direct executor calls validate keys too: overlong and non-UTF-8 keys
 /// are refused before any database write, exactly like the commit entry.
 #[tokio::test]

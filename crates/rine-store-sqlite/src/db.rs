@@ -36,16 +36,19 @@ struct ActiveUnit {
 #[derive(Clone)]
 pub struct SqliteDb {
     conn: Arc<Mutex<rusqlite::Connection>>,
-    /// Read-only connection for out-of-unit reads (file DBs only). Opened
-    /// `SQLITE_OPEN_READ_ONLY` against the same file, after the write
-    /// connection has run `tune` (so WAL recovery, if any, already happened
-    /// on the writable handle). Reads ride this connection without claiming
-    /// the `tx` scope, so they never wait out a writer's hold
-    /// (`BEGIN`..`COMMIT` including fsync). WAL lets these reads run
+    /// Read-only connection for out-of-unit reads (file DBs only: plain
+    /// paths and real-file `file:` URIs, the latter with the URI flag and
+    /// `mode=ro`). Opened `SQLITE_OPEN_READ_ONLY` against the same file,
+    /// after the write connection has run `tune` (so WAL recovery, if any,
+    /// already happened on the writable handle). Reads ride this connection
+    /// without claiming the `tx` scope, so they never wait out a writer's
+    /// hold (`BEGIN`..`COMMIT` including fsync). WAL lets these reads run
     /// concurrently with the write transaction; each batch still reads
     /// inside one read transaction, so header/rows/count stay mutually
-    /// consistent on committed state. `None` for in-memory DBs, where a
-    /// second connection would be a second database: those keep the
+    /// consistent on committed state. Each connection has its own mutex, so
+    /// reads serialize only because they share this single read connection.
+    /// `None` for in-memory DBs (and memory `file:` URIs, and `""`), where
+    /// a second connection would be a second database: those keep the
     /// single-connection behavior, i.e. out-of-unit reads wait out the
     /// `tx` scope like before.
     read: Option<Arc<Mutex<rusqlite::Connection>>>,
@@ -70,6 +73,71 @@ pub struct SqliteDb {
     next_generation: Arc<AtomicU64>,
 }
 
+/// Classify a `file:` URI as memory (`Some(true)`) or real-file
+/// (`Some(false)`); `None` when `s` is not a `file:` URI. Memory means a
+/// `:memory:` path part (`file::memory:`, `file::memory:?cache=shared`) or
+/// a `mode=memory` query parameter (`file:name?mode=memory`); everything
+/// else with the prefix names a real file (`file:/tmp/rine.db?mode=rwc`,
+/// also `cache=shared` on a file — still a file). The write handle
+/// (rusqlite sets `SQLITE_OPEN_URI`) interprets all of this, so the read
+/// handle must either carry the URI flag too or not exist (memory kinds).
+fn file_uri_is_memory(s: &str) -> Option<bool> {
+    let rest = s.strip_prefix("file:")?;
+    let (before_q, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (rest, ""),
+    };
+    // Drop an optional `//authority` prefix; only the path part matters.
+    let path = before_q
+        .strip_prefix("//")
+        .and_then(|h| h.split_once('/').map(|(_, p)| p))
+        .unwrap_or(before_q);
+    if path == ":memory:" {
+        return Some(true);
+    }
+    Some(query.split('&').any(|param| {
+        matches!(param.split_once('='), Some((k, v))
+            if k.eq_ignore_ascii_case("mode") && v.eq_ignore_ascii_case("memory"))
+    }))
+}
+
+/// Read-handle variant of a real-file `file:` URI: the access mode is
+/// forced to `ro`. SQLite checks the URI mode against the open flags, so
+/// a read-only open of `...?mode=rwc` (or `rw`) fails with "access mode
+/// not allowed" — the write side already proved the mode works by
+/// creating the file. Other parameters pass through unchanged; a URI
+/// without a mode gets `mode=ro` appended.
+fn read_uri_for(s: &str) -> String {
+    match s.split_once('?') {
+        Some((head, query)) if !query.is_empty() => {
+            let mut out = String::with_capacity(s.len() + 8);
+            out.push_str(head);
+            out.push('?');
+            let mut first = true;
+            let mut seen_mode = false;
+            for param in query.split('&') {
+                let is_mode = matches!(param.split_once('='), Some((k, _))
+                    if k.eq_ignore_ascii_case("mode"));
+                if !first {
+                    out.push('&');
+                }
+                first = false;
+                if is_mode {
+                    seen_mode = true;
+                    out.push_str("mode=ro");
+                } else {
+                    out.push_str(param);
+                }
+            }
+            if !seen_mode {
+                out.push_str("&mode=ro");
+            }
+            out
+        }
+        _ => format!("{s}?mode=ro"),
+    }
+}
+
 impl std::fmt::Debug for SqliteDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteDb")
@@ -89,36 +157,83 @@ impl SqliteDb {
         }
     }
 
-    /// Open (or create) a SQLite database file.
+    /// Open (or create) a SQLite database. Plain paths and real-file `file:`
+    /// URIs get the split (one write connection plus one read-only
+    /// connection); memory databases (`:memory:`, memory `file:` URIs) and
+    /// the empty path (a private temporary database) fall back to the
+    /// single connection, where out-of-unit reads wait out the `tx` scope
+    /// like the in-memory case below.
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        // Ephemeral databases (`:memory:`, and the empty path which SQLite
-        // maps to a private temporary database) have no file for a second
-        // connection to share: a read-only handle would open a *different*,
-        // empty database and every read would fail with TableMissing (a
-        // regression for `--sqlite-path :memory:` setups, which worked
-        // before the read-connection split). Fall back to the single
-        // connection: out-of-unit reads then wait out the `tx` scope, like
-        // the in-memory case below.
-        {
-            let raw = path.as_ref().as_os_str();
-            if raw.is_empty() || raw == ":memory:" {
+        enum Kind {
+            /// Private temporary database (`""`): WAL is impossible
+            /// (`journal_mode` stays `delete`), so only busy_timeout and
+            /// FULL sync apply. Single connection.
+            Temp,
+            /// Memory database (`:memory:`, `file:` URIs with `mode=memory`
+            /// or a `:memory:` path): no shared file, so a second
+            /// connection would be a different, empty database (reads would
+            /// fail with TableMissing). Single connection with the normal
+            /// `tune`.
+            Memory,
+            /// Real database file, plain path or `file:` URI: the split.
+            /// `uri` selects the URI flag for the read handle.
+            Split { uri: bool },
+        }
+        let raw = path.as_ref().as_os_str();
+        let kind = if raw.is_empty() {
+            Kind::Temp
+        } else if let Some(s) = raw.to_str() {
+            if s == ":memory:" {
+                Kind::Memory
+            } else if let Some(memory) = file_uri_is_memory(s) {
+                // `file:` URIs (rusqlite opens with SQLITE_OPEN_URI, so the
+                // write handle interprets them): memory kinds have no shared
+                // file and take the single connection; real file URIs keep
+                // the split. Non-UTF-8 paths skip URI detection and take the
+                // plain-file branch (the read handle then opens the literal
+                // name and fails loudly when it cannot match the write
+                // handle — never a silent wrong database).
+                if memory {
+                    Kind::Memory
+                } else {
+                    Kind::Split { uri: true }
+                }
+            } else {
+                Kind::Split { uri: false }
+            }
+        } else {
+            Kind::Split { uri: false }
+        };
+        let uri = match kind {
+            Kind::Temp => {
                 let conn = rusqlite::Connection::open(&path)?;
-                // No WAL here: nothing else can open this database
-                // (private in-memory or temporary file), and the single
-                // connection never needs multi-connection visibility. The
-                // temporary file behind "" cannot do WAL at all
-                // (`journal_mode` stays `delete`), so requiring it would
-                // reject a configuration that used to work.
                 conn.busy_timeout(Duration::from_secs(30))?;
                 conn.pragma_update(None, "synchronous", "FULL")?;
                 return Ok(Self::new(conn, None));
             }
-        }
+            Kind::Memory => {
+                let conn = rusqlite::Connection::open(&path)?;
+                Self::tune(&conn)?;
+                return Ok(Self::new(conn, None));
+            }
+            Kind::Split { uri } => uri,
+        };
         // A failover peer may be creating or converting the same file right
         // now — notably the WAL switch, which needs EXCLUSIVE and does not
         // reliably honor the busy timeout. Retry transient locks (10s); a
         // rival startup finishes in milliseconds, so anything else failing
         // here is real and fails fast.
+        //
+        // For real-file `file:` URIs the read handle opens the URI with the
+        // URI flag and the mode forced to `ro` (`read_uri_for`): without
+        // the flag SQLite would open the URI as a literal filename —
+        // failing when absent, or silently reading a different file when
+        // one happens to exist — and without the `ro` rewrite its own
+        // `mode=rwc`/`rw` would reject the read-only open.
+        let read_uri = match (uri, raw.to_str()) {
+            (true, Some(s)) => Some(read_uri_for(s)),
+            _ => None,
+        };
         let mut waits = 0;
         loop {
             let conn = rusqlite::Connection::open(&path)?;
@@ -129,10 +244,14 @@ impl SqliteDb {
                 // would fail to open until the writer has). Same PRAGMAs
                 // as the write connection: busy_timeout, synchronous FULL,
                 // WAL (already enabled — this only verifies the mode).
-                let read = rusqlite::Connection::open_with_flags(
-                    &path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )?;
+                let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+                if uri {
+                    flags |= rusqlite::OpenFlags::SQLITE_OPEN_URI;
+                }
+                let read = match read_uri.as_deref() {
+                    Some(read_uri) => rusqlite::Connection::open_with_flags(read_uri, flags)?,
+                    None => rusqlite::Connection::open_with_flags(&path, flags)?,
+                };
                 Self::tune(&read)?;
                 Ok(read)
             }) {
@@ -895,13 +1014,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn file_uri_classification_matches_sqlite_semantics() {
+        assert_eq!(file_uri_is_memory("file::memory:"), Some(true));
+        assert_eq!(file_uri_is_memory("file::memory:?cache=shared"), Some(true));
+        assert_eq!(file_uri_is_memory("file:memdb1?mode=memory"), Some(true));
+        assert_eq!(file_uri_is_memory("file:memdb1?mode=MEMORY"), Some(true));
+        assert_eq!(
+            file_uri_is_memory("file:/tmp/rine.db?mode=rwc"),
+            Some(false)
+        );
+        assert_eq!(file_uri_is_memory("file:rine.db"), Some(false));
+        assert_eq!(file_uri_is_memory("file:rine.db?cache=shared"), Some(false));
+        assert_eq!(file_uri_is_memory("/tmp/rine.db"), None);
+        assert_eq!(file_uri_is_memory(":memory:"), None);
+        assert_eq!(file_uri_is_memory(""), None);
+    }
+
     /// A failed solo `COMMIT` (or body) must leave a usable connection:
     /// `rollback_loud` runs ROLLBACK best-effort and the next `BEGIN`
-    /// succeeds. A real I/O `COMMIT` failure (disk full mid-fsync) is not
-    /// reproduced here — only the error path both `commit_one` arms now
-    /// take is pinned. Before the fix the `COMMIT`-error arm had no
-    /// `ROLLBACK` at all, so the transaction stayed open and later writes
-    /// piled onto it.
+    /// succeeds. This pins the helper both `commit_one` arms call — not
+    /// the call sites themselves (removing the call from an arm still
+    /// passes this test). A real I/O `COMMIT` failure (disk full
+    /// mid-fsync) is not reproduced here either.
     #[test]
     fn failed_solo_txn_leaves_a_usable_connection() {
         // Body failure: the failed statement aborts the transaction body,
