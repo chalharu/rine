@@ -1315,9 +1315,11 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             check_sql_key(end)?;
         }
         // No exclusion: every path in `list_inner` issues one `query_batch`,
-        // which the executor serves from a single snapshot. Reads run fully
-        // concurrent with each other and with commits, on any number of
-        // nodes sharing the database.
+        // which the executor serves from a single snapshot: a read never
+        // straddles a concurrent commit, on any number of nodes sharing
+        // the database. (On SQLite the reads share one read connection, so
+        // they serialize among themselves while staying concurrent with
+        // writes.)
         self.list_inner(prefix, range_end, &opts, None).await
     }
 

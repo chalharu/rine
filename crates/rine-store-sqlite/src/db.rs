@@ -91,6 +91,29 @@ impl SqliteDb {
 
     /// Open (or create) a SQLite database file.
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        // Ephemeral databases (`:memory:`, and the empty path which SQLite
+        // maps to a private temporary database) have no file for a second
+        // connection to share: a read-only handle would open a *different*,
+        // empty database and every read would fail with TableMissing (a
+        // regression for `--sqlite-path :memory:` setups, which worked
+        // before the read-connection split). Fall back to the single
+        // connection: out-of-unit reads then wait out the `tx` scope, like
+        // the in-memory case below.
+        {
+            let raw = path.as_ref().as_os_str();
+            if raw.is_empty() || raw == ":memory:" {
+                let conn = rusqlite::Connection::open(&path)?;
+                // No WAL here: nothing else can open this database
+                // (private in-memory or temporary file), and the single
+                // connection never needs multi-connection visibility. The
+                // temporary file behind "" cannot do WAL at all
+                // (`journal_mode` stays `delete`), so requiring it would
+                // reject a configuration that used to work.
+                conn.busy_timeout(Duration::from_secs(30))?;
+                conn.pragma_update(None, "synchronous", "FULL")?;
+                return Ok(Self::new(conn, None));
+            }
+        }
         // A failover peer may be creating or converting the same file right
         // now — notably the WAL switch, which needs EXCLUSIVE and does not
         // reliably honor the busy timeout. Retry transient locks (10s); a
@@ -456,8 +479,10 @@ struct SingleCommit {
 /// lookup, expected-revision validation, predecessor link stamp, and the
 /// event row — all in one `BEGIN IMMEDIATE` unit (one fsync) instead of the
 /// snapshot lookup plus batched write the guarded path needs. Out-of-unit
-/// reads wait out this unit: they claim the same scope, so a solo write
-/// briefly serializes readers. The hold is two point lookups plus one
+/// reads never join this unit's scope: on file DBs they ride the read-only
+/// connection (a WAL snapshot of committed state), while on
+/// single-connection DBs (in-memory, `:memory:`, empty path) they wait out
+/// the hold, like before. The hold is two point lookups plus one
 /// fsync — strictly shorter than the history-sized snapshot plus batched
 /// write the guarded path holds the scope for, so solo latency never grows
 /// with history.
@@ -519,13 +544,30 @@ fn commit_one(conn: &rusqlite::Connection, commit: &SingleCommit) -> Result<Revi
     })();
     match r {
         Ok(fresh) => {
-            conn.execute_batch("COMMIT").map_err(cvt_error)?;
+            if let Err(e) = conn.execute_batch("COMMIT").map_err(cvt_error) {
+                rollback_loud(conn);
+                return Err(e);
+            }
             Ok(fresh)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            rollback_loud(conn);
             Err(e)
         }
+    }
+}
+
+/// Best-effort ROLLBACK after a failed solo `COMMIT` (or a failed solo
+/// body): without it the transaction stays open and every later write
+/// fails or piles onto it. A failed ROLLBACK means the connection may be
+/// stuck — that is loud (stderr; this crate has no logger), while the
+/// caller still reports the original failure: the write is not durable,
+/// so it must not read as success.
+fn rollback_loud(conn: &rusqlite::Connection) {
+    if let Err(rb) = conn.execute_batch("ROLLBACK").map_err(cvt_error) {
+        eprintln!(
+            "rine sqlite: ROLLBACK failed ({rb:?}); the connection may hold an open transaction"
+        );
     }
 }
 
@@ -851,6 +893,35 @@ mod tests {
             multivalue_sql(INSERT, &chunk).as_deref(),
             Some("INSERT INTO rine (id, name) VALUES (?, ?),(?, ?)")
         );
+    }
+
+    /// A failed solo `COMMIT` (or body) must leave a usable connection:
+    /// `rollback_loud` runs ROLLBACK best-effort and the next `BEGIN`
+    /// succeeds. A real I/O `COMMIT` failure (disk full mid-fsync) is not
+    /// reproduced here — only the error path both `commit_one` arms now
+    /// take is pinned. Before the fix the `COMMIT`-error arm had no
+    /// `ROLLBACK` at all, so the transaction stayed open and later writes
+    /// piled onto it.
+    #[test]
+    fn failed_solo_txn_leaves_a_usable_connection() {
+        // Body failure: the failed statement aborts the transaction body,
+        // ROLLBACK clears it, and a fresh BEGIN works.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            conn.execute_batch("INSERT INTO missing VALUES (1)")
+                .is_err()
+        );
+        rollback_loud(&conn);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        // COMMIT failure: with no open transaction COMMIT errors
+        // deterministically; the ROLLBACK attempt (also failing, loudly)
+        // must not break the connection for the next BEGIN.
+        assert!(conn.execute_batch("COMMIT").is_err());
+        rollback_loud(&conn);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute_batch("COMMIT").unwrap();
     }
 
     #[test]

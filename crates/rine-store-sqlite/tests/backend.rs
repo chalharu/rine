@@ -358,6 +358,98 @@ async fn sqlite_outsider_reads_do_not_wait_for_open_unit() {
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
 }
 
+/// On a file DB, a unit carrying staged rows still serves outsiders the
+/// pre-commit snapshot without waiting, while participants observe the
+/// staged rows and a rollback erases them — all in one test. Fails before
+/// the read-connection split (the outsider read blocks on the `tx` scope
+/// until `end_unit`, tripping the timeout); passes after.
+#[tokio::test]
+async fn sqlite_file_staged_unit_snapshot_pins() {
+    use rine_store_executor::{Dialect, SqlValue};
+    use rine_store_sqlite::SqliteDialect;
+
+    let path = std::env::temp_dir().join(format!(
+        "rine-staged-snapshot-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = SqliteDb::open(&path).unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    // Setup reads run outside the unit (before the split they would block
+    // on the scope once the unit below opens).
+    let head = db
+        .query_all(None, &SqliteDialect::commit_state_sql(0), vec![])
+        .await
+        .unwrap();
+    let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+    let cur = db
+        .query_all(
+            None,
+            "SELECT id, created, version FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+            vec![SqlValue::Str("k".into())],
+        )
+        .await
+        .unwrap();
+    let (prev_id, create_rev, version) = (
+        cur[0].get_int(0).unwrap(),
+        cur[0].get_int(1).unwrap(),
+        cur[0].get_int(2).unwrap(),
+    );
+    let tok = db.begin_unit().await.unwrap();
+    // Stage k=v1 through the unit only (an overwrite of the same key).
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            SqliteDialect::insert_event_sql(),
+            vec![
+                SqlValue::Int(head_id + 1),
+                SqlValue::Str("k".into()),
+                SqlValue::Int(head_rev + 1),
+                SqlValue::Int(0),
+                SqlValue::Int(create_rev),
+                SqlValue::Int(prev_id),
+                SqlValue::Int(0),
+                SqlValue::Int(version + 1),
+                SqlValue::Bytes(b"v1".to_vec()),
+            ],
+        )],
+    )
+    .await
+    .unwrap();
+    // Outsider: completes while the unit is still open, on the pre-commit
+    // value — proving the snapshot, not just non-blocking.
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the staged unit")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    // Participant: observes the staged row through the unit.
+    let staged = db
+        .query_all(
+            Some(tok),
+            "SELECT value FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+            vec![SqlValue::Str("k".into())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(staged[0].get_bytes(0).unwrap(), b"v1");
+    // Rollback erases the staged row; outsiders still see v0.
+    db.end_unit(tok, false).await.unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
 /// In-memory DBs have no second connection (it would be a second,
 /// empty database), so out-of-unit reads still wait out the `tx` scope.
 /// This pins the documented exception to the read-connection split.
@@ -384,6 +476,25 @@ async fn sqlite_in_memory_outsider_reads_wait_out_the_scope() {
         .expect("read never completed after the unit closed")
         .unwrap();
     assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
+/// `open(":memory:")` and `open("")` stay single-connection: an ephemeral
+/// database has no file for a second connection to share, so a read-only
+/// handle would open a *different*, empty database. Fails before the
+/// ephemeral fallback (reads hit TableMissing on the empty read
+/// connection); passes after.
+#[tokio::test]
+async fn sqlite_open_ephemeral_stays_single_connection() {
+    for path in [":memory:", ""] {
+        let db = SqliteDb::open(path).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(got.unwrap().value, Bytes::from("v1"));
+    }
 }
 
 /// Direct executor calls validate keys too: overlong and non-UTF-8 keys
