@@ -113,15 +113,21 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The path part of a `file:` URI: text before `?`, minus an optional
-/// `//authority` prefix (an authority with no `/` after it leaves an
-/// empty path — `file://`, `file://localhost`). A leading `/` surviving
-/// the authority strip is kept; classification only compares against
-/// `:memory:` and emptiness, so the exact absolute form does not matter.
+/// The path part of a `file:` URI: text before `?` and before any `#`
+/// fragment (SQLite drops the fragment, so `file:#junk` has the empty
+/// path), minus an optional `//authority` prefix (an authority with no
+/// `/` after it leaves an empty path — `file://`, `file://localhost`).
+/// A leading `/` surviving the authority strip is kept; classification
+/// only compares against `:memory:` and emptiness, so the exact absolute
+/// form does not matter.
 fn file_uri_path_part(rest: &str) -> &str {
-    let before_q = match rest.split_once('?') {
+    let before_frag = match rest.split_once('#') {
         Some((p, _)) => p,
         None => rest,
+    };
+    let before_q = match before_frag.split_once('?') {
+        Some((p, _)) => p,
+        None => before_frag,
     };
     match before_q.strip_prefix("//") {
         Some(h) => h.split_once('/').map(|(_, p)| p).unwrap_or(""),
@@ -224,10 +230,11 @@ fn read_uri_for(s: &str) -> String {
 /// it: the path part (see `file_uri_path_part`), percent-decoded and cut
 /// at the first NUL (SQLite truncates names there, so `file:%00junk` is
 /// the empty path too). Empty-path URIs — `file:?mode=rwc`,
-/// `file:?cache=shared`, `file://`, `file://localhost`, `file:%00junk`
-/// (when it reaches here; a raw `%00` usually takes the single
-/// connection first) — are private temporary databases like `file:`.
-/// `false` when `s` is not a `file:` URI.
+/// `file:?cache=shared`, `file://`, `file://localhost`, `file:%00junk`,
+/// `file:#junk` — are private temporary databases like `file:`.
+/// `classify_open` checks this before the raw-`#`/`%00`
+/// single-connection rule, because the WAL tune would fail on a temp
+/// database under Single. `false` when `s` is not a `file:` URI.
 fn file_uri_path_is_empty(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("file:") else {
         return false;
@@ -1200,6 +1207,9 @@ mod tests {
         assert_eq!(kind("file://"), "temp");
         assert_eq!(kind("file://localhost"), "temp");
         assert_eq!(kind("file:%00junk"), "temp");
+        // A fragment is dropped before the path comparison: `file:#junk`
+        // names the empty path (Temp), not a real file.
+        assert_eq!(kind("file:#junk"), "temp");
         // Non-UTF-8 takes the single connection by mechanism (one handle
         // can never read a different database than it writes).
         #[cfg(unix)]

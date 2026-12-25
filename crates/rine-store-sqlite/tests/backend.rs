@@ -571,10 +571,11 @@ async fn sqlite_encoded_memory_uri_reads_own_db() {
 /// memory databases while a naive split hands the read handle a `mode=ro`
 /// URI naming the same-name real file. The decoy file holds `WRONG`;
 /// each URI's own database gets `RIGHT`, and the test asserts `RIGHT`.
-/// Fails before the fallback fix: the read handle lands on a different
-/// database — loud `TableMissing` on this toolchain; on SQLite builds
-/// that resolve the rewritten read URI against the decoy file it reads
-/// `WRONG` silently. Passes after (single connection, no read handle).
+/// Fails before the fallback fix: the rewritten read URI resolves to the
+/// decoy file and reads its `WRONG` row silently (confirmed by probing
+/// the read URI directly); end to end the failure surfaces at
+/// `initialize` on this toolchain because the write side is an empty
+/// memory database. Passes after (single connection, no read handle).
 #[tokio::test]
 async fn sqlite_fragment_nul_memory_uri_reads_own_db() {
     let decoy = std::env::temp_dir().join(format!(
@@ -635,7 +636,8 @@ async fn sqlite_memory_path_with_fragment_stays_single_connection() {
 
 /// Empty-path `file:` URIs are private temporary databases in SQLite
 /// (`file:`, `file:?mode=rwc`, `file:?cache=shared`, `file://`,
-/// `file://localhost`): each opens, writes, and reads its own database.
+/// `file://localhost`, `file:#junk` — the fragment is dropped before
+/// the path comparison): each opens, writes, and reads its own database.
 /// Fails before the Temp routing (the split's WAL switch fails the open
 /// loudly); passes after. `file:%00junk` is SQLite-temp as well and
 /// lands in Temp via the empty-path rule (checked before the raw-`%00`
@@ -649,6 +651,7 @@ async fn sqlite_empty_path_file_uris_open_temp_db() {
         "file://",
         "file://localhost",
         "file:%00junk",
+        "file:#junk",
     ] {
         let db = SqliteDb::open(uri).unwrap();
         let backend = SqliteBackend::new(Arc::new(db));
