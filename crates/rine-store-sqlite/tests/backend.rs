@@ -251,6 +251,99 @@ async fn sqlite_solo_put_and_delete_fast_paths() {
     );
 }
 
+/// With a commit unit open, the solo fast paths stand down (`None`): the
+/// group path stages in the unit instead of committing beside it.
+#[tokio::test]
+async fn sqlite_solo_fast_paths_stand_down_while_unit_open() {
+    use rine_etcd::backend::{Event, KeyValue};
+    let db = SqliteDb::open_in_memory().unwrap();
+    let backend = SqliteBackend::new(std::sync::Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    let key = Bytes::from("unit-stand-down");
+    let put = Event {
+        revision: 1,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: None,
+    };
+    let del = Event {
+        revision: 2,
+        key: key.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let tok = db.begin_unit().await.unwrap();
+    assert!(
+        SqlExecutor::try_commit_put(&db, &put)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SqlExecutor::try_commit_delete(&db, &del)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.end_unit(tok, false).await.unwrap();
+    // The unit above committed nothing: the key is still absent.
+    assert!(
+        backend
+            .list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
+}
+
+/// Direct executor calls validate keys too: overlong and non-UTF-8 keys
+/// are refused before any database write, exactly like the commit entry.
+#[tokio::test]
+async fn sqlite_solo_fast_paths_validate_keys() {
+    use rine_etcd::{
+        backend::{Event, KeyValue},
+        error::Error,
+    };
+    let db = SqliteDb::open_in_memory().unwrap();
+    let event = |key: Bytes| Event {
+        revision: 1,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key,
+            value: Bytes::from("v"),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: None,
+    };
+    let err = SqlExecutor::try_commit_put(&db, &event(Bytes::from(vec![b'k'; 631])))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    let del = Event {
+        revision: 1,
+        key: Bytes::from(vec![0xff, 0xfe]),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let err = SqlExecutor::try_commit_delete(&db, &del).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+}
+
 #[tokio::test]
 async fn sqlite_driver_errors_are_typed() {
     use rine_etcd::error::Error;

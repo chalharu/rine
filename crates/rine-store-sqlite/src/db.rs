@@ -18,7 +18,7 @@ use rine_etcd::{
     backend::{BackendFactory, Event, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Dialect as _, Row, SqlExecutor, SqlValue, UnitToken};
+use rine_store_executor::{Dialect as _, Row, SqlExecutor, SqlValue, UnitToken, check_sql_key};
 use rusqlite::{OptionalExtension as _, ToSql, types::ToSqlOutput};
 
 use super::dialect::SqliteDialect;
@@ -149,6 +149,9 @@ impl SqliteDb {
         if self.unit.lock().unwrap().is_some() {
             return Ok(None);
         }
+        // Defensive: the commit entry validates first, but a direct call
+        // must still refuse keys the column cannot store.
+        check_sql_key(&event.key)?;
         let key = std::str::from_utf8(&event.key)
             .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?
             .to_owned();
@@ -393,7 +396,11 @@ struct SingleCommit {
 /// lookup, expected-revision validation, predecessor link stamp, and the
 /// event row — all in one `BEGIN IMMEDIATE` unit (one fsync) instead of the
 /// snapshot lookup plus batched write the guarded path needs. Out-of-unit
-/// reads never block on it: the scope only serializes writers.
+/// reads wait out this unit: they claim the same scope, so a solo write
+/// briefly serializes readers. The hold is two point lookups plus one
+/// fsync — strictly shorter than the history-sized snapshot plus batched
+/// write the guarded path holds the scope for, so solo latency never grows
+/// with history.
 ///
 /// Validation mirrors the Oracle `COMMIT_PUT` fast path: a predecessor that
 /// moved since the caller fetched it is an [`Error::Conflict`], exactly like

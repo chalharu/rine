@@ -96,7 +96,8 @@ pub trait SqlExecutor: Send + Sync {
     /// cross-node lock used by normal commits. A stale predecessor (live
     /// revision moved since the caller fetched it) is an
     /// [`crate::error::Error::Conflict`], exactly like the guarded path's
-    /// unique-index backstop.
+    /// unique-index backstop. The commit entry validates keys first, but
+    /// implementations re-validate defensively so direct calls stay safe.
     async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
         Ok(None)
     }
@@ -107,7 +108,8 @@ pub trait SqlExecutor: Send + Sync {
     /// the tombstone. A stale predecessor is an
     /// [`crate::error::Error::Conflict`], exactly like the guarded path.
     /// Defaults to `None` (unsupported); the guarded path covers deletes
-    /// then.
+    /// then. Key validation mirrors `try_commit_put`: the commit entry
+    /// validates first, implementations re-validate defensively.
     async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
         Ok(None)
     }

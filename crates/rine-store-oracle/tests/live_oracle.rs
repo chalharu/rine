@@ -164,8 +164,8 @@ async fn live_backend_crud_and_compact() {
 
 /// Solo delete/overwrite parity on live XE: tombstone deletes, absent-key
 /// no-ops, stale predecessors conflicting, and lease attach surviving the
-/// commit. Passes through the guarded path today; the `COMMIT_DEL` fast
-/// path must preserve every assertion.
+/// commit. Runs through the commit entry, so the `COMMIT_DEL` fast path
+/// serves these; every assertion must hold on that path.
 #[tokio::test]
 async fn live_solo_delete_parity() {
     if !live_enabled() {

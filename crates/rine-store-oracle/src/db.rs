@@ -32,7 +32,7 @@ use rine_etcd::{
     backend::{BackendFactory, Event, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken};
+use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken, check_sql_key};
 
 /// At most this many concurrent Oracle sessions (small-XE friendly);
 /// extra checkouts wait instead of failing, which backpressures bursts.
@@ -776,7 +776,12 @@ impl SqlExecutor for OracleDb {
         else {
             return Ok(None);
         };
-        let key = String::from_utf8_lossy(&event.key).into_owned();
+        // Defensive: the commit entry validates first, but a direct call
+        // must still refuse keys the VARCHAR2(630) column cannot store.
+        check_sql_key(&event.key)?;
+        let key = std::str::from_utf8(&event.key)
+            .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?
+            .to_owned();
         let value = kv.value.clone();
         let expected = event.prev_kv.as_ref().map(|kv| kv.mod_revision);
         let create = (kv.create_revision != event.revision).then_some(kv.create_revision);
@@ -818,6 +823,9 @@ impl SqlExecutor for OracleDb {
         if !event.deleted || event.kv.is_some() {
             return Ok(None);
         }
+        // Defensive, like `try_commit_put`: the commit entry validates
+        // first, but a direct call must still refuse unrepresentable keys.
+        check_sql_key(&event.key)?;
         let key = std::str::from_utf8(&event.key)
             .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?;
         let key = key.to_owned();

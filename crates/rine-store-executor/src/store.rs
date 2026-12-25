@@ -1093,7 +1093,7 @@ fn key_str(key: &[u8]) -> String {
 /// colliding. The in-memory backend keeps raw byte keys and is unaffected.
 const MAX_SQL_KEY_BYTES: usize = 630;
 
-fn check_sql_key(key: &[u8]) -> Result<()> {
+pub fn check_sql_key(key: &[u8]) -> Result<()> {
     let s = std::str::from_utf8(key)
         .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?;
     if s.len() > MAX_SQL_KEY_BYTES {
@@ -1674,6 +1674,7 @@ mod tests {
         probe_err: bool,
         fast: bool,
         fast_delete: bool,
+        fail_fast: bool,
     }
 
     impl RacyExec {
@@ -1688,6 +1689,7 @@ mod tests {
                 probe_err: false,
                 fast: false,
                 fast_delete: false,
+                fail_fast: false,
             }
         }
     }
@@ -1695,9 +1697,15 @@ mod tests {
     #[async_trait]
     impl SqlExecutor for RacyExec {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
+            if self.fail_fast {
+                return Err(Error::Backend("fast path failed".into()));
+            }
             Ok(self.fast.then_some(7))
         }
         async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
+            if self.fail_fast {
+                return Err(Error::Backend("fast path failed".into()));
+            }
             Ok(self.fast_delete.then_some(9))
         }
         async fn execute(
@@ -1972,6 +1980,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rev, 9);
+    }
+
+    /// Fast-path commits advance the counters exactly like guarded ones:
+    /// history on every commit, live only when a key appears or disappears.
+    /// A fast-path failure surfaces the error with both counters untouched.
+    #[tokio::test]
+    async fn commit_solo_fast_paths_advance_stats_after_commit() {
+        let stats_of = |backend: &SqlBackend<RacyExec, TestDialect>| {
+            (
+                backend.stats.history.load(Ordering::SeqCst),
+                backend.stats.live.load(Ordering::SeqCst),
+            )
+        };
+        // Fresh put: history and live both advance.
+        let mut exec = RacyExec::new(0);
+        exec.fast = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        backend
+            .commit(ReadSet::default(), vec![put_event("m1")])
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, 1));
+        // Overwrite with a predecessor: history only, the key was live.
+        let mut over = put_event("m1");
+        over.prev_kv = over.kv.clone();
+        backend
+            .commit(ReadSet::default(), vec![over])
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (2, 1));
+        // Delete of a live key: history advances, live retreats.
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let key = Bytes::from("m1");
+        backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 3,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(KeyValue {
+                        key,
+                        value: Bytes::from("v"),
+                        create_revision: 1,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, -1));
+        // Fast-path failure: the error surfaces, counters untouched.
+        let mut exec = RacyExec::new(0);
+        exec.fast = true;
+        exec.fail_fast = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let err = backend
+            .commit(ReadSet::default(), vec![put_event("m9")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+        assert_eq!(stats_of(&backend), (0, 0));
     }
 
     /// The single-Put fast path assigns the executor's revision directly.
