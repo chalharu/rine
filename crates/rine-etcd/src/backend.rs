@@ -211,8 +211,10 @@ pub trait Backend: Send + Sync + 'static {
     /// Unconditional means last-writer-wins: no read set is recorded and a
     /// concurrently moved predecessor never conflicts (it links onto the
     /// latest state instead), unlike [`commit`](Self::commit)'s optimistic
-    /// guards. Like `commit`, dropping the returned future never leaves
-    /// storage or watch publication incomplete. The default composes
+    /// guards. The commit step carries `commit`'s cancel-safety; the
+    /// post-commit lease steps are best-effort like the KV layer's
+    /// existing post-commit lease handling (a lease failure surfaces but
+    /// never unpublishes the write). The default composes
     /// [`list`](Self::list), [`commit`](Self::commit) and the lease
     /// primitives (same round trips as the KV layer's fetch-then-commit
     /// flow); backends with a real commit unit override this to fold
@@ -263,8 +265,8 @@ pub trait Backend: Send + Sync + 'static {
         if old_lease != 0 {
             self.lease_detach(old_lease, &req.key).await?;
         }
-        if lease != 0 {
-            self.lease_attach(lease, req.key.to_vec()).await?;
+        if lease != 0 && !self.lease_attach(lease, req.key.to_vec()).await? {
+            return Err(Error::LeaseNotFound(lease));
         }
         Ok(PutOneResponse {
             revision: fresh,
