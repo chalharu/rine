@@ -2059,11 +2059,13 @@ mod eval_tests {
 
     /// Commit gate for cancellation tests: blocks `commit`/`commit_batch`
     /// until released, so a group can be held mid-flight deterministically.
+    /// Counts `list` calls so prefetch-round tests can prove reuse.
     struct GateBackend {
         inner: MemoryBackend,
         entered: std::sync::atomic::AtomicBool,
         released: std::sync::atomic::AtomicBool,
         release: tokio::sync::Notify,
+        lists: std::sync::atomic::AtomicUsize,
     }
     #[async_trait::async_trait]
     impl Backend for GateBackend {
@@ -2079,6 +2081,7 @@ mod eval_tests {
             range_end: Option<&[u8]>,
             opts: ListOptions,
         ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list(prefix, range_end, opts).await
         }
         async fn commit(
@@ -2110,6 +2113,96 @@ mod eval_tests {
         }
         async fn storage_stats(&self) -> crate::error::Result<crate::backend::StorageStats> {
             self.inner.storage_stats().await
+        }
+        fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.validate_key(key)
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
+    /// Backend whose `list` always fails: models a storage outage for the
+    /// prefetch-amplification test. Counts calls so the test can prove the
+    /// failure path runs a bounded number of rounds, never a retry loop.
+    struct FailListBackend {
+        inner: MemoryBackend,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Backend for FailListBackend {
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn list(
+            &self,
+            _prefix: &[u8],
+            _range_end: Option<&[u8]>,
+            _opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Backend(Box::new(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "outage",
+            ))))
+        }
+        async fn commit(
+            &self,
+            reads: ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.inner.commit(reads, events).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
         }
         fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
             self.inner.validate_key(key)
@@ -2218,6 +2311,66 @@ mod eval_tests {
         );
     }
 
+    /// A solo transaction reuses a non-empty group prefetch instead of
+    /// re-reading: exactly one backend round serves the whole build.
+    #[tokio::test]
+    async fn solo_txn_reuses_nonempty_group_prefetch() {
+        use crate::etcdserverpb::{RequestOp, TxnRequest, request_op::Request};
+        let gate = Arc::new(GateBackend {
+            inner: MemoryBackend::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(true),
+            release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut svc = service().await;
+        svc.backend = gate.clone();
+        seed(&svc, b"k", b"v").await;
+        let req = TxnRequest {
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"k", b"v2"))),
+            }],
+            ..Default::default()
+        };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let built = svc.build_group_jobs(vec![PendingRpc::Txn(req, tx)]).await;
+        assert_eq!(built.len(), 1);
+        assert_eq!(
+            gate.lists.load(Ordering::SeqCst),
+            1,
+            "group prefetch round serves the solo build with no re-read"
+        );
+    }
+
+    /// A backend outage does not amplify into repeated prefetch rounds: the
+    /// group round fails, the solo round fails once, the build read fails,
+    /// and the transaction errors out — three reads total, no retry loop.
+    #[tokio::test]
+    async fn failed_prefetch_does_not_amplify() {
+        use crate::etcdserverpb::{RequestOp, TxnRequest, request_op::Request};
+        let backend = Arc::new(FailListBackend {
+            inner: MemoryBackend::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut svc = service().await;
+        svc.backend = backend.clone();
+        let req = TxnRequest {
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"k", b"v"))),
+            }],
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let built = svc.build_group_jobs(vec![PendingRpc::Txn(req, tx)]).await;
+        assert!(built.is_empty());
+        rx.await.unwrap().unwrap_err();
+        assert_eq!(
+            backend.lists.load(Ordering::SeqCst),
+            3,
+            "group round + solo round + build read, then the error surfaces"
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_leader_does_not_drop_queued_joiners() {
         use std::time::Duration;
@@ -2226,6 +2379,7 @@ mod eval_tests {
             entered: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
@@ -2363,6 +2517,7 @@ mod eval_tests {
             entered: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut svc = service().await;
         svc.backend = gate.clone();
