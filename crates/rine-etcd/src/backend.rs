@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 pub type Revision = i64;
-pub type LeaseId = i64;
+pub use crate::error::LeaseId;
 
 /// Mutual exclusion between user writes and lease expiry/revoke.
 /// Owned by the server and shared by the RPC services and `LeaseManager`;

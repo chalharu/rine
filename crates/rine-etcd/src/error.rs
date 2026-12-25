@@ -1,6 +1,10 @@
 use thiserror::Error;
 
-use crate::backend::LeaseId;
+/// Lease identifier. Defined here (rather than in `backend`) so the error
+/// type stays dependency-free: `backend` already depends on `error`, and the
+/// reverse edge would be a module cycle. Re-exported from `backend` so the
+/// public path `rine_etcd::backend::LeaseId` is unchanged.
+pub type LeaseId = i64;
 
 #[derive(Debug, Error)]
 pub enum Error {
