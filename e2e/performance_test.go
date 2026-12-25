@@ -152,13 +152,15 @@ func (f *perfFixture) txnPhase() {
 	})
 }
 
-// Wide multi-op transaction: a version compare plus 20 puts in Then,
+// Wide multi-op transaction: a version compare plus 10 puts in Then,
 // exercising the transaction-tree prefetch (compare key plus every
-// branch put in one bounded round instead of one read per op).
+// branch put in one bounded round instead of one read per op). Ten is
+// the bottom of the 10-50 range: enough branch keys to matter, light
+// enough for a throttled Oracle XE to answer inside the op budget.
 // Split out of txnWidePhase to keep that method's nesting within the
 // project's cognitive-complexity budget.
 func (f *perfFixture) txnWideOp(rpc context.Context, key string) error {
-	puts := make([]clientv3.Op, 20)
+	puts := make([]clientv3.Op, 10)
 	for j := range puts {
 		puts[j] = clientv3.OpPut(key+"/"+strconv.Itoa(j), f.value)
 	}
@@ -176,8 +178,8 @@ func (f *perfFixture) txnWideOp(rpc context.Context, key string) error {
 	return nil
 }
 
-// Twenty puts per transaction over 200 dedicated keys (8 workers):
-// the prefetch round covers the compare key plus all 20 branch puts.
+// Ten puts per transaction over 200 dedicated keys (8 workers):
+// the prefetch round covers the compare key plus all 10 branch puts.
 func (f *perfFixture) txnWidePhase() {
 	f.t.Helper()
 	f.t.Run("TxnWide", func(t *testing.T) {
@@ -190,7 +192,7 @@ func (f *perfFixture) txnWidePhase() {
 		}
 		p50, p95, p99, rate, err := measure(ctx, 8, keys, f.txnWideOp, f.budgets)
 		noError(t, err)
-		t.Logf("%d wide txns (20 puts, 8 workers): %.1f ops/s, p50=%v p95=%v p99=%v",
+		t.Logf("%d wide txns (10 puts, 8 workers): %.1f ops/s, p50=%v p95=%v p99=%v",
 			widekeys, rate, p50, p95, p99)
 		perfResult(t, "TxnWide", float64(widekeys), rate, p50, p95, p99)
 	})
