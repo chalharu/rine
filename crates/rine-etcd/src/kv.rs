@@ -1698,6 +1698,114 @@ mod eval_tests {
         assert_eq!(svc.linger_delay(), std::time::Duration::from_millis(25));
     }
 
+    async fn seed(svc: &KvService, key: &[u8], value: &[u8]) {
+        let key = Bytes::copy_from_slice(key);
+        svc.backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 0,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key,
+                        value: Bytes::copy_from_slice(value),
+                        create_revision: 0,
+                        mod_revision: 0,
+                        version: 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Group prefetch walks the whole transaction tree: compares plus
+    /// put/delete/get keys in both branches, including nested transactions.
+    /// Range operations stay out (the point cache cannot serve them).
+    #[tokio::test]
+    async fn prefetch_collects_txn_branch_keys() {
+        use crate::etcdserverpb::request_op::Request;
+        let svc = service().await;
+        for (key, value) in [
+            (b"cmp".as_slice(), b"v".as_slice()),
+            (b"put".as_slice(), b"v".as_slice()),
+            (b"nested".as_slice(), b"v".as_slice()),
+        ] {
+            seed(&svc, key, value).await;
+        }
+        let op = |request: Request| RequestOp {
+            request: Some(request),
+        };
+        let req = TxnRequest {
+            compare: vec![Compare {
+                key: b"cmp".to_vec(),
+                ..Default::default()
+            }],
+            success: vec![
+                op(Request::RequestPut(PutRequest {
+                    key: b"put".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestRange(RangeRequest {
+                    key: b"get".to_vec(),
+                    ..Default::default()
+                })),
+                op(Request::RequestTxn(TxnRequest {
+                    success: vec![op(Request::RequestPut(PutRequest {
+                        key: b"nested".to_vec(),
+                        ..Default::default()
+                    }))],
+                    ..Default::default()
+                })),
+            ],
+            failure: vec![op(Request::RequestDeleteRange(DeleteRangeRequest {
+                key: b"del".to_vec(),
+                ..Default::default()
+            }))],
+        };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let pre = svc.prefetch(&[PendingRpc::Txn(req, tx)]).await;
+        for key in [b"cmp".as_slice(), b"put", b"nested", b"get", b"del"] {
+            assert!(pre.contains_key(key), "missing prefetch for {key:?}");
+        }
+        // Seeded keys resolve; missing keys map to None (per-build reads
+        // still run for them).
+        assert!(pre[&Bytes::from("put")].is_some());
+        assert!(pre[&Bytes::from("del")].is_none());
+    }
+
+    /// A stale prefetch is only a hint: the build records the stale
+    /// observation, and the commit revalidates it into a conflict instead
+    /// of committing over the rival write.
+    #[tokio::test]
+    async fn stale_prefetch_is_revalidated_as_conflict() {
+        let svc = service().await;
+        seed(&svc, b"s", b"v1").await;
+        let (_, rows, _) = svc
+            .backend
+            .list(b"s", None, ListOptions::default())
+            .await
+            .unwrap();
+        let stale_kv = rows.into_iter().next();
+        // Rival write moves the key after the prefetch-shaped snapshot.
+        seed(&svc, b"s", b"v2").await;
+        let mut batch = svc.batch().await;
+        let stale = HashMap::from([(Bytes::from("s"), stale_kv)]);
+        let mut slot = Some(&mut batch);
+        svc.fetch(b"s", None, ListOptions::default(), &mut slot, &[], &stale)
+            .await
+            .unwrap();
+        let err = svc
+            .backend
+            .commit(slot.unwrap().reads.clone(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict));
+    }
+
     /// Group sizes drive the solo streak: multi-request groups reset it,
     /// solo groups extend it.
     #[tokio::test]
