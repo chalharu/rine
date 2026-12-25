@@ -139,6 +139,118 @@ async fn sqlite_live_range_counts_only_visible_rows_before_limiting() {
     assert_eq!(count, 0);
 }
 
+/// The solo fast paths commit, validate, and conflict exactly like the
+/// guarded path, in one `BEGIN IMMEDIATE` unit each.
+#[tokio::test]
+async fn sqlite_solo_put_and_delete_fast_paths() {
+    use rine_etcd::{
+        backend::{Event, KeyValue},
+        error::Error,
+    };
+
+    let db = SqliteDb::open_in_memory().unwrap();
+    let b = SqliteBackend::new(Arc::new(db.clone()));
+    b.initialize().await.unwrap();
+    let key = Bytes::from("solo");
+    let put = |revision: i64, create: i64, prev: Option<KeyValue>| Event {
+        revision,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: create,
+            mod_revision: revision,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: prev,
+    };
+
+    // Fresh put takes the fast path.
+    let r1 = SqlExecutor::try_commit_put(&db, &put(2, 2, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r1 >= 2);
+    // A put over the now-live key with no predecessor is stale: conflict,
+    // like the guarded unique-index backstop.
+    let err = SqlExecutor::try_commit_put(&db, &put(r1 + 1, r1 + 1, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Overwrite with the fetched predecessor commits.
+    let (_, rows, _) = b.list(&key, None, ListOptions::default()).await.unwrap();
+    let prev = rows.into_iter().next().unwrap();
+    let mut over = put(
+        prev.mod_revision + 1,
+        prev.create_revision,
+        Some(prev.clone()),
+    );
+    if let Some(kv) = over.kv.as_mut() {
+        kv.version = prev.version + 1;
+    }
+    let r2 = SqlExecutor::try_commit_put(&db, &over)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r2 > r1);
+
+    // Delete with the fetched predecessor takes the fast path.
+    let (_, rows, _) = b.list(&key, None, ListOptions::default()).await.unwrap();
+    let prev = rows.into_iter().next().unwrap();
+    let del = Event {
+        revision: prev.mod_revision + 1,
+        key: key.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: Some(prev.clone()),
+    };
+    let r3 = SqlExecutor::try_commit_delete(&db, &del)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r3 > r2);
+    assert!(
+        b.list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    // The same predecessor is now stale: conflict, not a second tombstone.
+    let err = SqlExecutor::try_commit_delete(&db, &del).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Absent key with no predecessor: tombstone, like the guarded path
+    // (callers needing a no-op check existence first).
+    let gone = Event {
+        revision: r3 + 1,
+        key: Bytes::from("gone"),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let r4 = SqlExecutor::try_commit_delete(&db, &gone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r4 > r3);
+
+    // Shape guards: puts never take the delete path and vice versa.
+    assert!(
+        SqlExecutor::try_commit_delete(&db, &put(r4 + 1, r4 + 1, None))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SqlExecutor::try_commit_put(&db, &del)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn sqlite_driver_errors_are_typed() {
     use rine_etcd::error::Error;

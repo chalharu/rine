@@ -15,11 +15,13 @@ use std::{
 
 use async_trait::async_trait;
 use rine_etcd::{
-    backend::BackendFactory,
+    backend::{BackendFactory, Event, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken};
-use rusqlite::{ToSql, types::ToSqlOutput};
+use rine_store_executor::{Dialect as _, Row, SqlExecutor, SqlValue, UnitToken};
+use rusqlite::{OptionalExtension as _, ToSql, types::ToSqlOutput};
+
+use super::dialect::SqliteDialect;
 use tokio::sync::Mutex;
 
 /// The open commit unit's hold on `tx` plus the generation its token was
@@ -133,6 +135,48 @@ impl SqliteDb {
     {
         let guard = self.conn.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || op(&guard).map_err(cvt_error))
+            .await
+            .map_err(|e| Error::Backend(e.into()))?
+    }
+
+    /// Run [`commit_one`] for a single put or tombstone event. Reads the
+    /// staged fields (value, create revision, lease, version) and the
+    /// fetched predecessor; validation under the write scope decides
+    /// between the new revision and [`Error::Conflict`]. Returns `None`
+    /// without touching the database when a commit unit is already open:
+    /// the group path stages there instead.
+    async fn fast_commit_one(&self, event: &Event) -> Result<Option<Revision>> {
+        if self.unit.lock().unwrap().is_some() {
+            return Ok(None);
+        }
+        let key = std::str::from_utf8(&event.key)
+            .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?
+            .to_owned();
+        let commit = match &event.kv {
+            Some(kv) => SingleCommit {
+                key,
+                value: Some(kv.value.to_vec()),
+                deleted: event.deleted,
+                expected: event.prev_kv.as_ref().map(|kv| kv.mod_revision),
+                create: (kv.create_revision != event.revision).then_some(kv.create_revision),
+                lease: kv.lease,
+                version: kv.version,
+            },
+            None => SingleCommit {
+                key,
+                value: None,
+                deleted: event.deleted,
+                expected: event.prev_kv.as_ref().map(|kv| kv.mod_revision),
+                create: Some(0),
+                lease: 0,
+                version: 0,
+            },
+        };
+        // Claim the scope first, like the implicit-batch path: a rival unit
+        // cannot open between our check above and the unit's BEGIN.
+        let _scope = self.tx.clone().lock_owned().await;
+        let guard = self.conn.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || commit_one(&guard, &commit).map(Some))
             .await
             .map_err(|e| Error::Backend(e.into()))?
     }
@@ -332,8 +376,108 @@ fn read_col(row: &rusqlite::Row, idx: usize) -> Result<SqlValue, rusqlite::Error
     }
 }
 
+/// One solo-commit event staged for [`commit_one`]: the key, the tombstone
+/// flag (deletes carry no value and zeroed bookkeeping), the fetched
+/// predecessor revision to validate, and the staged row fields.
+struct SingleCommit {
+    key: String,
+    value: Option<Vec<u8>>,
+    deleted: bool,
+    expected: Option<i64>,
+    create: Option<i64>,
+    lease: i64,
+    version: i64,
+}
+
+/// Single-event commit unit for the solo fast paths: head plus predecessor
+/// lookup, expected-revision validation, predecessor link stamp, and the
+/// event row — all in one `BEGIN IMMEDIATE` unit (one fsync) instead of the
+/// snapshot lookup plus batched write the guarded path needs. Out-of-unit
+/// reads never block on it: the scope only serializes writers.
+///
+/// Validation mirrors the Oracle `COMMIT_PUT` fast path: a predecessor that
+/// moved since the caller fetched it is an [`Error::Conflict`], exactly like
+/// the guarded path's unique-index backstop. Tombstones (deletes) carry no
+/// value and zeroed revision bookkeeping, like `stage_events`. Point
+/// lookups only — the history-sized `GROUP BY` snapshot stays on the
+/// guarded path, so solo latency never grows with history.
+fn commit_one(conn: &rusqlite::Connection, commit: &SingleCommit) -> Result<Revision> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(cvt_error)?;
+    let r = (|| {
+        let (head_rev, head_id): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT created, id FROM rine ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(cvt_error)?
+            .unwrap_or((None, None));
+        let prev: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, CASE WHEN deleted = 0 THEN created END \
+                 FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+                [&commit.key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(cvt_error)?;
+        let live = prev.and_then(|(_, live)| live);
+        if live != commit.expected {
+            return Err(Error::Conflict);
+        }
+        let fresh = head_rev.unwrap_or(1).max(1) + 1;
+        let new_id = head_id.unwrap_or(1).max(1) + 1;
+        let previous = prev.map_or(0, |(id, _)| id);
+        if commit.expected.is_some() {
+            conn.execute(SqliteDialect::set_deleted_by_id_sql(), (new_id, previous))
+                .map_err(cvt_error)?;
+        }
+        conn.execute(
+            &SqliteDialect::insert_event_sql(),
+            rusqlite::params![
+                new_id,
+                commit.key,
+                fresh,
+                i64::from(commit.deleted),
+                commit.create.unwrap_or(fresh),
+                previous,
+                commit.lease,
+                commit.version,
+                commit.value.as_deref(),
+            ],
+        )
+        .map_err(cvt_error)?;
+        Ok(fresh)
+    })();
+    match r {
+        Ok(fresh) => {
+            conn.execute_batch("COMMIT").map_err(cvt_error)?;
+            Ok(fresh)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 #[async_trait]
 impl SqlExecutor for SqliteDb {
+    async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
+        if event.deleted || event.kv.is_none() {
+            return Ok(None);
+        }
+        self.fast_commit_one(event).await
+    }
+
+    async fn try_commit_delete(&self, event: &Event) -> Result<Option<Revision>> {
+        if !event.deleted || event.kv.is_some() {
+            return Ok(None);
+        }
+        self.fast_commit_one(event).await
+    }
+
     async fn execute_batch(
         &self,
         unit: Option<UnitToken>,

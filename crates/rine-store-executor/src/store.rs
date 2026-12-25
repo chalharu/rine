@@ -637,25 +637,31 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         out
     }
 
-    /// Previous solo-commit behavior, unchanged: the single-Put fast path
-    /// first, otherwise validation plus writes in one commit unit.
+    /// Previous solo-commit behavior, unchanged: the single-event fast paths
+    /// first (Put, then Delete), otherwise validation plus writes in one
+    /// commit unit.
     async fn commit_solo(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
         // The guarded path rides the same unit helper as the lease
         // read-modify-write cycles; publication follows the commit.
-        // (The helper takes the write lock itself, so the fast path below
-        // holds it directly instead of nesting the same mutex.)
+        // (The helper takes the write lock itself, so the fast paths below
+        // hold it directly instead of nesting the same mutex.)
         let guard = self.writes.clone().lock_owned().await;
         if let [event] = events.as_slice()
-            && !event.deleted
             && reads.ranges.is_empty()
             && reads.points.iter().all(|(key, revision)| {
                 *key == event.key && *revision == event.prev_kv.as_ref().map(|kv| kv.mod_revision)
             })
-            && let Some(fresh) = self.exec.try_commit_put(event).await?
+            && let Some(fresh) = if event.deleted {
+                self.exec.try_commit_delete(event).await?
+            } else {
+                self.exec.try_commit_put(event).await?
+            }
         {
             self.stats.history.fetch_add(1, Ordering::Relaxed);
-            if event.prev_kv.is_none() {
+            if event.prev_kv.is_none() && !event.deleted {
                 self.stats.live.fetch_add(1, Ordering::Relaxed);
+            } else if event.prev_kv.is_some() && event.deleted {
+                self.stats.live.fetch_add(-1, Ordering::Relaxed);
             }
             let _ = self.tx.send(vec![rebase(event.clone(), fresh)]);
             return Ok(fresh);
@@ -1667,6 +1673,7 @@ mod tests {
         short_results: Option<usize>,
         probe_err: bool,
         fast: bool,
+        fast_delete: bool,
     }
 
     impl RacyExec {
@@ -1680,6 +1687,7 @@ mod tests {
                 short_results: None,
                 probe_err: false,
                 fast: false,
+                fast_delete: false,
             }
         }
     }
@@ -1688,6 +1696,9 @@ mod tests {
     impl SqlExecutor for RacyExec {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
             Ok(self.fast.then_some(7))
+        }
+        async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
+            Ok(self.fast_delete.then_some(9))
         }
         async fn execute(
             &self,
@@ -1937,6 +1948,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
+    }
+
+    /// The single-delete fast path assigns the executor's revision directly,
+    /// symmetric with the single-Put one.
+    #[tokio::test]
+    async fn commit_takes_executor_fast_delete() {
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let key = Bytes::from("k");
+        let rev = backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev, 9);
     }
 
     /// The single-Put fast path assigns the executor's revision directly.
