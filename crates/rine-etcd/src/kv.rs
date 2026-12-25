@@ -1146,19 +1146,35 @@ impl KvService {
     /// put, single-key delete, and point get in both branches (nested
     /// transactions included). Range operations are excluded: the point
     /// cache cannot serve their limit/order handling.
+    /// Point keys one transaction's tree may read, entry at depth 0.
     fn txn_point_keys(req: &TxnRequest, out: &mut Vec<Bytes>) {
+        Self::txn_point_keys_at(req, 0, out);
+    }
+
+    /// Recursive worker: `depth` mirrors the build's nesting depth, so the
+    /// walk stops where the build would reject the nest instead of recursing
+    /// without bound. Stops pushing at `MAX_PREFETCH_KEYS` up front rather
+    /// than collecting the whole tree and truncating afterwards; anything
+    /// past the cap falls back to per-build reads.
+    fn txn_point_keys_at(req: &TxnRequest, depth: usize, out: &mut Vec<Bytes>) {
         for c in &req.compare {
+            if out.len() >= Self::MAX_PREFETCH_KEYS {
+                return;
+            }
             if c.range_end.is_empty() {
                 out.push(Bytes::copy_from_slice(&c.key));
             }
         }
         for op in req.success.iter().chain(&req.failure) {
-            Self::op_point_keys(op, out);
+            if out.len() >= Self::MAX_PREFETCH_KEYS {
+                return;
+            }
+            Self::op_point_keys(op, depth, out);
         }
     }
 
     /// Point keys one transaction operation may read, if any.
-    fn op_point_keys(op: &RequestOp, out: &mut Vec<Bytes>) {
+    fn op_point_keys(op: &RequestOp, depth: usize, out: &mut Vec<Bytes>) {
         use crate::etcdserverpb::request_op::Request;
         match op.request.as_ref() {
             Some(Request::RequestPut(p)) => out.push(Bytes::copy_from_slice(&p.key)),
@@ -1168,7 +1184,11 @@ impl KvService {
             Some(Request::RequestRange(r)) if r.range_end.is_empty() && r.revision <= 0 => {
                 out.push(Bytes::copy_from_slice(&r.key));
             }
-            Some(Request::RequestTxn(t)) => Self::txn_point_keys(t, out),
+            // Same cutoff as the build (`depth > MAX_TXN_DEPTH` rejects):
+            // a deeper nest fails at build, so its keys are never read.
+            Some(Request::RequestTxn(t)) if depth < MAX_TXN_DEPTH => {
+                Self::txn_point_keys_at(t, depth + 1, out);
+            }
             _ => {}
         }
     }
@@ -1790,6 +1810,92 @@ mod tests {
     }
 
     #[test]
+    fn txn_point_keys_stops_at_max_depth() {
+        use crate::etcdserverpb::{PutRequest, RequestOp, TxnRequest, request_op::Request};
+        use std::collections::HashSet;
+        let put = |key: Vec<u8>| RequestOp {
+            request: Some(Request::RequestPut(PutRequest {
+                key,
+                ..Default::default()
+            })),
+        };
+        // Twelve nested layers, one key per layer; the build evaluates
+        // depths 0..=MAX_TXN_DEPTH and rejects deeper nests.
+        let mut inner = TxnRequest {
+            success: vec![put(b"depth-12".to_vec())],
+            ..Default::default()
+        };
+        for d in (0..12).rev() {
+            inner = TxnRequest {
+                success: vec![
+                    put(format!("depth-{d}").into_bytes()),
+                    RequestOp {
+                        request: Some(Request::RequestTxn(inner)),
+                    },
+                ],
+                ..Default::default()
+            };
+        }
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&inner, &mut keys);
+        let got: HashSet<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        for d in 0..=MAX_TXN_DEPTH {
+            assert!(
+                got.contains(&format!("depth-{d}").into_bytes()),
+                "depth {d} collected"
+            );
+        }
+        for d in (MAX_TXN_DEPTH + 1)..=12 {
+            assert!(
+                !got.contains(&format!("depth-{d}").into_bytes()),
+                "depth {d} cut off"
+            );
+        }
+    }
+
+    #[test]
+    fn txn_point_keys_truncates_at_cap() {
+        use crate::etcdserverpb::{PutRequest, RequestOp, TxnRequest, request_op::Request};
+        let req = TxnRequest {
+            success: (0..600)
+                .map(|i| RequestOp {
+                    request: Some(Request::RequestPut(PutRequest {
+                        key: format!("cap-{i:04}").into_bytes(),
+                        ..Default::default()
+                    })),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&req, &mut keys);
+        // Early truncation: exactly the cap, never the full 600.
+        assert_eq!(keys.len(), KvService::MAX_PREFETCH_KEYS);
+    }
+
+    #[test]
+    fn txn_point_keys_covers_failure_branch_and_defers_validation() {
+        use crate::etcdserverpb::{PutRequest, RequestOp, TxnRequest, request_op::Request};
+        let put = |key: Vec<u8>| RequestOp {
+            request: Some(Request::RequestPut(PutRequest {
+                key,
+                ..Default::default()
+            })),
+        };
+        // Invalid keys are collected raw here; prefetch_keys rejects them
+        // via validate_key before any backend read (see next test).
+        let req = TxnRequest {
+            failure: vec![put(b"failure-put".to_vec()), put(vec![0xff, 0xfe])],
+            ..Default::default()
+        };
+        let mut keys = Vec::new();
+        KvService::txn_point_keys(&req, &mut keys);
+        let got: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        assert!(got.contains(&b"failure-put".to_vec()));
+        assert!(got.contains(&vec![0xff, 0xfe]));
+    }
+
+    #[test]
     fn retarget_rewrites_nested_txn_headers() {
         let mut op = ResponseOp {
             response: Some(Response::ResponseTxn(crate::etcdserverpb::TxnResponse {
@@ -2008,11 +2114,7 @@ mod eval_tests {
         fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
             self.inner.validate_key(key)
         }
-        async fn events(
-            &self,
-            from: Revision,
-            to: Revision,
-        ) -> crate::error::Result<Vec<Event>> {
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
             self.inner.events(from, to).await
         }
         fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
@@ -2091,6 +2193,31 @@ mod eval_tests {
     /// A client timeout cancels only its own wait: the drained group keeps
     /// running detached, so a joiner queued into the same group is still
     /// answered instead of dropped with `Internal`.
+    #[tokio::test]
+    async fn prefetch_keys_tolerates_collected_invalid_keys() {
+        // Collection passes keys through raw; the permissive memory
+        // backend reads them as misses, while SQL backends filter them in
+        // prefetch_keys' validate_key retain. Either way an invalid
+        // collected key never fails the prefetch round.
+        let svc = service().await;
+        seed(&svc, b"valid", b"v").await;
+        let out = svc
+            .prefetch_keys(&[Bytes::from_static(b"valid"), Bytes::from(vec![0xff, 0xfe])])
+            .await;
+        assert_eq!(
+            out.get(&Bytes::from_static(b"valid"))
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .key,
+            Bytes::from_static(b"valid")
+        );
+        assert!(
+            out.get(&Bytes::from(vec![0xff, 0xfe])).unwrap().is_none(),
+            "invalid key reads as a miss on a permissive backend"
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_leader_does_not_drop_queued_joiners() {
         use std::time::Duration;
@@ -2247,8 +2374,7 @@ mod eval_tests {
         let leader = {
             let svc = svc.clone();
             tokio::spawn(async move {
-                svc.submit(PendingRpc::Put(put_req(b"la", b"v"), tx))
-                    .await;
+                svc.submit(PendingRpc::Put(put_req(b"la", b"v"), tx)).await;
             })
         };
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2276,8 +2402,7 @@ mod eval_tests {
         // A subsequent unrelated write executes alone: the cancelled job
         // was consumed, not left pending to complete later.
         let (tx, rx) = tokio::sync::oneshot::channel();
-        svc.submit(PendingRpc::Put(put_req(b"lb", b"v"), tx))
-            .await;
+        svc.submit(PendingRpc::Put(put_req(b"lb", b"v"), tx)).await;
         rx.await.unwrap().unwrap();
         let (_, rows, _) = svc
             .backend
