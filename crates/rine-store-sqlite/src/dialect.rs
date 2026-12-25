@@ -34,6 +34,9 @@ impl Dialect for SqliteDialect {
             // concurrent creator's `AlreadyExists` is tolerated.
             "CREATE INDEX rine_live_name_index ON rine(name) \
             WHERE deleted = 0",
+            // Revision-ordered scan for watch replay and compaction deletes:
+            // history grows unboundedly, so range on `created` must not scan.
+            "CREATE INDEX rine_created_index ON rine(created)",
         ]
     }
 
@@ -59,13 +62,6 @@ impl Dialect for SqliteDialect {
 
     fn bind(_: usize) -> String {
         "?".into()
-    }
-
-    fn events_sql() -> String {
-        format!(
-            "SELECT {COLS} FROM rine WHERE created >= ? AND created <= ? ORDER BY id",
-            COLS = Self::cols(),
-        )
     }
 
     /// Commit lookup in one statement, mirroring the Oracle fast path:
@@ -142,7 +138,7 @@ mod tests {
         let owned = [
             SqliteDialect::list_history_sql(Some(b"x")),
             SqliteDialect::commit_state_sql(2),
-            SqliteDialect::events_sql(),
+            SqliteDialect::events_with_prev_sql(),
             rows.unwrap(),
             count.unwrap(),
             SqliteDialect::lease_update_sql(),

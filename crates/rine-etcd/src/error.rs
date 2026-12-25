@@ -24,6 +24,11 @@ pub enum Error {
     /// (worth a bounded retry).
     #[error("lock contention: {0}")]
     LockContention(String),
+    /// SQL backends store keys in `VARCHAR2(630)`: non-UTF-8 keys would be
+    /// mangled by a lossy conversion and overlong keys would fail inside
+    /// Oracle. Both are rejected explicitly at the backend boundary instead.
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -40,6 +45,7 @@ pub fn status_err(e: Error) -> tonic::Status {
         }
         Error::Conflict => tonic::Status::aborted("storage revision changed during transaction"),
         Error::Backend(s) => tonic::Status::internal(s.to_string()),
+        Error::InvalidKey(s) => tonic::Status::invalid_argument(s),
         Error::TableMissing(s) | Error::AlreadyExists(s) | Error::LockContention(s) => {
             tonic::Status::internal(s)
         }
@@ -76,6 +82,10 @@ mod status_tests {
         assert_eq!(
             status_err(Error::LockContention("l".into())).code(),
             tonic::Code::Internal
+        );
+        assert_eq!(
+            status_err(Error::InvalidKey("k".into())).code(),
+            tonic::Code::InvalidArgument
         );
     }
 }

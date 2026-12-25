@@ -169,7 +169,13 @@ async fn tls_listener_serves_https_health_and_metrics() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap(),
     );
-    let mut config = rustls::ClientConfig::builder()
+    // Same pinned `ring` provider the server uses; the provider-level
+    // deprecation (post-quantum) is a deliberate future migration.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

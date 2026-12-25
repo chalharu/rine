@@ -90,12 +90,21 @@ func newPerfFixture(t *testing.T, c *clientv3.Client, p string, budgets perfBudg
 	return &perfFixture{t: t, c: c, p: p, budgets: budgets, requests: requests, workers: workers, value: value, keys: keys}
 }
 
-func (f *perfFixture) run(op func(context.Context, string) error) {
+// Machine-readable result line for the perf-compare harness (median over
+// runs in CI). The human-readable Logf lines stay for direct reading.
+func perfResult(t *testing.T, phase string, ops, rate float64, p50, p95, p99 time.Duration) {
+	t.Helper()
+	t.Logf("PERFRESULT phase=%s ops=%.0f rate=%.1f p50=%v p95=%v p99=%v",
+		phase, ops, rate, p50, p95, p99)
+}
+
+func (f *perfFixture) run(phase string, op func(context.Context, string) error) {
 	f.t.Helper()
 	p50, p95, p99, rate, err := measure(f.t.Context(), f.workers, f.keys, op, f.budgets)
 	noError(f.t, err)
 	f.t.Logf("%d requests, %d workers: %.1f ops/s, p50=%v p95=%v p99=%v",
 		f.requests, f.workers, rate, p50, p95, p99)
+	perfResult(f.t, phase, float64(f.requests), rate, p50, p95, p99)
 	if f.budgets.maxP99 > 0 && p99 > f.budgets.maxP99 {
 		f.t.Errorf("p99 %v exceeds budget %v", p99, f.budgets.maxP99)
 	}
@@ -108,7 +117,7 @@ func (f *perfFixture) putPhase() bool {
 	f.t.Helper()
 	complete := false
 	f.t.Run("Put", func(t *testing.T) {
-		f.run(func(ctx context.Context, key string) error {
+		f.run("Put", func(ctx context.Context, key string) error {
 			_, err := f.c.Put(ctx, key, f.value)
 			return err
 		})
@@ -123,7 +132,7 @@ func (f *perfFixture) txnPhase() {
 	// the same key. Exercises the per-key revalidation path (compare key
 	// == written key), the dominant txn shape of the apiserver.
 	f.t.Run("Txn", func(t *testing.T) {
-		f.run(func(ctx context.Context, key string) error {
+		f.run("Txn", func(ctx context.Context, key string) error {
 			key = key + "/txn"
 			resp, err := f.c.Txn(ctx).If(
 				clientv3.Compare(clientv3.Version(key), "=", 0),
@@ -143,10 +152,60 @@ func (f *perfFixture) txnPhase() {
 	})
 }
 
+// One apiserver-style CAS: Get then conditional Put on ModRevision
+// (2 RPCs on a 2-byte value). Split out of casRun to keep that method's
+// nesting within the project's cognitive-complexity budget.
+func (f *perfFixture) casOnceOp(rpc context.Context, key string) error {
+	g, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(g.Kvs) != 1 {
+		return fmt.Errorf("cas setup: %q has %d kvs", key, len(g.Kvs))
+	}
+	txn, err := f.c.Txn(rpc).If(
+		clientv3.Compare(clientv3.ModRevision(key), "=", g.Kvs[0].ModRevision),
+	).Then(
+		clientv3.OpPut(key, "v1"),
+	).Commit()
+	if err != nil {
+		return err
+	}
+	if !txn.Succeeded {
+		return fmt.Errorf("cas key %q lost its compare", key)
+	}
+	return nil
+}
+
+// apiserver steady state: small-value CAS on ModRevision. Keys are
+// partitioned by worker (key i runs on worker i%workers), so there is
+// no cross-worker contention; the sequential variant shows single-flight
+// latency, the parallel one read parallelism. Dedicated keys keep the Put
+// phase values untouched for Get below.
+func (f *perfFixture) casRun(name string, workers, nkeys int) {
+	f.t.Helper()
+	f.t.Run(name, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		keys := make([]string, nkeys)
+		for i := range keys {
+			keys[i] = f.p + "c/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], "v0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p50, p95, p99, rate, err := measure(ctx, workers, keys, f.casOnceOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d mod-revision CAS updates (%d workers, small values): %.1f ops/s, p50=%v p95=%v p99=%v",
+			nkeys, workers, rate, p50, p95, p99)
+		perfResult(t, name, float64(nkeys), rate, p50, p95, p99)
+	})
+}
+
 func (f *perfFixture) getPhase() {
 	f.t.Helper()
 	f.t.Run("Get", func(t *testing.T) {
-		f.run(func(ctx context.Context, key string) error {
+		f.run("Get", func(ctx context.Context, key string) error {
 			r, err := f.c.Get(ctx, key)
 			if err != nil {
 				return err
@@ -183,8 +242,15 @@ func (f *perfFixture) rangePhase() {
 				t.Fatalf("prefix scan: got %d rows count %d, want 100 rows count %d", len(r.Kvs), r.Count, rangekeys)
 			}
 		}
+		var total time.Duration
+		for _, d := range lat {
+			total += d
+		}
 		slices.Sort(lat)
-		t.Logf("%d prefix scans (limit 100 over %d keys): p50=%v p99=%v", scans, rangekeys, lat[len(lat)/2], lat[len(lat)-1])
+		p50, p95, p99 := lat[len(lat)/2], lat[(len(lat)*95+99)/100-1], lat[len(lat)-1]
+		t.Logf("%d prefix scans (limit 100 over %d keys, 1 RPC each): %.1f scans/s, p50=%v p95=%v p99=%v",
+			scans, rangekeys, float64(scans)/total.Seconds(), p50, p95, p99)
+		perfResult(t, "Range", float64(scans), float64(scans)/total.Seconds(), p50, p95, p99)
 	})
 }
 
@@ -227,7 +293,79 @@ func (f *perfFixture) watchPhase() {
 		}
 		elapsed := time.Since(start)
 		t.Logf("%d puts + %d events: %.1f events/s, elapsed %v", events, got, float64(got)/elapsed.Seconds(), elapsed)
+		perfResult(t, "Watch", float64(events), float64(got)/elapsed.Seconds(), 0, 0, 0)
 	})
+}
+
+func (f *perfFixture) watchFanoutPhase() {
+	f.t.Helper()
+	f.t.Run("WatchFanout", func(t *testing.T) {
+		// apiserver fan-out: several watchers on the same prefix, one
+		// writer. Measures end-to-end delivery delay to every watcher.
+		wctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		const watchers = 5
+		const events = 100
+		ws := make([]clientv3.WatchChan, watchers)
+		for i := range ws {
+			ws[i] = f.c.Watch(wctx, f.p+"f/", clientv3.WithPrefix(), clientv3.WithCreatedNotify())
+			f.awaitWatchCreated(t, wctx, ws[i], i)
+		}
+		start := time.Now()
+		for i := range events {
+			if _, err := f.c.Put(wctx, f.p+"f/"+strconv.Itoa(i), f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Delivery lag isolated from put throughput: time from the last
+		// put to every watcher caught up.
+		putDone := time.Now()
+		for i := range ws {
+			f.drainWatcher(t, wctx, ws[i], i, events)
+		}
+		drain := time.Since(putDone)
+		elapsed := time.Since(start)
+		t.Logf("%d watchers x %d events: %.1f events/s per watcher, elapsed %v (post-put drain %v)",
+			watchers, events, float64(events)/elapsed.Seconds(), elapsed, drain)
+		perfResult(t, "WatchFanout", float64(watchers*events), float64(events)/elapsed.Seconds(), 0, 0, 0)
+		t.Logf("PERFRESULT_DRAIN phase=WatchFanout drain=%v", drain)
+	})
+}
+
+// awaitWatchCreated waits for one watcher's creation response. Split out
+// of watchFanoutPhase to keep that method's nesting within the project's
+// cognitive-complexity budget.
+func (f *perfFixture) awaitWatchCreated(t *testing.T, wctx context.Context, ch clientv3.WatchChan, index int) {
+	t.Helper()
+	select {
+	case r := <-ch:
+		if !r.Created {
+			t.Fatalf("watcher %d: expected creation response, got %+v", index, r)
+		}
+	case <-wctx.Done():
+		t.Fatalf("watcher %d: waiting for creation: %v", index, wctx.Err())
+	}
+}
+
+// drainWatcher collects events watcher events, failing on close, error, or
+// timeout. Split out of watchFanoutPhase for the same reason as above.
+func (f *perfFixture) drainWatcher(t *testing.T, wctx context.Context, ch clientv3.WatchChan, index, events int) {
+	t.Helper()
+	got := 0
+	for got < events {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				t.Fatalf("watcher %d closed after %d/%d events", index, got, events)
+			}
+			if err := r.Err(); err != nil {
+				t.Fatal(err)
+			}
+			got += len(r.Events)
+		case <-wctx.Done():
+			t.Fatalf("watcher %d: waiting for events: %v (got %d/%d)", index, wctx.Err(), got, events)
+		}
+	}
 }
 
 func (f *perfFixture) leaseExpiryPhase() {
@@ -266,7 +404,83 @@ func (f *perfFixture) leaseExpiryPhase() {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		t.Logf("300-key expiry drained in %v", time.Since(start))
+		drain := time.Since(start)
+		t.Logf("300-key expiry drained in %v", drain)
+		perfResult(t, "LeaseExpiry", 300, 300/drain.Seconds(), 0, 0, 0)
+	})
+}
+
+type mixedOutcome struct {
+	rate          float64
+	p50, p95, p99 time.Duration
+	err           error
+}
+
+// One mixed-load Get: exact key and value match. Split out of
+// getListPhase to keep that method's nesting within the project's
+// cognitive-complexity budget.
+func (f *perfFixture) mixedGetOp(rpc context.Context, key string) error {
+	r, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(r.Kvs) != 1 || string(r.Kvs[0].Key) != key || string(r.Kvs[0].Value) != f.value {
+		return fmt.Errorf("incorrect Get result for %q", key)
+	}
+	return nil
+}
+
+// One mixed-load prefix scan: 100 rows with the exact total. Split out
+// of getListPhase for the same reason.
+func (f *perfFixture) mixedListOp(listkeys int) func(context.Context, string) error {
+	return func(rpc context.Context, _ string) error {
+		r, err := f.c.Get(rpc, f.p+"g/", clientv3.WithPrefix(), clientv3.WithLimit(100))
+		if err != nil {
+			return err
+		}
+		if len(r.Kvs) != 100 || r.Count != int64(listkeys) {
+			return fmt.Errorf("prefix scan: got %d rows count %d", len(r.Kvs), r.Count)
+		}
+		return nil
+	}
+}
+
+// Concurrent point Gets and prefix Lists sharing the server: with
+// snapshot reads there is no read-side exclusion, so mixed read
+// load must proceed in parallel. Reports both rates from one window.
+func (f *perfFixture) getListPhase() {
+	f.t.Helper()
+	f.t.Run("GetList", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const listkeys = 500
+		for i := range listkeys {
+			if _, err := f.c.Put(ctx, f.p+"g/"+strconv.Itoa(i), f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		getCh := make(chan mixedOutcome, 1)
+		listCh := make(chan mixedOutcome, 1)
+		go func() {
+			p50, p95, p99, rate, err := measure(ctx, 8, f.keys, f.mixedGetOp, f.budgets)
+			getCh <- mixedOutcome{rate, p50, p95, p99, err}
+		}()
+		scans := make([]string, 200)
+		for i := range scans {
+			scans[i] = strconv.Itoa(i)
+		}
+		go func() {
+			p50, p95, p99, rate, err := measure(ctx, 4, scans, f.mixedListOp(listkeys), f.budgets)
+			listCh <- mixedOutcome{rate, p50, p95, p99, err}
+		}()
+		g := <-getCh
+		l := <-listCh
+		noError(t, g.err)
+		noError(t, l.err)
+		t.Logf("mixed load: Get %.1f ops/s (p50=%v p95=%v p99=%v) + List %.1f scans/s (p50=%v p95=%v p99=%v)",
+			g.rate, g.p50, g.p95, g.p99, l.rate, l.p50, l.p95, l.p99)
+		perfResult(t, "GetMixed", float64(len(f.keys)), g.rate, g.p50, g.p95, g.p99)
+		perfResult(t, "ListMixed", float64(len(scans)), l.rate, l.p50, l.p95, l.p99)
 	})
 }
 
@@ -306,9 +520,13 @@ func TestPerformance(t *testing.T) {
 			return
 		}
 		f.txnPhase()
+		f.casRun("CAS", 1, 200)
+		f.casRun("CASParallel", 8, 200)
 		f.getPhase()
 		f.rangePhase()
+		f.getListPhase()
 		f.watchPhase()
+		f.watchFanoutPhase()
 		f.leaseExpiryPhase()
 	})
 }

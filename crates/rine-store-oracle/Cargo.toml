@@ -17,6 +17,7 @@ oracledb.workspace = true
 rine-etcd.workspace = true
 rine-store-executor.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

@@ -12,13 +12,17 @@
 //! derive from the same total revision order and share the per-watcher
 //! `next_rev` cursor, so deliveries are gap-free and duplicate-free.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    backend::{Backend, Event, header, in_range},
+    backend::{Backend, Event, Revision, header, in_range},
     error::{Error, status_err},
     etcdserverpb::{
         WatchCancelRequest, WatchCreateRequest, WatchProgressRequest, WatchRequest, WatchResponse,
@@ -30,11 +34,123 @@ use crate::{
 };
 
 /// Cross-instance catch-up cadence: bounds the extra delay before a rival
-/// node's commit reaches local watchers. One range scan per stream per tick.
+/// node's commit reaches local watchers.
 const CATCH_UP_INTERVAL: Duration = Duration::from_millis(200);
 /// Revisions fetched per catch-up tick: bounds one catch-up after a long
 /// broadcast outage; the cursor simply resumes on the next tick.
 const CATCH_UP_MAX_SPAN: i64 = 512;
+/// Shared revision cache TTL: worst-case extra delay for a rival commit is
+/// `CATCH_UP_INTERVAL + REVISION_TTL`.
+const REVISION_TTL: Duration = Duration::from_millis(50);
+/// Shared events cache TTL, keyed by `(from, to)`. Events are immutable, so
+/// a cached range stays correct; a compaction that lands inside the TTL may
+/// delay the `Compacted` cancel until the cursor advances past the cache.
+const EVENTS_TTL: Duration = Duration::from_millis(200);
+/// Maximum decoded event bytes retained across all cached ranges (see
+/// `SharedWatchPoll`): sharing covers ticks, not history.
+const EVENTS_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Decoded size of one event for the retention budget (keys plus values,
+/// including the previous value when present).
+fn event_bytes(e: &Event) -> usize {
+    e.key.len()
+        + e.kv.as_ref().map(|kv| kv.value.len()).unwrap_or(0)
+        + e.prev_kv
+            .as_ref()
+            .map(|kv| kv.key.len() + kv.value.len())
+            .unwrap_or(0)
+}
+
+/// Cached events range with its fetch time and decoded size.
+type CachedEvents = HashMap<(Revision, Revision), (Vec<Event>, Instant, usize)>;
+
+/// Catch-up sharing for one [`WatchService`] (one per listener; a typical
+/// deployment has one client listener, so this is effectively
+/// process-wide. Keeping it per service instead of global avoids cross-
+/// listener coupling: the duplication across listeners is bounded by the
+/// listener count).
+///
+/// Every `watch()` stream used to poll `current_revision` (and, on new
+/// data, `events`) on its own 200ms tick, so backend load grew with the
+/// stream count (apiserver opens one stream per resource type, hundreds
+/// with many CRDs). All streams on this service now share cached reads —
+/// but ticks on different streams rarely align, so the honest guarantee
+/// is a per-window bound, not O(1) in stream count:
+/// - at most one `current_revision` backend query per 50ms window, no
+///   matter how many streams tick (singleflight under one lock + TTL);
+/// - at most one `events` backend query per distinct `(from, to)` range
+///   per 200ms window; each stream's tick issues at most one range (its
+///   oldest undelivered revision, span capped at `CATCH_UP_MAX_SPAN`);
+/// - retention is bounded: at most 64 ranges and 8MB of decoded events
+///   (sharing covers ticks, not history — over the cap the cache drops
+///   instead of growing).
+///
+/// The revision and events locks are separate, so a slow events fetch
+/// never blocks revision polling — but it does block other `events`
+/// callers on *any* range until the fetch completes, because the events
+/// lock is held across the whole fetch. The added delivery delay from one
+/// slow query is therefore bounded by that query's own duration. The
+/// per-watcher `next_rev` cursor is untouched, so gap-free/duplicate-free
+/// delivery is preserved.
+pub(crate) struct SharedWatchPoll {
+    backend: Arc<dyn Backend>,
+    rev: Mutex<Option<(Revision, Instant)>>,
+    events: Mutex<CachedEvents>,
+}
+
+impl SharedWatchPoll {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self {
+            backend,
+            rev: Mutex::new(None),
+            events: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Cached current revision; the lock is held across the fetch so
+    /// concurrent streams singleflight onto one backend query.
+    pub async fn current_revision(&self) -> Revision {
+        let mut guard = self.rev.lock().await;
+        if let Some((rev, at)) = *guard
+            && at.elapsed() < REVISION_TTL
+        {
+            return rev;
+        }
+        let rev = self.backend.current_revision().await;
+        *guard = Some((rev, Instant::now()));
+        rev
+    }
+
+    /// Cached events range; the lock is held across the fetch so concurrent
+    /// streams asking for the same `(from, to)` singleflight onto one
+    /// backend query. Only successes are cached, so a `Compacted` error
+    /// still reaches the caller. A single range bigger than the whole
+    /// retention budget is served directly, never cached.
+    pub async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>, Error> {
+        let mut guard = self.events.lock().await;
+        if let Some((cached, at, _)) = guard.get(&(from, to))
+            && at.elapsed() < EVENTS_TTL
+        {
+            return Ok(cached.clone());
+        }
+        let fetched = self.backend.events(from, to).await?;
+        let size: usize = fetched.iter().map(event_bytes).sum();
+        guard.retain(|_, (_, at, _)| at.elapsed() < EVENTS_TTL);
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        let total: usize = guard.values().map(|(_, _, s)| s).sum();
+        if total + size > EVENTS_CACHE_MAX_BYTES {
+            // Retention is for sharing across ticks, not history: drop the
+            // cache rather than grow without bound on large values.
+            guard.clear();
+        }
+        if size <= EVENTS_CACHE_MAX_BYTES {
+            guard.insert((from, to), (fetched.clone(), Instant::now(), size));
+        }
+        Ok(fetched)
+    }
+}
 
 struct Watcher {
     /// Next undelivered revision. Advanced by both the broadcast fast path
@@ -93,11 +209,17 @@ fn to_proto_event(e: &Event, want_prev: bool) -> mvccpb::Event {
 pub(crate) struct WatchService {
     backend: Arc<dyn Backend>,
     metrics: Arc<Metrics>,
+    poll: Arc<SharedWatchPoll>,
 }
 
 impl WatchService {
     pub fn new(backend: Arc<dyn Backend>, metrics: Arc<Metrics>) -> Self {
-        Self { backend, metrics }
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        Self {
+            backend,
+            metrics,
+            poll,
+        }
     }
 }
 
@@ -114,6 +236,7 @@ impl Watch for WatchService {
                 let mut inbound = request.into_inner();
                 let backend = self.backend.clone();
                 let metrics = self.metrics.clone();
+                let poll = self.poll.clone();
                 // Watch IDs only need to be unique within this stream: the client
                 // binds each pending watch to the Created response on its own stream.
                 let mut next_id = 1i64;
@@ -140,7 +263,12 @@ impl Watch for WatchService {
                                 use crate::etcdserverpb::watch_request::RequestUnion;
                                 match req.request_union {
                                     Some(RequestUnion::CreateRequest(c)) => {
-                                        handle_create(&backend, &metrics, &mut next_id, &tx, &mut watchers, c).await;
+                                        // A refused watch (e.g. an invalid key)
+                                        // ends this stream with a status instead
+                                        // of hanging without a Created frame.
+                                        if let Err(e) = handle_create(&backend, &metrics, &mut next_id, &tx, &mut watchers, c).await {
+                                            let _ = tx.send(Err(status_err(e))).await;
+                                        }
                                     }
                                     Some(RequestUnion::CancelRequest(WatchCancelRequest { watch_id })) => {
                                         remove_watcher(&mut watchers, &metrics, watch_id);
@@ -172,7 +300,7 @@ impl Watch for WatchService {
                                         // Missed broadcasts: recover from the shared
                                         // log when retention allows; only truly
                                         // compacted watchers cancel (see `catch_up`).
-                                        catch_up(&backend, &metrics, &tx, &mut watchers).await;
+                                        catch_up(&poll, &metrics, &tx, &mut watchers).await;
                                         continue;
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -193,7 +321,7 @@ impl Watch for WatchService {
                                 }
                             }
                             _ = catchup.tick() => {
-                                catch_up(&backend, &metrics, &tx, &mut watchers).await;
+                                catch_up(&poll, &metrics, &tx, &mut watchers).await;
                             }
                         }
                     }
@@ -224,7 +352,7 @@ fn remove_watcher(watchers: &mut HashMap<i64, Watcher>, metrics: &Metrics, id: i
 }
 
 async fn catch_up(
-    backend: &Arc<dyn Backend>,
+    poll: &Arc<SharedWatchPoll>,
     metrics: &Metrics,
     tx: &mpsc::Sender<Result<WatchResponse, tonic::Status>>,
     watchers: &mut HashMap<i64, Watcher>,
@@ -238,12 +366,12 @@ async fn catch_up(
         .min()
         .unwrap_or(1)
         .max(1);
-    let cur = backend.current_revision().await;
+    let cur = poll.current_revision().await;
     if min_next > cur {
         return;
     }
     let to = (min_next + CATCH_UP_MAX_SPAN - 1).min(cur);
-    match backend.events(min_next, to).await {
+    match poll.events(min_next, to).await {
         Ok(hist) => {
             emit_new(watchers, tx, to, &hist).await;
         }
@@ -322,7 +450,14 @@ async fn handle_create(
     tx: &mpsc::Sender<Result<WatchResponse, tonic::Status>>,
     watchers: &mut HashMap<i64, Watcher>,
     c: WatchCreateRequest,
-) {
+) -> Result<(), Error> {
+    // SQL backends reject keys they cannot store (non-UTF-8, overlong)
+    // instead of opening a watch that could never deliver: without this,
+    // a bad key would silently receive nothing.
+    backend.validate_key(&c.key)?;
+    if !c.range_end.is_empty() {
+        backend.validate_key(&c.range_end)?;
+    }
     // Every path below inserts under a guaranteed-unused ID, so a
     // successful insert always grows the active set by exactly one.
     let id = if c.watch_id > 0 && !watchers.contains_key(&c.watch_id) {
@@ -358,7 +493,7 @@ async fn handle_create(
         .await
         .is_err()
     {
-        return;
+        return Ok(());
     }
     if start <= cur {
         match backend.events(start, cur).await {
@@ -390,12 +525,13 @@ async fn handle_create(
                         ..Default::default()
                     }))
                     .await;
-                return;
+                return Ok(());
             }
         }
     }
     watchers.insert(id, watcher);
     metrics.watchers.inc();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -540,7 +676,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let mut watchers = HashMap::new();
         let mut next_id = 1i64;
-        handle_create(backend, &metrics, &mut next_id, &tx, &mut watchers, c).await;
+        handle_create(backend, &metrics, &mut next_id, &tx, &mut watchers, c)
+            .await
+            .expect("valid watch create");
         drop(tx);
         let mut out = Vec::new();
         while let Some(r) = rx.recv().await {
@@ -591,7 +729,8 @@ mod tests {
                     ..create(b"h", 0)
                 },
             )
-            .await;
+            .await
+            .expect("valid watch create");
             drop(tx);
             let mut out = Vec::new();
             while let Some(r) = rx.recv().await {
@@ -653,7 +792,8 @@ mod tests {
             &mut watchers,
             create(b"h", 0),
         )
-        .await;
+        .await
+        .expect("valid watch create");
         assert_eq!(watchers.len(), 1);
         assert_eq!(metrics.watchers.get(), 1.0);
         remove_watcher(&mut watchers, &metrics, 1);
@@ -680,7 +820,8 @@ mod tests {
             &mut watchers,
             create(b"h", 0),
         )
-        .await;
+        .await
+        .expect("valid watch create");
         assert!(watchers.is_empty());
     }
 
@@ -689,8 +830,9 @@ mod tests {
         watchers: &mut HashMap<i64, Watcher>,
     ) -> Vec<WatchResponse> {
         let metrics = Metrics::new();
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
         let (tx, mut rx) = mpsc::channel(16);
-        catch_up(backend, &metrics, &tx, watchers).await;
+        catch_up(&poll, &metrics, &tx, watchers).await;
         drop(tx);
         let mut out = Vec::new();
         while let Some(r) = rx.recv().await {
@@ -745,5 +887,616 @@ mod tests {
         assert!(out[0].compact_revision > 0);
         assert!(!watchers.contains_key(&7));
         assert!(watchers.contains_key(&8));
+    }
+
+    /// Catch-up poll load does not grow with the stream count: many
+    /// concurrent streams share one backend revision/events fetch per tick.
+    #[tokio::test]
+    async fn shared_poll_keeps_backend_queries_constant_in_streams() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::backend::{ListOptions, ReadSet};
+
+        struct Counting {
+            inner: MemoryBackend,
+            rev_calls: AtomicUsize,
+            event_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Backend for Counting {
+            async fn current_revision(&self) -> Revision {
+                self.rev_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.current_revision().await
+            }
+            async fn initialize(&self) -> crate::error::Result<()> {
+                Ok(())
+            }
+            async fn commit(
+                &self,
+                reads: ReadSet,
+                events: Vec<Event>,
+            ) -> crate::error::Result<Revision> {
+                self.inner.commit(reads, events).await
+            }
+            async fn list(
+                &self,
+                prefix: &[u8],
+                range_end: Option<&[u8]>,
+                opts: ListOptions,
+            ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+                self.inner.list(prefix, range_end, opts).await
+            }
+            async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+                self.inner.compact(revision).await
+            }
+            async fn db_size(&self) -> i64 {
+                0
+            }
+            async fn events(
+                &self,
+                from: Revision,
+                to: Revision,
+            ) -> crate::error::Result<Vec<Event>> {
+                self.event_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.events(from, to).await
+            }
+            fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+                self.inner.subscribe()
+            }
+            async fn lease_grant(
+                &self,
+                ttl: i64,
+                requested: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<crate::backend::LeaseId> {
+                self.inner.lease_grant(ttl, requested, now_ms).await
+            }
+            async fn lease_lookup(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+                self.inner.lease_lookup(id).await
+            }
+            async fn lease_keepalive(
+                &self,
+                id: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<Option<i64>> {
+                self.inner.lease_keepalive(id, now_ms).await
+            }
+            async fn lease_attach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: Vec<u8>,
+            ) -> crate::error::Result<bool> {
+                self.inner.lease_attach(id, key).await
+            }
+            async fn lease_detach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: &[u8],
+            ) -> crate::error::Result<()> {
+                self.inner.lease_detach(id, key).await
+            }
+            async fn lease_take_expired(
+                &self,
+                now_ms: u64,
+            ) -> crate::error::Result<Vec<(crate::backend::LeaseId, Vec<Vec<u8>>)>> {
+                self.inner.lease_take_expired(now_ms).await
+            }
+            async fn lease_revoke(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Vec<Vec<u8>>> {
+                self.inner.lease_revoke(id).await
+            }
+            async fn lease_ids(&self) -> crate::error::Result<Vec<crate::backend::LeaseId>> {
+                self.inner.lease_ids().await
+            }
+        }
+
+        let counting: Arc<Counting> = Arc::new(Counting {
+            inner: MemoryBackend::new(),
+            rev_calls: AtomicUsize::new(0),
+            event_calls: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn Backend> = counting.clone();
+        // One committed key so every stream has something to catch up on.
+        backend_with_keys(&backend).await;
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        // 16 streams polling at once share one revision fetch and one
+        // events fetch for the identical range.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let poll = poll.clone();
+            handles.push(tokio::spawn(async move {
+                let rev = poll.current_revision().await;
+                let _ = poll.events(2, rev).await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Backend that delegates everything to memory but refuses
+    /// unrepresentable keys, like the SQL backends do.
+    struct RejectKeys(MemoryBackend);
+    #[async_trait::async_trait]
+    impl Backend for RejectKeys {
+        async fn current_revision(&self) -> Revision {
+            self.0.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.0.initialize().await
+        }
+        async fn commit(
+            &self,
+            reads: ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.0.commit(reads, events).await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: crate::backend::ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            let _ = (prefix, range_end, opts);
+            unimplemented!("watch-create test never lists")
+        }
+        async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+            self.0.compact(revision).await
+        }
+        async fn db_size(&self) -> i64 {
+            0
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.0.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.0.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: crate::backend::LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<crate::backend::LeaseId> {
+            self.0.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: crate::backend::LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.0.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: crate::backend::LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.0.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_attach(
+            &self,
+            id: crate::backend::LeaseId,
+            key: Vec<u8>,
+        ) -> crate::error::Result<bool> {
+            self.0.lease_attach(id, key).await
+        }
+        async fn lease_detach(
+            &self,
+            id: crate::backend::LeaseId,
+            key: &[u8],
+        ) -> crate::error::Result<()> {
+            self.0.lease_detach(id, key).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(crate::backend::LeaseId, Vec<Vec<u8>>)>> {
+            self.0.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(
+            &self,
+            id: crate::backend::LeaseId,
+        ) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.0.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<crate::backend::LeaseId>> {
+            self.0.lease_ids().await
+        }
+        fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
+            if std::str::from_utf8(key).is_err() || key.len() > 630 {
+                return Err(crate::error::Error::InvalidKey("unrepresentable".into()));
+            }
+            Ok(())
+        }
+    }
+
+    /// 指摘6: a watch create with an unrepresentable key (or range end) is
+    /// refused instead of opening a watch that could never deliver. The
+    /// service layer maps the rejection to `InvalidArgument`.
+    #[tokio::test]
+    async fn create_rejects_unrepresentable_keys() {
+        let backend: Arc<dyn Backend> = Arc::new(RejectKeys(MemoryBackend::new()));
+        let metrics = Metrics::new();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut watchers = HashMap::new();
+        let mut next_id = 1i64;
+        // Non-UTF-8 key.
+        let err = handle_create(
+            &backend,
+            &metrics,
+            &mut next_id,
+            &tx,
+            &mut watchers,
+            create(&[0xff, 0xfe], 0),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+        assert_eq!(status_err(err).code(), tonic::Code::InvalidArgument);
+        // Overlong key.
+        let long = vec![b'k'; 631];
+        let err = handle_create(
+            &backend,
+            &metrics,
+            &mut next_id,
+            &tx,
+            &mut watchers,
+            create(&long, 0),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+        // Bad range end with a good key.
+        let mut ranged = create(b"k", 0);
+        ranged.range_end = vec![0xff];
+        let err = handle_create(&backend, &metrics, &mut next_id, &tx, &mut watchers, ranged)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+        // Nothing was registered and no watcher was counted.
+        assert!(watchers.is_empty());
+        assert_eq!(metrics.watchers.get(), 0.0);
+    }
+
+    /// The sharing bound is per window, not per stream count: staggered
+    /// streams refetch only after the TTL expires (one query per window
+    /// no matter how many streams), and a new range costs one query per
+    /// 200ms window. Sleeps exceed the TTLs (sleep guarantees at least the
+    /// wait), so the refetch assertions are deterministic; slowness can
+    /// only delay, never break them.
+    #[tokio::test]
+    async fn shared_poll_bounds_staggered_streams_by_ttl() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::backend::{ListOptions, ReadSet};
+
+        struct Counting {
+            inner: MemoryBackend,
+            rev_calls: AtomicUsize,
+            event_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Backend for Counting {
+            async fn current_revision(&self) -> Revision {
+                self.rev_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.current_revision().await
+            }
+            async fn initialize(&self) -> crate::error::Result<()> {
+                Ok(())
+            }
+            async fn commit(
+                &self,
+                reads: ReadSet,
+                events: Vec<Event>,
+            ) -> crate::error::Result<Revision> {
+                self.inner.commit(reads, events).await
+            }
+            async fn list(
+                &self,
+                prefix: &[u8],
+                range_end: Option<&[u8]>,
+                opts: ListOptions,
+            ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+                self.inner.list(prefix, range_end, opts).await
+            }
+            async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+                self.inner.compact(revision).await
+            }
+            async fn db_size(&self) -> i64 {
+                0
+            }
+            async fn events(
+                &self,
+                from: Revision,
+                to: Revision,
+            ) -> crate::error::Result<Vec<Event>> {
+                self.event_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.events(from, to).await
+            }
+            fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+                self.inner.subscribe()
+            }
+            async fn lease_grant(
+                &self,
+                ttl: i64,
+                requested: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<crate::backend::LeaseId> {
+                self.inner.lease_grant(ttl, requested, now_ms).await
+            }
+            async fn lease_lookup(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+                self.inner.lease_lookup(id).await
+            }
+            async fn lease_keepalive(
+                &self,
+                id: crate::backend::LeaseId,
+                now_ms: u64,
+            ) -> crate::error::Result<Option<i64>> {
+                self.inner.lease_keepalive(id, now_ms).await
+            }
+            async fn lease_attach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: Vec<u8>,
+            ) -> crate::error::Result<bool> {
+                self.inner.lease_attach(id, key).await
+            }
+            async fn lease_detach(
+                &self,
+                id: crate::backend::LeaseId,
+                key: &[u8],
+            ) -> crate::error::Result<()> {
+                self.inner.lease_detach(id, key).await
+            }
+            async fn lease_take_expired(
+                &self,
+                now_ms: u64,
+            ) -> crate::error::Result<Vec<(crate::backend::LeaseId, Vec<Vec<u8>>)>> {
+                self.inner.lease_take_expired(now_ms).await
+            }
+            async fn lease_revoke(
+                &self,
+                id: crate::backend::LeaseId,
+            ) -> crate::error::Result<Vec<Vec<u8>>> {
+                self.inner.lease_revoke(id).await
+            }
+            async fn lease_ids(&self) -> crate::error::Result<Vec<crate::backend::LeaseId>> {
+                self.inner.lease_ids().await
+            }
+        }
+
+        async fn wave(poll: &Arc<SharedWatchPoll>, n: usize) {
+            let mut handles = Vec::new();
+            for _ in 0..n {
+                let poll = poll.clone();
+                handles.push(tokio::spawn(async move {
+                    let r = poll.current_revision().await;
+                    let _ = poll.events(2, r).await;
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+        }
+
+        let counting: Arc<Counting> = Arc::new(Counting {
+            inner: MemoryBackend::new(),
+            rev_calls: AtomicUsize::new(0),
+            event_calls: AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn Backend> = counting.clone();
+        backend_with_keys(&backend).await;
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        // Aligned: 8 streams share one revision and one events fetch.
+        wave(&poll, 8).await;
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 1);
+        // Within the TTLs: still no new backend query.
+        wave(&poll, 8).await;
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 1);
+        // Past the revision TTL only: one more revision query, events
+        // still shared.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        wave(&poll, 8).await;
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 1);
+        // Past the events TTL too: one more events query.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        wave(&poll, 8).await;
+        assert_eq!(counting.rev_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(counting.event_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Retention is bounded in bytes: once cached ranges exceed 8MB the
+    /// cache drops instead of growing, so a re-request refetches.
+    /// Wasteful on purpose: ten 1MB values prove the bound without
+    /// waiting out TTLs.
+    #[tokio::test]
+    async fn shared_poll_events_cache_is_byte_bounded() {
+        use crate::backend::ReadSet;
+
+        let counting = Arc::new(EventCounter {
+            inner: MemoryBackend::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let backend: Arc<dyn Backend> = counting.clone();
+        let big = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+        for i in 0..10i64 {
+            let key = bytes::Bytes::from(format!("big{i}"));
+            backend
+                .commit(
+                    ReadSet {
+                        points: vec![(key.clone(), None)],
+                        ranges: Vec::new(),
+                    },
+                    vec![Event {
+                        revision: 2 + i,
+                        key: key.clone(),
+                        deleted: false,
+                        kv: Some(KeyValue {
+                            key,
+                            value: big.clone(),
+                            create_revision: 2 + i,
+                            mod_revision: 2 + i,
+                            version: 1,
+                            lease: 0,
+                        }),
+                        prev_kv: None,
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let poll = Arc::new(SharedWatchPoll::new(backend.clone()));
+        // Prime one range, then overflow the budget with the others.
+        let first = poll.events(2, 2).await.unwrap();
+        assert_eq!(first.len(), 1);
+        for r in 3..12 {
+            poll.events(r, r).await.unwrap();
+        }
+        let calls_before = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        // The cache dropped under the byte budget: re-requesting the first
+        // range refetches (one more backend call) and still returns the
+        // same events.
+        let again = poll.events(2, 2).await.unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].revision, 2);
+        assert_eq!(
+            counting.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before + 1,
+            "evicted range must refetch"
+        );
+    }
+
+    /// Backend wrapper that counts `events` calls (for cache tests).
+    struct EventCounter {
+        inner: MemoryBackend,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Backend for EventCounter {
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            Ok(())
+        }
+        async fn commit(
+            &self,
+            reads: ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.inner.commit(reads, events).await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: crate::backend::ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(revision).await
+        }
+        async fn db_size(&self) -> i64 {
+            0
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: crate::backend::LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<crate::backend::LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: crate::backend::LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: crate::backend::LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_attach(
+            &self,
+            id: crate::backend::LeaseId,
+            key: Vec<u8>,
+        ) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(
+            &self,
+            id: crate::backend::LeaseId,
+            key: &[u8],
+        ) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(crate::backend::LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(
+            &self,
+            id: crate::backend::LeaseId,
+        ) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<crate::backend::LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
+    async fn backend_with_keys(backend: &Arc<dyn Backend>) {
+        let key = bytes::Bytes::from_static(b"k");
+        backend
+            .commit(
+                ReadSet {
+                    points: vec![(key.clone(), None)],
+                    ranges: Vec::new(),
+                },
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key,
+                        value: bytes::Bytes::from_static(b"v"),
+                        create_revision: 2,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
     }
 }

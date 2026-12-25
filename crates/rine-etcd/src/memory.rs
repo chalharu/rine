@@ -311,6 +311,33 @@ impl Backend for MemoryBackend {
             .sum()
     }
 
+    async fn storage_stats(&self) -> Result<crate::backend::StorageStats> {
+        let g = self.inner.read().await;
+        let live = g.kvs.len() as i64;
+        let history_events: i64 = g.history.values().map(|v| v.len() as i64).sum();
+        // SQL counts one row per event plus one live row per key; mirror
+        // that shape here so the series moves the same way on write,
+        // delete, and compact in tests.
+        let history_rows = live + history_events + g.compacted.len() as i64;
+        let mut oldest = g.rev;
+        for kv in g.kvs.values() {
+            oldest = oldest.min(kv.mod_revision);
+        }
+        for r in g.history.keys() {
+            oldest = oldest.min(*r);
+        }
+        for kv in g.compacted.values() {
+            oldest = oldest.min(kv.mod_revision);
+        }
+        Ok(crate::backend::StorageStats {
+            history_rows,
+            live_keys: live,
+            current_revision: g.rev,
+            compacted_revision: g.compact_rev,
+            oldest_revision: oldest.max(1),
+        })
+    }
+
     async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>> {
         let g = self.inner.read().await;
         if from <= g.compact_rev {
@@ -576,6 +603,37 @@ mod tests {
         assert_eq!(kvs.len(), 1);
         assert_eq!(kvs[0].key.as_ref(), b"a");
         assert!(kvs[0].value.is_empty());
+    }
+
+    #[tokio::test]
+    async fn storage_stats_track_write_delete_compact() {
+        use crate::backend::StorageStats;
+
+        let b = MemoryBackend::new();
+        let empty = StorageStats {
+            history_rows: 0,
+            live_keys: 0,
+            current_revision: 1,
+            compacted_revision: 0,
+            oldest_revision: 1,
+        };
+        assert_eq!(b.storage_stats().await.unwrap(), empty);
+        put(&b, b"a", b"1").await;
+        put(&b, b"b", b"1").await;
+        let stats = b.storage_stats().await.unwrap();
+        assert_eq!(stats.live_keys, 2);
+        assert_eq!(stats.history_rows, 4);
+        assert_eq!(stats.current_revision, 3);
+        del(&b, b"a").await;
+        let stats = b.storage_stats().await.unwrap();
+        assert_eq!(stats.live_keys, 1);
+        assert_eq!(stats.history_rows, 4);
+        b.compact(stats.current_revision).await.unwrap();
+        let stats = b.storage_stats().await.unwrap();
+        assert_eq!(stats.live_keys, 1);
+        assert_eq!(stats.history_rows, 2);
+        assert_eq!(stats.compacted_revision, stats.current_revision);
+        assert_eq!(stats.oldest_revision, 3);
     }
 
     #[tokio::test]

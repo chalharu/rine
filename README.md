@@ -43,11 +43,22 @@ while the server is running.
 On Linux/musl, the `rine` binary uses mimalloc to reduce allocation overhead
 under concurrent gRPC traffic. Other targets keep their system allocator.
 
-Oracle serves latest range reads as rows plus count in one read
-transaction (rows in index order with LIMIT, count from a covering index).
-Single-key writes of 1–2,000 byte values can validate the predecessor and
-commit in one Oracle call. Writes still serialize across nodes and wait for
-durable commit; deploy Rine close to Oracle to reduce the remaining latency.
+Every read batch rides one Oracle read-only snapshot (`SET TRANSACTION
+READ ONLY` on a pooled session): header, rows, count, watermarks, and
+watch-replay predecessors all observe the same SCN, so a rival node's
+commit landing mid-batch can never skew them — no process-side exclusion
+is needed and reads run fully concurrent on any number of nodes sharing
+one database. ORA-01466 (DDL committed inside the snapshot window) retries
+on a fresh snapshot with second-plus backoff (up to 4 attempts, then a
+loud backend error, never a silently inconsistent read). The same
+single-snapshot contract holds on SQLite (one read transaction per batch)
+and inside commit units (pinned session under the table lock). A SQLite
+read issued while another task's commit unit is open waits for that unit
+to close instead of joining it, so it still never observes staged rows. Rows come
+back in index order with LIMIT, counts from a covering index. Single-key
+writes of 1–2,000 byte values can validate the predecessor and commit in
+one Oracle call. Writes still serialize across nodes and wait for durable
+commit; deploy Rine close to Oracle to reduce the remaining latency.
 
 With an Oracle wallet (`tnsnames.ora` + `ewallet.pem`) and a TNS alias:
 
@@ -153,7 +164,74 @@ rollback on a rejected Txn.
 CI runs the extended suite against SQLite, Oracle, and upstream etcd.
 The suite covers the API subset listed above, not full etcd compatibility:
 Auth, cluster membership changes, and other Maintenance RPCs are not
-implemented. It does not certify Kubernetes integration or TLS.
+implemented. Kubernetes integration is covered separately below; TLS
+remains out of scope for the conformance claim.
+
+### Kubernetes apiserver verification
+
+CI connects a real, pinned kube-apiserver (v1.34.1, see
+`scripts/k8s-apiserver-e2e.sh` for URLs and SHA-256 checksums) to rine on
+both SQLite and Oracle XE and checks: `/readyz`, Namespace/ConfigMap/Secret
+CRUD with a CAS-conflict rejection, Watch delivery of every created event
+(5 creates, 5 arrivals), monotonic List resourceVersions, CRD registration
+with custom-object CRUD, and data survival plus apiserver reconnect across
+a rine restart. The rine side serves TLS (self-signed CI CA, like
+production) and every client verifies the chain. Run it locally with
+`BACKEND=sqlite bash scripts/k8s-apiserver-e2e.sh` (Oracle needs
+`RINE_ORACLE_*` pointing at an XE instance).
+
+### Key constraints
+
+SQL backends store keys in `VARCHAR2(630)`: keys must be valid UTF-8 and at
+most 630 bytes, otherwise the backend rejects them with an explicit
+`InvalidArgument` instead of silently mangling or colliding them. The
+in-memory backend keeps raw byte keys with no such limit. Apiserver keys
+(`registry/...`, DNS-style names, `-`/`_`/`/`/`.` characters) always satisfy
+both, and Oracle `ORDER BY name` on XE matches byte order for them (covered
+by a live ordering test). Non-UTF-8 or overlong keys are outside the
+apiserver datastore contract. The same validation applies to watch
+create keys (key and range end) and lease attach keys: a watch that could
+never deliver, or a lease key that would poison the expiry commit, is
+refused with `InvalidArgument` up front.
+
+Oracle sessions pin `NLS_SORT=BINARY NLS_COMP=BINARY` at establishment,
+so `ORDER BY name` is byte order regardless of database NLS defaults
+(index-ordered scans keep working; nothing in the backend changes NLS
+later). Collation is covered by a live ordering test over the apiserver
+key alphabet plus a session-parameter assertion.
+
+### Capacity monitoring
+
+There is no quota enforcement and no alarm firing: plan capacity from
+`/metrics` instead. Watch `rine_mvcc_history_rows` (total event-log rows)
+and `rine_mvcc_live_keys` (single-node exact counters, backfilled once at
+startup — a failed backfill fails startup loudly instead of reporting
+zeros — and updated only after commits durably close; they may drift when
+several nodes share one database — use Oracle tablespace accounting as
+the source of truth there), `rine_mvcc_compacted_revision` vs
+`rine_mvcc_current_revision` (compaction progress),
+`rine_mvcc_oldest_revision` (retention floor, indexed `MIN(created)`),
+`rine_mvcc_storage_stats_ok` (0 when the last stats read failed; the
+other series then freeze at their last good values instead of showing
+defaults that look like a small healthy store), and the existing
+`etcd_mvcc_db_total_size_in_bytes`. If history rows grow faster than
+compaction advances, raise the compaction cadence before the tablespace
+fills. All series are O(1) or index-only per scrape, never full scans.
+
+### Known limitations
+
+- Lease attach is a separate lease-table write, not atomic with the
+  guarded key commit (two commit units: the key lands first, then the
+  attach). The apiserver storage layer barely uses etcd leases, so this
+  stays a documented limitation. Attached keys are validated up front,
+  so expiry can never strand an unrepresentable key.
+- Read consistency holds for any number of rine nodes sharing one
+  database (DB-side read snapshots, not process exclusion). A
+  multi-process plus shared-Oracle deployment has no dedicated CI job
+  yet — only the snapshot mechanism plus unit/live interrupt tests
+  cover it — and stays unverified as a full deployment.
+- Auth/RBAC, Snapshot, cluster membership changes, quota, and alarms are
+  not implemented (out of scope for the apiserver datastore).
 
 ### Performance tests
 
@@ -165,10 +243,31 @@ ETCD_ENDPOINT=127.0.0.1:2379 ETCD_PERF=1 \
   go test -v -count=1 -timeout=5m -run '^TestPerformance$' .
 ```
 
-The test uses eight concurrent workers for 1,000 Put requests with
-1 KiB values, followed by 1,000 Get requests that verify the returned
-keys and values. It reports throughput and p50/p95/p99 end-to-end
-latency per phase and fails on request errors or unexpected results.
+Phases (1 KiB values, except the CAS phases which use 2-byte values
+like apiserver's steady-state writes) and their conditions:
+
+| Phase | Workers | RPCs/op | Contention | What it measures |
+| --- | --- | --- | --- | --- |
+| Put | 8 | 1 Put | none (partitioned keys) | bulk write throughput |
+| Txn | 8 | 1 Txn (compare+put/get) | none | guarded-write path |
+| CAS | 1 | Get + conditional Put | none | apiserver steady-state CAS latency |
+| CASParallel | 8 | Get + conditional Put | none | CAS under read parallelism |
+| Get | 8 | 1 Get | none | point-read throughput |
+| Range | 1 | 1 prefix List (limit 100) | n/a | list pushdown latency |
+| GetMixed/ListMixed | 8 Get, 4 List | 1 each | shared server | mixed reads |
+| Watch | 1 watcher | 200 sequential Puts | n/a | end-to-end event delivery |
+| WatchFanout | 5 watchers | 100 puts | n/a | fan-out + post-put drain delay |
+| LeaseExpiry | n/a | periodic count checks | n/a | 300-key expiry drain time |
+
+Range scans run over 500 seeded keys. It reports throughput and
+p50/p95/p99 end-to-end latency per phase (`PERFRESULT` lines for machine
+parsing) and fails on request errors or unexpected results.
+`scripts/perf-compare.sh` runs the same client 3x against base and head
+release builds on the same runner, resetting the database before every
+run and alternating the head/base order per round, and prints median
+tables (see the `perf-compare` CI job); numbers are CI-environment only,
+never production claims. LeaseExpiry is polled-quantization noise, so it
+stays in the raw log but out of the median tables.
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
 phase. Slow backends (e.g. cloud Oracle over WAN) can raise

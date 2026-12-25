@@ -183,6 +183,28 @@ pub trait Backend: Send + Sync + 'static {
     async fn compact(&self, revision: Revision) -> Result<Revision>;
     async fn db_size(&self) -> i64;
 
+    /// Capacity/history observability for `/metrics` and alerting.
+    /// Implementations must not full-scan per call; exact in-process
+    /// counters or O(1)/index-only engine stats (marked approximate in
+    /// HELP when they are) are acceptable. Defaults are zeros so
+    /// test-only fakes keep compiling.
+    ///
+    /// Fallible: a backend whose stats cannot be read reports `Err` and
+    /// the scraper flags it, instead of serving defaults that look like a
+    /// small healthy store.
+    async fn storage_stats(&self) -> Result<StorageStats> {
+        Ok(StorageStats::default())
+    }
+
+    /// Reject a key this backend cannot store. SQL backends refuse
+    /// non-UTF-8 and overlong keys explicitly instead of mangling or
+    /// colliding them; the in-memory backend keeps raw byte keys. Checked
+    /// on every path that records a key: commits, lists, watch creates
+    /// (key and range end), and lease attaches.
+    fn validate_key(&self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Events in [from, to] for watch replay.
     /// Returns `Error::Compacted` when `from` is at or below the compaction watermark.
     async fn events(&self, from: Revision, to: Revision) -> Result<Vec<Event>>;
@@ -215,6 +237,21 @@ pub trait Backend: Send + Sync + 'static {
     async fn lease_revoke(&self, id: LeaseId) -> Result<Vec<Vec<u8>>>;
     /// Ids of all live leases.
     async fn lease_ids(&self) -> Result<Vec<LeaseId>>;
+}
+
+/// Point-in-time capacity/history numbers for `/metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    /// Total rows in the event log (live + history).
+    pub history_rows: i64,
+    /// Currently live keys.
+    pub live_keys: i64,
+    /// Current revision (`MAX(created)`).
+    pub current_revision: Revision,
+    /// Compaction watermark.
+    pub compacted_revision: Revision,
+    /// Oldest retained revision (`MIN(created)`; 1 on a fresh table).
+    pub oldest_revision: Revision,
 }
 
 /// Construction of one named [`Backend`] implementation.

@@ -6,7 +6,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,9 +18,17 @@ use rine_etcd::{
     backend::BackendFactory,
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue};
+use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken};
 use rusqlite::{ToSql, types::ToSqlOutput};
 use tokio::sync::Mutex;
+
+/// The open commit unit's hold on `tx` plus the generation its token was
+/// minted for. Separate calls (`begin_unit` sets it, `end_unit` clears it),
+/// so it lives here instead of on the stack.
+struct ActiveUnit {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    token: UnitToken,
+}
 
 /// Live SQLite connection. `Clone` shares the same underlying connection.
 #[derive(Clone)]
@@ -26,20 +37,26 @@ pub struct SqliteDb {
     /// Serializes transaction scopes on the shared connection: an open
     /// unit and an implicit per-batch transaction must never overlap, or
     /// the second BEGIN fails with "cannot start a transaction within a
-    /// transaction". Held across `begin_unit`..`end_unit` (via `unit_guard`)
-    /// and across each implicit-transaction batch. Statement-level ops are
-    /// already exclusive through `conn`; only scopes need this.
+    /// transaction". Held across `begin_unit`..`end_unit` (via the open
+    /// `ActiveUnit`) and across each implicit-transaction batch.
+    /// Statement-level ops are already exclusive through `conn`; only
+    /// scopes need this. A call that carries the open unit's token skips
+    /// the scope (the unit already holds it); every other call claims the
+    /// scope, so it runs in its own transaction after the unit closes
+    /// instead of joining the unit's.
     tx: Arc<tokio::sync::Mutex<()>>,
-    /// The open unit's hold on `tx` (`begin_unit` sets it, `end_unit`
-    /// releases it). Separate calls, so the guard lives here instead of
-    /// on the stack.
-    unit_guard: Arc<std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>>,
+    /// The currently open commit unit (`None` outside units). A call joins
+    /// the unit's transaction only when it presents the token minted for
+    /// this unit; stale or foreign tokens fail loudly.
+    unit: Arc<std::sync::Mutex<Option<ActiveUnit>>>,
+    /// Generation minted for the next unit.
+    next_generation: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for SqliteDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteDb")
-            .field("in_unit", &self.unit_guard.lock().unwrap().is_some())
+            .field("in_unit", &self.unit.lock().unwrap().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -49,7 +66,8 @@ impl SqliteDb {
         Self {
             conn: Arc::new(Mutex::new(conn)),
             tx: Arc::new(tokio::sync::Mutex::new(())),
-            unit_guard: Arc::new(std::sync::Mutex::new(None)),
+            unit: Arc::new(std::sync::Mutex::new(None)),
+            next_generation: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -117,6 +135,24 @@ impl SqliteDb {
         tokio::task::spawn_blocking(move || op(&guard).map_err(cvt_error))
             .await
             .map_err(|e| Error::Backend(e.into()))?
+    }
+
+    /// Validate unit participation: `None` never joins the unit, `Some`
+    /// must be the token minted for the currently open unit.
+    fn check_token(&self, unit: Option<UnitToken>) -> Result<Option<UnitToken>> {
+        let Some(token) = unit else {
+            return Ok(None);
+        };
+        let open = self.unit.lock().unwrap().as_ref().map(|u| u.token);
+        match open {
+            Some(open_token) if open_token == token => Ok(Some(token)),
+            Some(_) => Err(Error::Backend(
+                "stale unit token: the open unit is not the one that minted it".into(),
+            )),
+            None => Err(Error::Backend(
+                "unit token presented with no commit unit open".into(),
+            )),
+        }
     }
 }
 
@@ -298,16 +334,21 @@ fn read_col(row: &rusqlite::Row, idx: usize) -> Result<SqlValue, rusqlite::Error
 
 #[async_trait]
 impl SqlExecutor for SqliteDb {
-    async fn execute_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<()> {
-        // Inside a commit unit the connection already holds BEGIN IMMEDIATE;
-        // run the statements directly instead of nesting a second transaction.
-        if self.unit_guard.lock().unwrap().is_some() {
+    async fn execute_batch(
+        &self,
+        unit: Option<UnitToken>,
+        statements: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<()> {
+        // Participant: the connection already holds BEGIN IMMEDIATE; run
+        // the statements directly instead of nesting a second transaction.
+        if self.check_token(unit)?.is_some() {
             return self
                 .run_blocking(move |conn| apply_batch(conn, statements))
                 .await;
         }
-        // Implicit transaction: claim the scope first, so a rival unit
-        // cannot open between our BEGIN and COMMIT.
+        // Outsider: its own transaction. The scope is claimed first, so an
+        // open unit finishes (commits or rolls back) before our BEGIN, and
+        // our writes are never absorbed into it.
         let _scope = self.tx.clone().lock_owned().await;
         self.run_blocking(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -317,8 +358,21 @@ impl SqlExecutor for SqliteDb {
         .await
     }
 
-    async fn execute(&self, sql: &str, params: Vec<SqlValue>) -> Result<u64> {
+    async fn execute(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<u64> {
         let sql = sql.to_string();
+        // Outsider: claim the scope first so the statement runs autocommit
+        // outside any unit transaction instead of joining it (a compaction
+        // delete racing a unit must survive the unit's rollback).
+        let _scope = if self.check_token(unit)?.is_none() {
+            Some(self.tx.clone().lock_owned().await)
+        } else {
+            None
+        };
         self.run_blocking(move |conn| {
             let n = conn
                 .prepare_cached(&sql)?
@@ -328,8 +382,21 @@ impl SqlExecutor for SqliteDb {
         .await
     }
 
-    async fn query_row(&self, sql: &str, params: Vec<SqlValue>) -> Result<Option<Row>> {
+    async fn query_row(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Option<Row>> {
         let sql = sql.to_string();
+        // Outsider: claim the scope first so the read observes committed
+        // state only, never the unit's staged rows, without blocking the
+        // unit's own commit (no lock is held while waiting for the scope).
+        let _scope = if self.check_token(unit)?.is_none() {
+            Some(self.tx.clone().lock_owned().await)
+        } else {
+            None
+        };
         self.run_blocking(move |conn| {
             let mut stmt = conn.prepare_cached(&sql)?;
             let ncols = stmt.column_count();
@@ -342,14 +409,28 @@ impl SqlExecutor for SqliteDb {
         .await
     }
 
-    async fn query_all(&self, sql: &str, params: Vec<SqlValue>) -> Result<Vec<Row>> {
+    async fn query_all(
+        &self,
+        unit: Option<UnitToken>,
+        sql: &str,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<Row>> {
         let sql = sql.to_string();
+        let _scope = if self.check_token(unit)?.is_none() {
+            Some(self.tx.clone().lock_owned().await)
+        } else {
+            None
+        };
         self.run_blocking(move |conn| query(conn, &sql, &params))
             .await
     }
 
-    async fn query_batch(&self, statements: Vec<(String, Vec<SqlValue>)>) -> Result<Vec<Vec<Row>>> {
-        if self.unit_guard.lock().unwrap().is_some() {
+    async fn query_batch(
+        &self,
+        unit: Option<UnitToken>,
+        statements: Vec<(String, Vec<SqlValue>)>,
+    ) -> Result<Vec<Vec<Row>>> {
+        if self.check_token(unit)?.is_some() {
             return self
                 .run_blocking(move |conn| {
                     statements
@@ -360,7 +441,8 @@ impl SqlExecutor for SqliteDb {
                 .await;
         }
         // Implicit read transaction: claim the scope first, so a rival unit
-        // cannot open between our BEGIN and COMMIT.
+        // cannot open between our BEGIN and COMMIT, and staged rows stay
+        // invisible until the unit commits.
         let _scope = self.tx.clone().lock_owned().await;
         self.run_blocking(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -380,27 +462,57 @@ impl SqlExecutor for SqliteDb {
     ///
     /// The `tx` scope is claimed before BEGIN and released by `end_unit`,
     /// so an implicit per-batch transaction can never slip in between and
-    /// trip on a nested BEGIN.
-    async fn begin_unit(&self) -> Result<()> {
+    /// trip on a nested BEGIN. Units never nest: opening a second unit
+    /// while one is open is a logic bug and fails loudly.
+    async fn begin_unit(&self) -> Result<UnitToken> {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let guard = self.tx.clone().lock_owned().await;
         let r = self
             .run_blocking(|conn| conn.execute_batch("BEGIN IMMEDIATE"))
             .await;
         match r {
             Ok(()) => {
-                *self.unit_guard.lock().unwrap() = Some(guard);
-                Ok(())
+                let already_open = self.unit.lock().unwrap().is_some();
+                if already_open {
+                    // Never happens through the store (units are driven
+                    // serially), but silently orphaning the pinned unit
+                    // would be worse: roll back and fail loudly.
+                    let _ = self
+                        .run_blocking(|conn| conn.execute_batch("ROLLBACK"))
+                        .await;
+                    return Err(Error::Backend("commit unit already open".into()));
+                }
+                let token = UnitToken::mint(generation);
+                *self.unit.lock().unwrap() = Some(ActiveUnit {
+                    _guard: guard,
+                    token,
+                });
+                Ok(token)
             }
             // The guard drops here: the scope is released on failure.
             Err(e) => Err(e),
         }
     }
 
-    async fn end_unit(&self, commit: bool) -> Result<()> {
+    async fn end_unit(&self, unit: UnitToken, commit: bool) -> Result<()> {
+        let open = self.unit.lock().unwrap().as_ref().map(|u| u.token);
+        match open {
+            Some(open_token) if open_token == unit => {}
+            Some(_) => {
+                return Err(Error::Backend(
+                    "stale unit token: the open unit is not the one that minted it".into(),
+                ));
+            }
+            None => {
+                return Err(Error::Backend(
+                    "commit unit not open: end_unit without a matching begin_unit".into(),
+                ));
+            }
+        }
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
         let r = self.run_blocking(move |conn| conn.execute_batch(sql)).await;
         // Release the scope after the transaction is closed.
-        self.unit_guard.lock().unwrap().take();
+        self.unit.lock().unwrap().take();
         r
     }
 }

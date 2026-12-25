@@ -1,7 +1,7 @@
 //! `SqliteBackend` integration tests on a real (in-memory) database:
 //! backend-specific behavior plus the shared conformance suite.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use rine_etcd::backend::{Backend, ListOptions};
@@ -134,16 +134,16 @@ async fn sqlite_driver_errors_are_typed() {
     let db = SqliteDb::open_in_memory().unwrap();
     // Missing table surfaces as TableMissing, not a plain Backend string.
     let err = db
-        .query_row("SELECT 1 FROM no_such_table_xyz", vec![])
+        .query_row(None, "SELECT 1 FROM no_such_table_xyz", vec![])
         .await
         .unwrap_err();
     assert!(matches!(err, Error::TableMissing(_)), "got {err:?}");
     // A concurrent creator's DDL surfaces as AlreadyExists.
-    db.execute("CREATE TABLE dup (id INTEGER PRIMARY KEY)", vec![])
+    db.execute(None, "CREATE TABLE dup (id INTEGER PRIMARY KEY)", vec![])
         .await
         .unwrap();
     let err = db
-        .execute("CREATE TABLE dup (id INTEGER PRIMARY KEY)", vec![])
+        .execute(None, "CREATE TABLE dup (id INTEGER PRIMARY KEY)", vec![])
         .await
         .unwrap_err();
     assert!(matches!(err, Error::AlreadyExists(_)), "got {err:?}");
@@ -157,11 +157,12 @@ async fn sqlite_ensure_schema_adds_missing_unique_index() {
     // A DBA-prepared table without the backstop index: startup must add the
     // index itself instead of failing or running degraded.
     let db = SqliteDb::open_in_memory().unwrap();
-    db.execute(SqliteDialect::create_table_sql(), vec![])
+    db.execute(None, SqliteDialect::create_table_sql(), vec![])
         .await
         .unwrap();
     let before = db
         .query_row(
+            None,
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'rine_name_prev_revision_uindex'",
             vec![],
         )
@@ -172,6 +173,7 @@ async fn sqlite_ensure_schema_adds_missing_unique_index() {
     b.initialize().await.unwrap();
     let after = db
         .query_row(
+            None,
             "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'rine_name_prev_revision_uindex'",
             vec![],
         )
@@ -187,6 +189,111 @@ async fn sqlite_ensure_schema_adds_missing_unique_index() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn sqlite_ensure_schema_adds_created_index_without_data_loss() {
+    // Pre-existing DB without `rine_created_index` (e.g. created before the
+    // index existed): startup must add it and keep the data intact.
+    let db = SqliteDb::open_in_memory().unwrap();
+    db.execute(
+        None,
+        "CREATE TABLE rine (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(630), created INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, create_revision INTEGER DEFAULT 0, prev_revision INTEGER DEFAULT 0, lease INTEGER DEFAULT 0, version INTEGER DEFAULT 1, value BLOB)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        None,
+        "CREATE TABLE rine_meta (name VARCHAR(64) PRIMARY KEY, val INTEGER)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute(None, "CREATE TABLE rine_leases (id INTEGER PRIMARY KEY, granted_ttl INTEGER DEFAULT 0, expires_at_ms INTEGER DEFAULT 0, keys BLOB)", vec![])
+        .await
+        .unwrap();
+    // Pre-existing *data* before any backend startup: insert straight
+    // into the old-schema tables, then let `initialize` converge.
+    db.execute(
+        None,
+        "INSERT INTO rine (name, created, deleted, create_revision, prev_revision, lease, version, value) \
+         VALUES ('idx', 2, 0, 2, 0, 0, 1, x'76')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let b = SqliteBackend::new(Arc::new(db.clone()));
+    b.initialize().await.unwrap();
+    let row = db
+        .query_row(
+            None,
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'rine_created_index'",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(row.is_some(), "rine_created_index must converge");
+    let (_, kv) = kv_get(&b, b"idx", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
+    // Events path uses the indexed `created` range.
+    let cur = b.current_revision().await;
+    assert!(!b.events(1, cur).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_rejects_non_utf8_and_overlong_keys_explicitly() {
+    use rine_etcd::error::Error;
+    use rine_store_conformance::kv_create;
+
+    let b = backend().await;
+    kv_create(&b, Bytes::from("good"), Bytes::from("v"), 0)
+        .await
+        .unwrap();
+    // Non-UTF-8 keys must not be mangled into collisions.
+    let err = kv_create(&b, Bytes::from(vec![0xff, 0xfe]), Bytes::from("v"), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    // Keys over VARCHAR2(630) must not fail obscurely inside Oracle.
+    let long = Bytes::from(vec![b'k'; 631]);
+    let err = kv_create(&b, long, Bytes::from("v"), 0).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "got {err:?}");
+    // 630 bytes is the boundary and still accepted.
+    kv_create(&b, Bytes::from(vec![b'k'; 630]), Bytes::from("v"), 0)
+        .await
+        .unwrap();
+    // Existing data is untouched by the rejected writes.
+    let (_, kv) = kv_get(&b, b"good", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, Bytes::from("v"));
+}
+
+#[tokio::test]
+async fn sqlite_storage_stats_track_write_delete_compact() {
+    let b = backend().await;
+    let mut stats = b.storage_stats().await.unwrap();
+    assert_eq!((stats.live_keys, stats.history_rows), (0, 0));
+    assert_eq!(stats.current_revision, 1);
+    kv_create(&b, Bytes::from("a"), Bytes::from("1"), 0)
+        .await
+        .unwrap();
+    kv_create(&b, Bytes::from("b"), Bytes::from("1"), 0)
+        .await
+        .unwrap();
+    stats = b.storage_stats().await.unwrap();
+    assert_eq!(stats.live_keys, 2);
+    assert_eq!(stats.history_rows, 2);
+    assert!(stats.current_revision >= 3);
+    assert_eq!(stats.oldest_revision, 2);
+    let (del_rev, _) = kv_delete(&b, b"a").await.unwrap();
+    stats = b.storage_stats().await.unwrap();
+    assert_eq!(stats.live_keys, 1);
+    assert_eq!(stats.history_rows, 3);
+    b.compact(del_rev).await.unwrap();
+    stats = b.storage_stats().await.unwrap();
+    assert_eq!(stats.live_keys, 1);
+    assert!(stats.history_rows <= 3);
+    assert_eq!(stats.compacted_revision, del_rev);
 }
 
 #[tokio::test]
@@ -213,11 +320,11 @@ async fn sqlite_unique_violation_maps_to_conflict() {
             SqlValue::Bytes(b"v".to_vec()),
         ]
     };
-    db.execute(&SqliteDialect::insert_event_sql(), row())
+    db.execute(None, &SqliteDialect::insert_event_sql(), row())
         .await
         .unwrap();
     let err = db
-        .execute(&SqliteDialect::insert_event_sql(), row())
+        .execute(None, &SqliteDialect::insert_event_sql(), row())
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Conflict), "got {err:?}");
@@ -368,29 +475,38 @@ async fn sqlite_executor_edges_and_lifecycle() {
     let b = SqliteBackend::new(Arc::new(db.clone()));
     b.initialize().await.unwrap();
     // Batch writes outside a commit unit run in their own transaction.
-    db.execute_batch(vec![(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY)".to_string(),
-        vec![],
-    )])
+    db.execute_batch(
+        None,
+        vec![(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY)".to_string(),
+            vec![],
+        )],
+    )
     .await
     .unwrap();
     // A REAL value cannot be read as a row cell.
-    let err = db.query_all("SELECT 1.5", vec![]).await.unwrap_err();
+    let err = db.query_all(None, "SELECT 1.5", vec![]).await.unwrap_err();
     assert!(matches!(err, rine_etcd::error::Error::Backend(_)));
     assert!(!format!("{err:?}").is_empty());
     // Batch reads inside a unit bypass the extra transaction; errors surface.
-    db.begin_unit().await.unwrap();
+    let tok = db.begin_unit().await.unwrap();
     let rows = db
-        .query_batch(vec![("SELECT 1".to_string(), vec![])])
+        .query_batch(Some(tok), vec![("SELECT 1".to_string(), vec![])])
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
-    db.end_unit(true).await.unwrap();
+    db.end_unit(tok, true).await.unwrap();
+    // A consumed token is stale: reuse fails loudly.
     let err = db
-        .query_batch(vec![(
-            "SELECT * FROM no_such_table_xyz".to_string(),
-            vec![],
-        )])
+        .query_batch(Some(tok), vec![("SELECT 1".to_string(), vec![])])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, rine_etcd::error::Error::Backend(_)));
+    let err = db
+        .query_batch(
+            None,
+            vec![("SELECT * FROM no_such_table_xyz".to_string(), vec![])],
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, rine_etcd::error::Error::TableMissing(_)));
@@ -474,18 +590,24 @@ async fn sqlite_leases_live_in_the_backend() {
     let mut ids = b.lease_ids().await.unwrap();
     ids.sort_unstable();
     assert_eq!(ids, vec![auto.min(42), auto.max(42)]);
-    // Expiry takes only the past-due leases with their keys (binary names
-    // round-trip through the BLOB codec); the second take is empty, so
-    // rival expiry loops never work the same lease twice.
+    // Expiry takes only the past-due leases with their keys; the second
+    // take is empty, so rival expiry loops never work the same lease twice.
+    // Binary names still round-trip through the BLOB codec (see the codec
+    // unit test), but they cannot attach: unrepresentable keys are refused
+    // explicitly instead of sticking around forever.
     let short = b.lease_grant(0, 0, 1_000).await.unwrap();
     b.lease_attach(short, b"gone".to_vec()).await.unwrap();
-    b.lease_attach(short, vec![0, 255, 1, 2]).await.unwrap();
+    let err = b.lease_attach(short, vec![0, 255, 1, 2]).await.unwrap_err();
+    assert!(
+        matches!(err, rine_etcd::error::Error::InvalidKey(_)),
+        "binary lease key must be refused, got: {err:?}"
+    );
     let taken = b.lease_take_expired(1_001).await.unwrap();
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].0, short);
     let mut keys = taken[0].1.clone();
     keys.sort();
-    assert_eq!(keys, vec![vec![0, 255, 1, 2], b"gone".to_vec()]);
+    assert_eq!(keys, vec![b"gone".to_vec()]);
     assert!(b.lease_take_expired(1_001).await.unwrap().is_empty());
     assert!(b.lease_lookup(auto).await.unwrap().is_some());
     // Revoke hands back keys and drops the lease; unknown revokes are empty.
@@ -543,4 +665,134 @@ async fn sqlite_leases_survive_reopen() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// Commit-unit participation is explicit: a `List` issued while a unit holds
+/// staged writes must not observe them, and an outsider write racing the
+/// unit must not be absorbed into it (a later rollback must not erase it).
+/// Uses a real database, not a fake: the routing under test lives in the
+/// driver. Deterministic — the only wait is a 2s promptness bound on the
+/// failure path (post-fix SQLite it always elapses structurally); the outsider calls carry
+/// no token, so pre-fix (flag-inferred) routing shows the staged row and
+/// loses the outsider write on rollback.
+#[tokio::test]
+async fn sqlite_unit_isolation_holds_against_concurrent_outsiders() {
+    use rine_store_executor::{Dialect, SqlValue};
+    use rine_store_sqlite::SqliteDialect;
+
+    let db = SqliteDb::open_in_memory().unwrap();
+    let b = Arc::new(SqliteBackend::new(Arc::new(db.clone())));
+    b.initialize().await.unwrap();
+
+    // Seed K=v0 through the public API.
+    kv_create(b.as_ref(), Bytes::from("k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    let opts = || ListOptions {
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    };
+    let names = |kvs: &[rine_etcd::backend::KeyValue]| {
+        kvs.iter().map(|kv| kv.key.clone()).collect::<Vec<_>>()
+    };
+    let (before_rev, before_kvs, _) = b.list(b"", Some(&[0]), opts()).await.unwrap();
+    assert_eq!(names(&before_kvs), vec![Bytes::from("k")]);
+
+    // Head snapshot before opening the unit: an outsider read issued while
+    // the unit is open waits for the unit to close (it never joins the
+    // unit's transaction), so even this test's own setup queries must run
+    // outside the unit.
+    let head = db
+        .query_all(None, &SqliteDialect::commit_state_sql(0), vec![])
+        .await
+        .unwrap();
+    let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+    let tok = db.begin_unit().await.unwrap();
+    // Stage STAGED=v1 at the next revision through the unit only.
+    let staged = vec![(
+        SqliteDialect::insert_event_sql(),
+        vec![
+            SqlValue::Int(head_id + 1),
+            SqlValue::Str("staged".into()),
+            SqlValue::Int(head_rev + 1),
+            SqlValue::Int(0),
+            SqlValue::Int(head_rev + 1),
+            SqlValue::Int(0),
+            SqlValue::Int(0),
+            SqlValue::Int(1),
+            SqlValue::Bytes(b"v1".to_vec()),
+        ],
+    )];
+    db.execute_batch(Some(tok), staged).await.unwrap();
+
+    // Outsider List issued while the unit is open: staged rows stay invisible.
+    let mut probe = tokio::spawn({
+        let b = Arc::clone(&b);
+        async move { b.list(b"", Some(&[0]), opts()).await }
+    });
+    // Outsider write issued while the unit is open: never absorbed into it.
+    let outsider = tokio::spawn({
+        let db = db.clone();
+        async move {
+            let head = db
+                .query_all(None, &SqliteDialect::commit_state_sql(0), vec![])
+                .await
+                .unwrap();
+            let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+            db.execute_batch(
+                None,
+                vec![(
+                    SqliteDialect::insert_event_sql(),
+                    vec![
+                        SqlValue::Int(head_id + 2),
+                        SqlValue::Str("outsider".into()),
+                        SqlValue::Int(head_rev + 1),
+                        SqlValue::Int(0),
+                        SqlValue::Int(head_rev + 1),
+                        SqlValue::Int(0),
+                        SqlValue::Int(0),
+                        SqlValue::Int(1),
+                        SqlValue::Bytes(b"w".to_vec()),
+                    ],
+                )],
+            )
+            .await
+        }
+    });
+    // Collect the probe while the unit is still open. The bound below is
+    // a promptness bound on the *failure* path, not a sleep: a broken
+    // (flag-inferred) routing completes the probe in milliseconds with the
+    // staged row visible, so 2s is orders of magnitude of margin. Post-fix
+    // the probe structurally pends behind the unit here (scope wait), so
+    // the bound always elapses and the unit closes exactly once below.
+    let completed_during_unit = tokio::select! {
+        r = &mut probe => Some(r.unwrap().unwrap()),
+        _ = tokio::time::sleep(Duration::from_secs(2)) => None,
+    };
+    // Roll back the unit: staged rows must vanish, the outsider write stays.
+    db.end_unit(tok, false).await.unwrap();
+
+    let (_, during_kvs, _) = match completed_during_unit {
+        Some(d) => d,
+        None => probe.await.unwrap().unwrap(),
+    };
+    assert!(
+        !names(&during_kvs).contains(&Bytes::from("staged")),
+        "outsider List observed uncommitted staged rows"
+    );
+    outsider.await.unwrap().unwrap();
+    let (after_rev, after_kvs, _) = b.list(b"", Some(&[0]), opts()).await.unwrap();
+    let got: std::collections::HashMap<Bytes, Bytes> = after_kvs
+        .iter()
+        .map(|kv| (kv.key.clone(), kv.value.clone()))
+        .collect();
+    assert_eq!(got.get(&Bytes::from("k")), Some(&Bytes::from("v0")));
+    assert!(
+        !got.contains_key(&Bytes::from("staged")),
+        "rolled-back staged row survived"
+    );
+    assert_eq!(got.get(&Bytes::from("outsider")), Some(&Bytes::from("w")));
+    assert_eq!(after_rev, before_rev + 1);
 }
