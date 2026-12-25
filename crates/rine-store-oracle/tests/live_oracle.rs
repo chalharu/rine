@@ -15,7 +15,9 @@ use rine_etcd::{
     backend::{Backend, Event, ListOptions, ReadSet},
     error::Error,
 };
-use rine_store_conformance::{crud, history_compact_events, kv_create, kv_get, kv_update};
+use rine_store_conformance::{
+    crud, history_compact_events, kv_create, kv_get, kv_update, point_count_only_reports_row,
+};
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
 
@@ -224,6 +226,23 @@ async fn live_read_after_recreate() {
 /// A commit guarding a key that moved is an optimistic concurrency conflict,
 /// even when the batch itself is empty. Uses an isolated key; safe to run in
 /// parallel with the other live tests on the same table.
+/// Point count_only on XE returns the row for recording (then the KV
+/// layer drops it): validates the Oracle point snapshot shape end to
+/// end, which no local test can execute.
+#[tokio::test]
+async fn live_point_count_only_reports_row() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    let ns = format!("live-cnt-p{}-{}", std::process::id(), run_nanos());
+    point_count_only_reports_row(&backend, &ns).await;
+}
+
 #[tokio::test]
 async fn live_stale_point_read_is_conflict() {
     if !live_enabled() {

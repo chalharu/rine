@@ -210,6 +210,36 @@ pub async fn commit_guards_per_key<B: Backend>(b: &B, ns: &str) {
     assert!(matches!(err, Error::Conflict));
 }
 
+/// Point count_only returns the row (the KV layer records the point
+/// observation from it, then drops the rows), so a count-only point read
+/// inside a transaction observes the live revision instead of recording
+/// absence and conflicting spuriously. Range count_only still returns no
+/// rows. Covers all backends, including the Oracle point snapshot on XE.
+pub async fn point_count_only_reports_row<B: Backend>(b: &B, ns: &str) {
+    let k = key(ns, "cnt");
+    kv_create(b, k.clone(), val("v"), 0).await.unwrap();
+    let (_, rows, count) = b
+        .list(
+            &k,
+            None,
+            ListOptions {
+                count_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, k);
+    // A recorded observation of that revision validates cleanly.
+    let guard = ReadSet {
+        points: vec![(k.clone(), rows.first().map(|kv| kv.mod_revision))],
+        ranges: Vec::new(),
+    };
+    b.commit(guard, vec![]).await.unwrap();
+}
+
 /// A batch violating the unique backstop fails atomically: conflict error,
 /// unchanged revision, no visible rows, no published events.
 pub async fn commit_duplicate_events_conflict_atomically<B: Backend>(b: &B, ns: &str) {

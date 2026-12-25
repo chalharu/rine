@@ -450,15 +450,28 @@ impl KvService {
         pre: &HashMap<Bytes, Option<KeyValue>>,
     ) -> Result<(i64, Vec<KeyValue>, i64), tonic::Status> {
         if end.is_none() && opts.revision <= 0 {
-            if let Some((rev, kvs, count)) = Self::staged_point(group, key) {
-                Self::record_point_read(batch, key, &kvs);
-                return Ok((rev, kvs, count));
-            }
             // Group prefetch: one earlier concurrent read of this key, newer
             // than anything committed. Staged numbers rewritten later match
             // the real revisions, so recording stays exact.
-            if let Some((rev, kvs, count)) = Self::pre_point(pre, key) {
+            if let Some((rev, kvs, count)) =
+                Self::staged_point(group, key).or_else(|| Self::pre_point(pre, key))
+            {
+                // Record the full observation first, then project exactly
+                // like the backend path (values stripped for keys_only,
+                // rows cleared for count_only). A count-only point read
+                // observes the live revision either way — recording
+                // absence instead would turn every such read on an
+                // existing key into a spurious conflict at commit.
                 Self::record_point_read(batch, key, &kvs);
+                let mut kvs = kvs;
+                if opts.keys_only {
+                    for kv in &mut kvs {
+                        kv.value = Bytes::new();
+                    }
+                }
+                if opts.count_only {
+                    kvs.clear();
+                }
                 return Ok((rev, kvs, count));
             }
         }
@@ -475,6 +488,12 @@ impl KvService {
             (rev, kvs, count) = self.merge_range_overlay(key, end, &opts, group).await?;
         }
         Self::record_fetch(batch, key, end, &opts, &kvs, count);
+        // Point count_only reads recorded the live revision above (the
+        // backends return the row for points); drop the rows here so the
+        // response carries none. Range count_only rows never arrive.
+        if opts.count_only {
+            kvs.clear();
+        }
         Ok((rev, kvs, count))
     }
 
@@ -2114,6 +2133,93 @@ mod eval_tests {
             .expect("joiner channel open")
             .unwrap();
         assert_eq!(resp.header.unwrap().revision, 3);
+    }
+
+    /// Branch point gets honor keys_only/count_only on a prefetch hit:
+    /// a key prefetched via compare (or via a later put in the same
+    /// branch) must not leak values into a keys-only get, nor rows into
+    /// a count-only get.
+    #[tokio::test]
+    async fn branch_point_gets_apply_projection_opts_on_prefetch_hit() {
+        use crate::etcdserverpb::{
+            compare::{CompareResult, CompareTarget, TargetUnion},
+            response_op::Response,
+        };
+        let svc = service().await;
+        seed(&svc, b"pk", b"secret").await;
+        seed(&svc, b"ck", b"v").await;
+        async fn run_txn(svc: &KvService, req: TxnRequest) -> TxnResponse {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let guard = svc.writes.clone().lock_owned().await;
+            svc.run_group(vec![PendingRpc::Txn(req, tx)], guard).await;
+            rx.await.unwrap().unwrap()
+        }
+        fn range_resp(mut resp: TxnResponse) -> RangeResponse {
+            // First response: both txns below put the probed get first.
+            match resp.responses.remove(0).response.unwrap() {
+                Response::ResponseRange(rr) => rr,
+                other => panic!("expected range response, got {other:?}"),
+            }
+        }
+        // keys_only get of a compare-prefetched key: no staged events, so
+        // the fast path serves it straight from the prefetch.
+        let resp = run_txn(
+            &svc,
+            TxnRequest {
+                compare: vec![Compare {
+                    result: CompareResult::Equal as i32,
+                    target: CompareTarget::Version as i32,
+                    key: b"pk".to_vec(),
+                    target_union: Some(TargetUnion::Version(1)),
+                    ..Default::default()
+                }],
+                success: vec![RequestOp {
+                    request: Some(crate::etcdserverpb::request_op::Request::RequestRange(
+                        RangeRequest {
+                            key: b"pk".to_vec(),
+                            keys_only: true,
+                            ..Default::default()
+                        },
+                    )),
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(resp.succeeded);
+        let rr = range_resp(resp);
+        assert_eq!(rr.count, 1);
+        assert_eq!(rr.kvs.len(), 1);
+        assert!(rr.kvs[0].value.is_empty(), "keys_only leaked a value");
+        // count_only get of a put-prefetched key (get runs before the put
+        // stages anything, so the fast path hits the prefetch).
+        let resp = run_txn(
+            &svc,
+            TxnRequest {
+                success: vec![
+                    RequestOp {
+                        request: Some(crate::etcdserverpb::request_op::Request::RequestRange(
+                            RangeRequest {
+                                key: b"ck".to_vec(),
+                                count_only: true,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    RequestOp {
+                        request: Some(crate::etcdserverpb::request_op::Request::RequestPut(
+                            put_req(b"ck", b"v2"),
+                        )),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(resp.succeeded);
+        let rr = range_resp(resp);
+        assert_eq!(rr.count, 1);
+        assert!(rr.kvs.is_empty(), "count_only leaked rows");
     }
 
     #[tokio::test]

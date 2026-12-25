@@ -165,5 +165,26 @@ mod tests {
             assert!(sql.contains(":1"), "{sql}");
             assert!(!sql.contains('?'), "{sql}");
         }
+        // Point count_only still fetches the row (the caller records the
+        // point observation from it, then drops the rows); range
+        // count_only skips the row fetch.
+        let (point_rows, point_count) = OracleDialect::live_range_queries(
+            None,
+            &ListOptions {
+                count_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(point_rows.is_some());
+        assert!(point_count.is_none());
+        let (range_rows, range_count) = OracleDialect::live_range_queries(
+            Some(b"x"),
+            &ListOptions {
+                count_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(range_rows.is_none());
+        assert!(range_count.is_some());
     }
 }

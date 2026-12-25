@@ -34,9 +34,11 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Whether a range read needs a separate full-count query: point lookups
-    /// and unlimited ranges derive the count from the returned rows.
+    /// and unlimited ranges derive the count from the returned rows
+    /// (points always return their row now, even for count_only, so the
+    /// caller can record the observation before dropping it).
     fn needs_count(end: Option<&[u8]>, opts: &ListOptions) -> bool {
-        opts.count_only || (opts.limit > 0 && !matches!(end, None | Some([])))
+        !matches!(end, None | Some([])) && (opts.count_only || opts.limit > 0)
     }
 
     fn snapshot_sql(end: Option<&[u8]>) -> String {
@@ -105,7 +107,12 @@ pub trait Dialect: Send + Sync + 'static {
     ) -> (Option<String>, Option<String>) {
         let (predicate, binds) = Self::range_predicate(end);
         let filter = format!("{predicate} AND deleted = 0");
-        let rows = (!opts.count_only).then(|| {
+        // Point reads always fetch the row, even for count_only: the caller
+        // records the point observation from it, then drops the rows. Range
+        // count_only keeps skipping the row fetch (count comes from the
+        // covering index).
+        let point = matches!(end, None | Some([]));
+        let rows = (!opts.count_only || point).then(|| {
             let cols = if opts.keys_only {
                 "id, name, created, deleted, create_revision, prev_revision, lease, version, NULL AS value"
             } else {
