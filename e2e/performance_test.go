@@ -244,23 +244,30 @@ func (f *perfFixture) deleteSeqOp(rpc context.Context, key string) error {
 // Sequential deletes of pre-created keys: the solo delete fast path
 // serves each in one commit unit.
 func (f *perfFixture) deleteSeqPhase() {
+	f.deletePhase("DeleteSeq", "d/", f.deleteSeqOp, "sequential deletes")
+}
+
+// Shared setup for the sequential delete phases: pre-create 200 keys,
+// measure one op per key, log the result. Split out so the two phases
+// do not duplicate the subtest boilerplate.
+func (f *perfFixture) deletePhase(name, prefix string, op func(context.Context, string) error, verb string) {
 	f.t.Helper()
-	f.t.Run("DeleteSeq", func(t *testing.T) {
+	f.t.Run(name, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
 		const delkeys = 200
 		keys := make([]string, delkeys)
 		for i := range keys {
-			keys[i] = f.p + "d/" + strconv.Itoa(i)
+			keys[i] = f.p + prefix + strconv.Itoa(i)
 			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
 				t.Fatal(err)
 			}
 		}
-		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.deleteSeqOp, f.budgets)
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, op, f.budgets)
 		noError(t, err)
-		t.Logf("%d sequential deletes: %.1f ops/s, p50=%v p95=%v p99=%v",
-			delkeys, rate, p50, p95, p99)
-		perfResult(t, "DeleteSeq", float64(delkeys), rate, p50, p95, p99)
+		t.Logf("%d %s: %.1f ops/s, p50=%v p95=%v p99=%v",
+			delkeys, verb, rate, p50, p95, p99)
+		perfResult(t, name, float64(delkeys), rate, p50, p95, p99)
 	})
 }
 
@@ -290,24 +297,7 @@ func (f *perfFixture) deleteCASOp(rpc context.Context, key string) error {
 
 // Sequential version-guarded CAS deletes over pre-created keys.
 func (f *perfFixture) deleteCASPhase() {
-	f.t.Helper()
-	f.t.Run("DeleteCAS", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-		defer cancel()
-		const delkeys = 200
-		keys := make([]string, delkeys)
-		for i := range keys {
-			keys[i] = f.p + "c/" + strconv.Itoa(i)
-			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
-				t.Fatal(err)
-			}
-		}
-		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.deleteCASOp, f.budgets)
-		noError(t, err)
-		t.Logf("%d sequential CAS deletes: %.1f ops/s, p50=%v p95=%v p99=%v",
-			delkeys, rate, p50, p95, p99)
-		perfResult(t, "DeleteCAS", float64(delkeys), rate, p50, p95, p99)
-	})
+	f.deletePhase("DeleteCAS", "c/", f.deleteCASOp, "sequential CAS deletes")
 }
 
 // Grow one key to `versions` revisions, then hammer it sequentially:
