@@ -3171,7 +3171,7 @@ mod eval_tests {
         assert!(
             group_events
                 .iter()
-                .any(|e| e.key == Bytes::from("lease-group"))
+                .any(|e| e.key == Bytes::from_static(b"lease-group"))
         );
         // Fast lane: same shape, one unit instead of fetch-then-commit.
         svc.solo_streak
@@ -3184,7 +3184,7 @@ mod eval_tests {
         assert!(
             fast_events
                 .iter()
-                .any(|e| e.key == Bytes::from("lease-fast"))
+                .any(|e| e.key == Bytes::from_static(b"lease-fast"))
         );
         assert_eq!(group_err.code(), fast_err.code());
         assert_eq!(group_err.code(), tonic::Code::Internal);

@@ -408,22 +408,6 @@ impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
         })
     }
 
-    /// Unconditional single-key delete in one commit unit, mirroring
-    /// [`put_one`](Self::put_one): predecessor fetch, tombstone write, and
-    /// lease detach share the unit. A missing key is a no-op reporting the
-    /// current revision (no tombstone is stored), exactly like the
-    /// fetch-then-commit flow. Detached, and published at commit time
-    /// before the post-commit detach, like `put_one`.
-    async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
-        check_sql_key(&key)?;
-        let this = self.clone();
-        // Detached like `commit`: the unit always pairs `end_unit` with
-        // `begin_unit`, even when the caller drops this future.
-        tokio::spawn(async move { this.delete_one_inner(key, want_prev_kv).await })
-            .await
-            .map_err(|error| Error::Backend(error.into()))?
-    }
-
     async fn delete_one_inner(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
         let name = key_str(&key);
         let post_key = key.clone();
@@ -2413,7 +2397,7 @@ mod tests {
         let events = rx.try_recv().expect("committed write must publish");
         let event = events
             .iter()
-            .find(|e| e.key == Bytes::from("leased-put"))
+            .find(|e| e.key == Bytes::from_static(b"leased-put"))
             .expect("put event");
         assert_eq!(event.kv.as_ref().unwrap().lease, lease);
         assert_eq!(backend.stats.history.load(Ordering::SeqCst), 1);
@@ -2451,7 +2435,7 @@ mod tests {
         let events = rx.try_recv().expect("committed tombstone must publish");
         let event = events
             .iter()
-            .find(|e| e.key == Bytes::from("leased-del"))
+            .find(|e| e.key == Bytes::from_static(b"leased-del"))
             .expect("delete event");
         assert!(event.deleted);
         assert_eq!(backend.stats.history.load(Ordering::SeqCst), 2);
