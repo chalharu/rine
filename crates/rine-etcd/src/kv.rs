@@ -2407,6 +2407,205 @@ mod eval_tests {
         }
     }
 
+    /// Lease-failing backend wrapper: delegates everything to the memory
+    /// backend except `lease_attach`/`lease_detach`, which fail while the
+    /// flag is set. Models a lease-table outage after the write committed.
+    struct FailLeaseBackend {
+        inner: MemoryBackend,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl Backend for FailLeaseBackend {
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::error::Error::Backend(
+                    "injected lease failure".into(),
+                ));
+            }
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::error::Error::Backend(
+                    "injected lease failure".into(),
+                ));
+            }
+            self.inner.lease_detach(id, key).await
+        }
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn commit(
+            &self,
+            reads: crate::backend::ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.inner.commit(reads, events).await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
+    /// Counting backend wrapper for fast-lane routing tests: records
+    /// `put_one`/`delete_one`/`commit` calls so tests prove which path a
+    /// write took, and gates the fast lane via `supports_fast_one`. Sits
+    /// above [`FailLeaseBackend`] so lease outages hit both paths.
+    struct SpyBackend {
+        inner: FailLeaseBackend,
+        fast_one: std::sync::atomic::AtomicBool,
+        put_ones: std::sync::atomic::AtomicUsize,
+        delete_ones: std::sync::atomic::AtomicUsize,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Backend for SpyBackend {
+        fn supports_fast_one(&self) -> bool {
+            self.fast_one.load(Ordering::SeqCst)
+        }
+        async fn put_one(
+            &self,
+            req: crate::backend::PutOneRequest,
+        ) -> crate::error::Result<crate::backend::PutOneResponse> {
+            self.put_ones.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_one(req).await
+        }
+        async fn delete_one(
+            &self,
+            key: Bytes,
+            want_prev_kv: bool,
+        ) -> crate::error::Result<crate::backend::DeleteOneResponse> {
+            self.delete_ones.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_one(key, want_prev_kv).await
+        }
+        async fn commit(
+            &self,
+            reads: crate::backend::ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            self.inner.commit(reads, events).await
+        }
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
     /// A stale prefetch is only a hint: the build records the stale
     /// observation, and the commit revalidates it into a conflict instead
     /// of committing over the rival write.
@@ -2811,6 +3010,160 @@ mod eval_tests {
             3,
             "group round + solo round + build read, then the error surfaces"
         );
+    }
+
+    /// Solo-write routing helpers: run one unary Put/Delete through a full
+    /// group drain and report the RPC outcome.
+    async fn run_put(
+        svc: &KvService,
+        req: crate::etcdserverpb::PutRequest,
+    ) -> Result<crate::etcdserverpb::PutResponse, tonic::Status> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Put(req, tx)], guard).await;
+        rx.await.unwrap()
+    }
+    async fn run_delete(
+        svc: &KvService,
+        req: crate::etcdserverpb::DeleteRangeRequest,
+    ) -> Result<crate::etcdserverpb::DeleteRangeResponse, tonic::Status> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Delete(req, tx)], guard)
+            .await;
+        rx.await.unwrap()
+    }
+    async fn spy_service() -> (KvService, std::sync::Arc<SpyBackend>) {
+        let mut svc = service().await;
+        let spy = std::sync::Arc::new(SpyBackend {
+            inner: FailLeaseBackend {
+                inner: MemoryBackend::new(),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            },
+            fast_one: std::sync::atomic::AtomicBool::new(true),
+            put_ones: std::sync::atomic::AtomicUsize::new(0),
+            delete_ones: std::sync::atomic::AtomicUsize::new(0),
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        });
+        svc.backend = spy.clone();
+        (svc, spy)
+    }
+
+    /// The fast lane serves an armed solo put: exactly one `put_one`
+    /// backend call, no group commit.
+    #[tokio::test]
+    async fn fast_lane_serves_armed_solo_put() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_put(&svc, put_req(b"f1", b"v")).await.unwrap();
+        assert_eq!(resp.header.unwrap().revision, 2);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Same for a single-key delete.
+    #[tokio::test]
+    async fn fast_lane_serves_armed_solo_delete() {
+        use crate::etcdserverpb::DeleteRangeRequest;
+        let (svc, spy) = spy_service().await;
+        run_put(&svc, put_req(b"f2", b"v")).await.unwrap();
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_delete(
+            &svc,
+            DeleteRangeRequest {
+                key: b"f2".to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.deleted > 0);
+        assert_eq!(spy.delete_ones.load(Ordering::SeqCst), 1);
+    }
+
+    /// Below the streak threshold the same write takes the group path:
+    /// a real commit, no `put_one`.
+    #[tokio::test]
+    async fn cold_streak_falls_back_to_group_path() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak.store(0, Ordering::SeqCst);
+        run_put(&svc, put_req(b"c1", b"v")).await.unwrap();
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A backend that cannot beat its own solo path keeps the existing
+    /// route even with an armed streak: Oracle's one-round-trip solo
+    /// commits must never be displaced by the multi-step override.
+    #[tokio::test]
+    async fn fast_lane_respects_backend_gate() {
+        let (svc, spy) = spy_service().await;
+        spy.fast_one.store(false, Ordering::SeqCst);
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_put(&svc, put_req(b"g1", b"v")).await.unwrap();
+        assert_eq!(resp.header.unwrap().revision, 2);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A fast-lane error still feeds the adaptive linger and the streak,
+    /// exactly like a group batch that records latency and contention
+    /// regardless of per-request outcomes.
+    #[tokio::test]
+    async fn fast_lane_error_advances_streak_and_ema() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut req = put_req(b"missing", b"v");
+        req.ignore_value = true;
+        let err = run_put(&svc, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            svc.solo_streak.load(Ordering::SeqCst),
+            KvService::SOLO_STREAK_DISABLE + 1
+        );
+        assert!(svc.commit_ema_us.load(Ordering::SeqCst) > 0);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
+    }
+
+    /// A post-commit lease outage answers the same on both paths: the
+    /// write stays published, the client sees `Internal` either way.
+    #[tokio::test]
+    async fn fast_lane_lease_failure_matches_existing_path() {
+        let (svc, spy) = spy_service().await;
+        let lease = svc.backend.lease_grant(60, 0, 60_000).await.unwrap();
+        spy.inner.fail.store(true, Ordering::SeqCst);
+        let mut sub = svc.backend.subscribe();
+        // Existing path: group commit, then the KV layer's post-commit
+        // lease step fails.
+        let mut req = put_req(b"lease-group", b"v");
+        req.lease = lease;
+        let group_err = run_put(&svc, req).await.unwrap_err();
+        let group_events = sub.try_recv().expect("group write publishes");
+        assert!(
+            group_events
+                .iter()
+                .any(|e| e.key == Bytes::from("lease-group"))
+        );
+        // Fast lane: same shape, one unit instead of fetch-then-commit.
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut sub = svc.backend.subscribe();
+        let mut req = put_req(b"lease-fast", b"v");
+        req.lease = lease;
+        let fast_err = run_put(&svc, req).await.unwrap_err();
+        let fast_events = sub.try_recv().expect("fast write publishes");
+        assert!(
+            fast_events
+                .iter()
+                .any(|e| e.key == Bytes::from("lease-fast"))
+        );
+        assert_eq!(group_err.code(), fast_err.code());
+        assert_eq!(group_err.code(), tonic::Code::Internal);
+        assert_eq!(svc.backend.current_revision().await, 3);
     }
 
     #[tokio::test]

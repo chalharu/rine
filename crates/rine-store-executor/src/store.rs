@@ -1525,12 +1525,32 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
     /// still surfaces to the caller (like the KV layer's post-commit
     /// lease step) but never unpublishes the write. Watchers receive the
     /// committed event with its in-unit predecessor.
+    fn supports_fast_one(&self) -> bool {
+        self.exec.supports_fast_one()
+    }
+
     async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
         check_sql_key(&req.key)?;
         let this = self.clone();
         // Detached like `commit`: the unit always pairs `end_unit` with
         // `begin_unit`, even when the caller drops this future.
         tokio::spawn(async move { this.put_one_inner(req).await })
+            .await
+            .map_err(|error| Error::Backend(error.into()))?
+    }
+
+    /// Unconditional single-key delete in one commit unit, mirroring
+    /// [`put_one`](Self::put_one): predecessor fetch, tombstone write, and
+    /// lease detach share the unit. A missing key is a no-op reporting the
+    /// current revision (no tombstone is stored), exactly like the
+    /// fetch-then-commit flow. Detached, and published at commit time
+    /// before the post-commit detach, like `put_one`.
+    async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
+        check_sql_key(&key)?;
+        let this = self.clone();
+        // Detached like `commit`: the unit always pairs `end_unit` with
+        // `begin_unit`, even when the caller drops this future.
+        tokio::spawn(async move { this.delete_one_inner(key, want_prev_kv).await })
             .await
             .map_err(|error| Error::Backend(error.into()))?
     }
@@ -2306,6 +2326,160 @@ mod tests {
         assert_eq!(stats_of(&backend), (1, 0));
     }
 
+    /// Dropping the `put_one` future mid-unit cannot strand the unit: the
+    /// spawned inner task still runs the unit to completion and pairs
+    /// `end_unit`, so the next write proceeds instead of blocking on a
+    /// leaked lock.
+    #[tokio::test]
+    async fn put_one_drop_closes_the_unit() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        // Park the commit unit inside `execute_batch`.
+        let release = Arc::new(tokio::sync::Notify::new());
+        *exec.block_batch.lock().await = Some(release.clone());
+        let handle = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .put_one(PutOneRequest {
+                        key: Bytes::from("dropped"),
+                        value: Bytes::from("v"),
+                        lease: 0,
+                        ignore_value: false,
+                        ignore_lease: false,
+                        want_prev_kv: false,
+                    })
+                    .await
+            }
+        });
+        // Wait until the inner task holds the unit open in execute_batch.
+        for _ in 0..1000 {
+            if exec.entered_batch.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            exec.entered_batch.load(Ordering::SeqCst),
+            "inner task never reached the commit unit"
+        );
+        // Aborting the caller drops its future at the join; the detached
+        // unit must still commit and pair end_unit once released.
+        handle.abort();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while exec.end_commit_count.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached put_one never paired end_unit");
+        assert!(exec.live_rev("dropped").await.is_some());
+        // The unit closed: a follow-up write commits cleanly.
+        *exec.block_batch.lock().await = None;
+        backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("after"),
+                value: Bytes::from("v"),
+                lease: 0,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exec.end_commit_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A post-commit lease failure surfaces but never unpublishes the
+    /// write: watchers get the event and counters advance, exactly like
+    /// the KV layer's post-commit lease step.
+    #[tokio::test]
+    async fn put_one_lease_failure_still_publishes_and_counts() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let mut rx = backend.subscribe();
+        let lease = backend.lease_grant(60, 0, 60_000).await.unwrap();
+        exec.fail_lease_write.store(true, Ordering::SeqCst);
+        let err = backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("leased-put"),
+                value: Bytes::from("v"),
+                lease,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+        // Committed first: the event published and the counters advanced.
+        let events = rx.try_recv().expect("committed write must publish");
+        let event = events.iter().find(|e| e.key == Bytes::from("leased-put")).expect("put event");
+        assert_eq!(event.kv.as_ref().unwrap().lease, lease);
+        assert_eq!(backend.stats.history.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.stats.live.load(Ordering::SeqCst), 1);
+        assert!(exec.live_rev("leased-put").await.is_some());
+    }
+
+    /// Same ordering for deletes: the tombstone publishes and counts
+    /// before a failing detach surfaces.
+    #[tokio::test]
+    async fn delete_one_lease_failure_still_publishes_and_counts() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let mut rx = backend.subscribe();
+        let lease = backend.lease_grant(60, 0, 60_000).await.unwrap();
+        backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("leased-del"),
+                value: Bytes::from("v"),
+                lease,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap();
+        // Drain the put's publication; only the delete may remain.
+        rx.try_recv().unwrap();
+        exec.fail_lease_write.store(true, Ordering::SeqCst);
+        let err = backend.delete_one(Bytes::from("leased-del"), false).await.unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+        let events = rx.try_recv().expect("committed tombstone must publish");
+        let event = events.iter().find(|e| e.key == Bytes::from("leased-del")).expect("delete event");
+        assert!(event.deleted);
+        assert_eq!(backend.stats.history.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.stats.live.load(Ordering::SeqCst), 0);
+        assert!(exec.live_rev("leased-del").await.is_none());
+    }
+
+    /// A commit-unit failure publishes nothing and counts nothing: the
+    /// reorder keeps stats and watch strictly after the commit.
+    #[tokio::test]
+    async fn put_one_commit_failure_publishes_nothing() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let mut rx = backend.subscribe();
+        exec.fail_batch.store(true, Ordering::SeqCst);
+        let err = backend
+            .put_one(PutOneRequest {
+                key: Bytes::from("failed-put"),
+                value: Bytes::from("v"),
+                lease: 0,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+        assert!(rx.try_recv().is_err(), "failed commit must not publish");
+        assert_eq!(backend.stats.history.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.stats.live.load(Ordering::SeqCst), 0);
+        assert_eq!(exec.end_rollback_count.load(Ordering::SeqCst), 1);
+    }
+
     /// The single-Put fast path assigns the executor's revision directly.
     #[tokio::test]
     async fn commit_takes_executor_fast_put() {
@@ -2346,16 +2520,42 @@ mod tests {
         rev: Revision,
         next_id: i64,
         live: HashMap<String, (i64, Option<Revision>)>,
+        /// Full event rows for `list` serving (point reads only): the
+        /// commit-state shape above cannot answer value/version/lease.
+        rows: HashMap<String, MockRow>,
+    }
+
+    /// One stored event row, mirroring the `rine` table columns `list`
+    /// parses (`row_to_kv`): id, name, modification, tombstone flag,
+    /// creation, predecessor link, lease, version, value.
+    #[derive(Debug, Clone)]
+    struct MockRow {
+        id: i64,
+        modified: i64,
+        deleted: bool,
+        create: i64,
+        prev: i64,
+        lease: i64,
+        version: i64,
+        value: Vec<u8>,
     }
 
     struct GroupingExec {
         state: Mutex<GroupState>,
         snapshot: Mutex<Option<GroupState>>,
+        leases: Mutex<HashMap<LeaseId, LeaseState>>,
         begin_count: AtomicUsize,
         end_commit_count: AtomicUsize,
         end_rollback_count: AtomicUsize,
         snapshot_queries: AtomicUsize,
         fail_batch: std::sync::atomic::AtomicBool,
+        /// Fail the lease write statements (`store_lease_row`): the commit
+        /// unit itself stays healthy, so post-commit lease steps fail.
+        fail_lease_write: std::sync::atomic::AtomicBool,
+        /// Block `execute_batch` until released (with `entered_batch` set
+        /// while parked): deterministic mid-unit cancellation tests.
+        block_batch: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+        entered_batch: std::sync::atomic::AtomicBool,
     }
 
     impl GroupingExec {
@@ -2365,13 +2565,18 @@ mod tests {
                     rev: 1,
                     next_id: 1,
                     live: HashMap::new(),
+                    rows: HashMap::new(),
                 }),
                 snapshot: Mutex::new(None),
+                leases: Mutex::new(HashMap::new()),
                 begin_count: AtomicUsize::new(0),
                 end_commit_count: AtomicUsize::new(0),
                 end_rollback_count: AtomicUsize::new(0),
                 snapshot_queries: AtomicUsize::new(0),
                 fail_batch: std::sync::atomic::AtomicBool::new(false),
+                fail_lease_write: std::sync::atomic::AtomicBool::new(false),
+                block_batch: Mutex::new(None),
+                entered_batch: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -2383,6 +2588,59 @@ mod tests {
                 .get(key)
                 .and_then(|(_, live)| *live)
         }
+
+        /// Record a lease row from `store_lease_row` binds: the update
+        /// carries (ttl, expiry, keys, id), the insert (id, ttl, expiry,
+        /// keys), mirroring the real table.
+        async fn store_lease(&self, params: &[SqlValue]) -> Result<()> {
+            let (id, ttl, expiry, blob) = match params {
+                [SqlValue::Int(ttl), SqlValue::Int(expiry), SqlValue::Bytes(blob), SqlValue::Int(id)] => {
+                    (*id, *ttl, *expiry, blob)
+                }
+                [SqlValue::Int(id), SqlValue::Int(ttl), SqlValue::Int(expiry), SqlValue::Bytes(blob)] => {
+                    (*id, *ttl, *expiry, blob)
+                }
+                _ => return Err(Error::Backend("bad lease params".into())),
+            };
+            let expires_at_ms = u64::try_from(expiry)
+                .map_err(|_| Error::Backend("negative lease expiry".into()))?;
+            self.leases.lock().await.insert(
+                id,
+                LeaseState {
+                    granted_ttl: ttl,
+                    expires_at_ms,
+                    keys: decode_lease_keys(blob)?,
+                },
+            );
+            Ok(())
+        }
+
+        /// Point `list` rows from the stored events: the single live row
+        /// for an exact key match, else nothing. Only default-option point
+        /// reads reach here (see `query_batch`); range reads are out of
+        /// scope for this fake.
+        async fn serve_list_rows(&self, params: &[SqlValue]) -> Vec<Row> {
+            let Some(SqlValue::Str(name)) = params.first() else {
+                return Vec::new();
+            };
+            let state = self.state.lock().await;
+            match state.rows.get(name) {
+                Some(row) if !row.deleted => vec![Row {
+                    values: vec![
+                        SqlValue::Int(row.id),
+                        SqlValue::Str(name.clone()),
+                        SqlValue::Int(row.modified),
+                        SqlValue::Int(0),
+                        SqlValue::Int(row.create),
+                        SqlValue::Int(row.prev),
+                        SqlValue::Int(row.lease),
+                        SqlValue::Int(row.version),
+                        SqlValue::Bytes(row.value.clone()),
+                    ],
+                }],
+                _ => Vec::new(),
+            }
+        }
     }
 
     #[async_trait]
@@ -2390,9 +2648,26 @@ mod tests {
         async fn execute(
             &self,
             _unit: Option<UnitToken>,
-            _sql: &str,
-            _params: Vec<SqlValue>,
+            sql: &str,
+            params: Vec<SqlValue>,
         ) -> Result<u64> {
+            // Lease rows live in the mock map, keyed like the real table.
+            if sql == TestDialect::lease_update_sql() || sql == TestDialect::lease_insert_sql() {
+                if self.fail_lease_write.load(Ordering::SeqCst) {
+                    return Err(Error::Backend("injected lease write failure".into()));
+                }
+                self.store_lease(&params).await?;
+                return Ok(1);
+            }
+            if sql == TestDialect::lease_delete_sql() {
+                if self.fail_lease_write.load(Ordering::SeqCst) {
+                    return Err(Error::Backend("injected lease write failure".into()));
+                }
+                if let Some(SqlValue::Int(id)) = params.first() {
+                    self.leases.lock().await.remove(id);
+                }
+                return Ok(1);
+            }
             Ok(1)
         }
 
@@ -2401,6 +2676,10 @@ mod tests {
             _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<()> {
+            if let Some(release) = self.block_batch.lock().await.clone() {
+                self.entered_batch.store(true, Ordering::SeqCst);
+                release.notified().await;
+            }
             if self.fail_batch.load(Ordering::SeqCst) {
                 return Err(Error::Backend("injected batch failure".into()));
             }
@@ -2417,6 +2696,22 @@ mod tests {
                     };
                     state.rev = state.rev.max(created);
                     state.next_id = state.next_id.max(id);
+                    // Full row for `list` serving (point reads): value,
+                    // version, and lease, which the live map does not keep.
+                    let row = MockRow {
+                        id,
+                        modified: created,
+                        deleted: deleted == 1,
+                        create: as_int(&params[4]).unwrap_or(created),
+                        prev: as_int(&params[5]).unwrap_or(0),
+                        lease: as_int(&params[6]).unwrap_or(0),
+                        version: as_int(&params[7]).unwrap_or(1),
+                        value: match params.get(8) {
+                            Some(SqlValue::Bytes(b)) => b.clone(),
+                            _ => Vec::new(),
+                        },
+                    };
+                    state.rows.insert(name.clone(), row);
                     if deleted == 1 {
                         state.live.remove(&name);
                     } else {
@@ -2431,6 +2726,11 @@ mod tests {
                             *live = None;
                         }
                     }
+                    for row in state.rows.values_mut() {
+                        if row.id == old_id {
+                            row.deleted = true;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -2439,9 +2739,29 @@ mod tests {
         async fn query_row(
             &self,
             _unit: Option<UnitToken>,
-            _sql: &str,
-            _params: Vec<SqlValue>,
+            sql: &str,
+            params: Vec<SqlValue>,
         ) -> Result<Option<Row>> {
+            // Lease reads served from the mock map; everything else keeps
+            // the old behavior (absent).
+            if sql == TestDialect::lease_max_id_sql() {
+                let max = self.leases.lock().await.keys().max().copied().unwrap_or(0);
+                return Ok(Some(Row {
+                    values: vec![SqlValue::Int(max)],
+                }));
+            }
+            if sql == TestDialect::lease_select_sql() {
+                let Some(SqlValue::Int(id)) = params.first() else {
+                    return Err(Error::Backend("bad lease select params".into()));
+                };
+                return Ok(self.leases.lock().await.get(id).map(|state| Row {
+                    values: vec![
+                        SqlValue::Int(state.granted_ttl),
+                        SqlValue::Int(state.expires_at_ms as i64),
+                        SqlValue::Bytes(encode_lease_keys(&state.keys)),
+                    ],
+                }));
+            }
             Ok(None)
         }
 
@@ -2486,9 +2806,24 @@ mod tests {
             _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
+            // Point `list` reads (default options) are served from the
+            // stored rows; everything else keeps the commit-state shape.
+            // Exact SQL match: any other option set falls through to the
+            // old behavior and fails loudly in row parsing, never silently.
+            let (rows_sql, count_sql) =
+                TestDialect::live_range_queries(None, &ListOptions::default());
             let mut out = Vec::with_capacity(statements.len());
             for (sql, params) in statements {
-                out.push(self.query_all(None, &sql, params).await?);
+                if Some(sql.as_str()) == rows_sql.as_deref() {
+                    out.push(self.serve_list_rows(&params).await);
+                } else if Some(sql.as_str()) == count_sql.as_deref() {
+                    let n = self.serve_list_rows(&params).await.len() as i64;
+                    out.push(vec![Row {
+                        values: vec![SqlValue::Int(n)],
+                    }]);
+                } else {
+                    out.push(self.query_all(None, &sql, params).await?);
+                }
             }
             Ok(out)
         }
