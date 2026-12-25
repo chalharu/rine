@@ -520,11 +520,12 @@ async fn sqlite_open_memory_uri_stays_single_connection() {
 /// same-name real file exists: SQLite decodes the URI before the write
 /// handle opens it, so classification must decode too. The decoy file
 /// holds `WRONG`; the memory database gets `RIGHT`, and the test asserts
-/// `RIGHT`. Fails before the decoding fix: on this toolchain the read
-/// handle lands on a different, empty database (`TableMissing`); on
-/// SQLite builds that open the literal name stripped of its query it
-/// would read the decoy's `WRONG` row instead — both are wrong-database
-/// landings closed by the same single-connection fix. Passes after.
+/// `RIGHT`. Fails before the decoding fix: the rewritten read URI (mode
+/// rewritten to `ro`) resolves to the decoy file and reads its `WRONG`
+/// row silently (confirmed by probing the read URI directly); end to end
+/// the failure surfaces at `initialize` on this toolchain because the
+/// write side is an empty memory database. Passes after (single
+/// connection, no read handle).
 #[tokio::test]
 async fn sqlite_encoded_memory_uri_reads_own_db() {
     let decoy = std::env::temp_dir().join(format!(
