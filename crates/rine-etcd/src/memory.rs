@@ -185,12 +185,11 @@ impl MemoryBackend {
             }
         };
         if matches!(range_end, None | Some([])) {
+            // Point reads always return the row, even for count_only: the
+            // caller records the point observation from it, then drops the
+            // rows (mirrors the SQL backends' point snapshot).
             let kv = values.get(prefix);
-            let out = if opts.count_only {
-                Vec::new()
-            } else {
-                kv.into_iter().map(project).collect()
-            };
+            let out: Vec<KeyValue> = kv.into_iter().map(project).collect();
             return Ok((rev, out, i64::from(kv.is_some())));
         }
         let mut rows = values.range::<[u8], _>(bounds);
@@ -691,7 +690,9 @@ mod coverage_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::FutureRev { .. }));
-        // Point and range count-only paths.
+        // Point count-only returns the row (the KV layer records the
+        // point observation from it, then drops the rows); range
+        // count-only returns none.
         let (rev, rows, count) = b
             .list(
                 b"a",
@@ -703,7 +704,7 @@ mod coverage_tests {
             )
             .await
             .unwrap();
-        assert!(rows.is_empty() && count == 1 && rev > 1);
+        assert!(rows.len() == 1 && count == 1 && rev > 1);
         let (_, rows, count) = b
             .list(
                 b"a",

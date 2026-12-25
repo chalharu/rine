@@ -485,7 +485,13 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             out.push(row_to_kv(r)?);
         }
         let count = out.len() as i64;
-        if opts.count_only {
+        // Point reads keep the row even for `count_only` (same contract as
+        // the live path): the caller records the point observation from it
+        // instead of absence, then drops the rows itself. Only range
+        // `count_only` skips the row payload here. (`Some([0])` is a
+        // `>= key` range, not a point — same split as `range_predicate`.)
+        let point = matches!(range_end, None | Some([]));
+        if opts.count_only && !point {
             return Ok((cur, Vec::new(), count));
         }
         if opts.limit > 0 && (out.len() as i64) > opts.limit {
