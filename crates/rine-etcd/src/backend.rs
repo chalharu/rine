@@ -174,6 +174,14 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Return keys in ascending key order and the full count before limiting.
+    ///
+    /// Projection contract: `keys_only` strips values, `count_only` drops
+    /// the response rows — except that a *point* read (`range_end` empty)
+    /// always returns its row even for `count_only`. The caller records the
+    /// point observation from that row (recording absence for an existing
+    /// key would conflict spuriously at commit) and drops the rows itself.
+    /// Range `count_only` returns no rows; the count still covers the full
+    /// range before limiting.
     async fn list(
         &self,
         prefix: &[u8],

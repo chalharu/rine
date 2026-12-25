@@ -128,6 +128,20 @@ enum PendingRpc {
     ),
 }
 
+impl PendingRpc {
+    /// True once the client went away: answering is impossible, so the job
+    /// must not be built or committed by a group that forms afterwards.
+    /// Jobs already past the drain (in-flight builds/commits) still run to
+    /// completion — only pre-drain cancellation is discarded.
+    fn responder_closed(&self) -> bool {
+        match self {
+            PendingRpc::Put(_, respond) => respond.is_closed(),
+            PendingRpc::Delete(_, respond) => respond.is_closed(),
+            PendingRpc::Txn(_, respond) => respond.is_closed(),
+        }
+    }
+}
+
 /// One built group member: everything the commit needs plus the staged
 /// response to retarget and the channel to answer.
 enum BuiltJob {
@@ -1004,6 +1018,13 @@ impl KvService {
     /// (to be completed later by an unrelated write under changed state)
     /// nor drops drained joiners with `Internal`. The lock still serializes
     /// groups exactly as before.
+    ///
+    /// The drain additionally discards jobs whose responder is already
+    /// closed: a request cancelled while queued (e.g. parked on the guard
+    /// behind a slow group) never builds or commits inside a group that
+    /// forms afterwards, so it cannot observe — and succeed on — state
+    /// changes that land after its cancellation. Cancellation past the
+    /// drain (in-flight build/commit) still runs to completion.
     async fn submit(&self, job: PendingRpc) {
         {
             let mut queue = self.pending.lock().await;
@@ -1024,9 +1045,16 @@ impl KvService {
             if !linger.is_zero() {
                 tokio::time::sleep(linger).await;
             }
-            let jobs: Vec<PendingRpc> = this.pending.lock().await.drain(..).collect();
+            let mut jobs: Vec<PendingRpc> = this.pending.lock().await.drain(..).collect();
             if jobs.is_empty() {
                 // Drained by a rival between the peek and the drain.
+                return;
+            }
+            jobs.retain(|job| !job.responder_closed());
+            if jobs.is_empty() {
+                // Every queued job was cancelled while waiting: nothing to
+                // build, and — critically — nothing left to succeed later
+                // on state this drain has not seen yet.
                 return;
             }
             tracing::debug!(size = jobs.len(), "building write group");
@@ -1130,6 +1158,11 @@ impl KvService {
     async fn prefetch(&self, jobs: &[PendingRpc]) -> HashMap<Bytes, Option<KeyValue>> {
         let mut keys = Vec::new();
         for job in jobs {
+            // Same early cutoff as the tree walk: a wide group must not
+            // collect-then-discard an unbounded key set before truncating.
+            if keys.len() >= Self::MAX_PREFETCH_KEYS {
+                break;
+            }
             match job {
                 PendingRpc::Put(req, _) => keys.push(Bytes::copy_from_slice(&req.key)),
                 PendingRpc::Delete(req, _) if req.range_end.is_empty() => {
@@ -1142,11 +1175,11 @@ impl KvService {
         self.prefetch_keys(&keys).await
     }
 
-    /// Point keys a transaction may read: point compares plus every point
-    /// put, single-key delete, and point get in both branches (nested
-    /// transactions included). Range operations are excluded: the point
-    /// cache cannot serve their limit/order handling.
-    /// Point keys one transaction's tree may read, entry at depth 0.
+    /// Point keys one transaction's tree may read (entry at depth 0; see
+    /// `txn_point_keys_at` for the bounded recursive walk): point compares
+    /// plus every point put, single-key delete, and point get in both
+    /// branches, nested transactions included. Range operations are
+    /// excluded: the point cache cannot serve their limit/order handling.
     fn txn_point_keys(req: &TxnRequest, out: &mut Vec<Bytes>) {
         Self::txn_point_keys_at(req, 0, out);
     }
@@ -2283,9 +2316,10 @@ mod eval_tests {
         assert!(matches!(err, Error::Conflict));
     }
 
-    /// A client timeout cancels only its own wait: the drained group keeps
-    /// running detached, so a joiner queued into the same group is still
-    /// answered instead of dropped with `Internal`.
+    /// Collected keys the backend cannot store never reach a backend read:
+    /// `prefetch_keys` filters them through `validate_key`, so the round
+    /// cannot fail on them; the build rejects them later with an explicit
+    /// error instead.
     #[tokio::test]
     async fn prefetch_keys_tolerates_collected_invalid_keys() {
         // Collection passes keys through raw; the permissive memory
@@ -2308,6 +2342,182 @@ mod eval_tests {
         assert!(
             out.get(&Bytes::from(vec![0xff, 0xfe])).unwrap().is_none(),
             "invalid key reads as a miss on a permissive backend"
+        );
+    }
+
+    /// Strict delegate for collection tests: permissive in-memory reads,
+    /// but SQL-like key rejection (non-UTF-8 or over 630 bytes — the same
+    /// two rules `check_sql_key` enforces, proved against the real thing
+    /// in the executor's `validate_key` test). Proves `prefetch_keys`
+    /// consults `validate_key`: without the retain the rejected keys would
+    /// each cost a backend read (three `list` calls here instead of one).
+    struct StrictBackend {
+        inner: MemoryBackend,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for StrictBackend {
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn commit(
+            &self,
+            reads: ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.inner.commit(reads, events).await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, revision: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(revision).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        fn validate_key(&self, key: &[u8]) -> crate::error::Result<()> {
+            std::str::from_utf8(key)
+                .map_err(|_| crate::error::Error::InvalidKey("key is not valid UTF-8".into()))
+                .and_then(|s| {
+                    if s.len() > 630 {
+                        Err(crate::error::Error::InvalidKey(format!(
+                            "key exceeds 630 bytes (got {})",
+                            s.len()
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
+    /// Collection-time filtering consults the backend's own `validate_key`:
+    /// rejected collected keys are retained out before any backend read
+    /// (exactly one `list` runs here, for the valid key), while a valid one
+    /// resolves. Removing the retain issues three reads instead of one, so
+    /// this fails before and passes after.
+    #[tokio::test]
+    async fn prefetch_keys_retains_sql_rejected_keys() {
+        let strict = Arc::new(StrictBackend {
+            inner: MemoryBackend::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let svc = KvService::new(
+            strict.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(crate::http::Metrics::new()),
+        );
+        seed(&svc, b"valid", b"v").await;
+        // The seed commit is not a `list`; reset the counter so the round
+        // below is measured exactly.
+        strict.lists.store(0, Ordering::SeqCst);
+        let bad_utf8 = Bytes::from(vec![0xff, 0xfe]);
+        let bad_long = Bytes::from(vec![b'k'; 631]);
+        let out = svc
+            .prefetch_keys(&[
+                Bytes::from_static(b"valid"),
+                bad_utf8.clone(),
+                bad_long.clone(),
+            ])
+            .await;
+        assert_eq!(
+            out.get(&Bytes::from_static(b"valid"))
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .key,
+            Bytes::from_static(b"valid")
+        );
+        assert!(
+            !out.contains_key(&bad_utf8),
+            "non-UTF-8 key reached a backend read"
+        );
+        assert!(
+            !out.contains_key(&bad_long),
+            "overlong key reached a backend read"
+        );
+        assert_eq!(
+            strict.lists.load(Ordering::SeqCst),
+            1,
+            "rejected keys must not reach backend reads"
+        );
+    }
+
+    /// Group collection stops at the cap instead of gathering every job's
+    /// keys and truncating: 600 puts pushed in reverse key order keep the
+    /// first-collected (largest) keys, which truncating the full set would
+    /// have dropped. Fails before the early cutoff; passes after.
+    #[tokio::test]
+    async fn group_prefetch_stops_collecting_at_cap() {
+        let svc = service().await;
+        let jobs: Vec<PendingRpc> = (0..600u32)
+            .map(|i| {
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let key = format!("k{:03}", 599 - i);
+                PendingRpc::Put(put_req(key.as_bytes(), b"v"), tx)
+            })
+            .collect();
+        let pre = svc.prefetch(&jobs).await;
+        assert_eq!(pre.len(), KvService::MAX_PREFETCH_KEYS);
+        assert!(
+            pre.contains_key(&Bytes::from_static(b"k599")),
+            "early cutoff lost the first-collected keys"
         );
     }
 
@@ -2507,10 +2717,15 @@ mod eval_tests {
     }
 
     /// A leader cancelled mid-linger neither strands its job nor leaves it
-    /// for a later write: the detached group drains and runs it promptly,
-    /// exactly once.
+    /// for a later write: the detached group drains promptly and discards
+    /// the closed job, exactly once — cancellation before the drain never
+    /// commits, so a timed-out CAS cannot succeed on later state. (An
+    /// earlier revision of this test pinned prompt execution instead;
+    /// the drain-discard rule for guard-wait cancellation supersedes it:
+    /// both outcomes were allowed ("execute or discard"), and only discard
+    /// keeps a cancelled job from observing post-cancel state.)
     #[tokio::test]
-    async fn cancelled_leader_during_linger_executes_promptly() {
+    async fn cancelled_leader_during_linger_discards_promptly() {
         use std::time::Duration;
         let gate = Arc::new(GateBackend {
             inner: MemoryBackend::new(),
@@ -2535,36 +2750,129 @@ mod eval_tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         leader.abort();
         drop(rx);
-        // No further submit happens from here: the detached group must
-        // still drain and run the job on its own.
+        // No further submit happens from here except `lb` below: the
+        // detached group must still drain on its own and discard the
+        // closed job instead of committing it.
         gate.released.store(true, Ordering::SeqCst);
         gate.release.notify_waiters();
-        let mut found = None;
-        for _ in 0..200 {
-            let (_, rows, _) = svc
-                .backend
-                .list(b"la", None, ListOptions::default())
-                .await
-                .unwrap();
-            if let Some(kv) = rows.into_iter().next() {
-                found = Some(kv);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let kv = found.expect("cancelled job executes without follow-up writes");
-        assert_eq!(kv.value, Bytes::from("v"));
         // A subsequent unrelated write executes alone: the cancelled job
-        // was consumed, not left pending to complete later.
+        // was discarded at the drain, not left pending to complete later.
+        // `lb` is served by the leader's own drain and is the only commit.
         let (tx, rx) = tokio::sync::oneshot::channel();
         svc.submit(PendingRpc::Put(put_req(b"lb", b"v"), tx)).await;
-        rx.await.unwrap().unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("unrelated write commits")
+            .expect("write channel open")
+            .unwrap();
+        assert_eq!(resp.header.unwrap().revision, 2);
         let (_, rows, _) = svc
             .backend
             .list(b"la", None, ListOptions::default())
             .await
             .unwrap();
-        assert_eq!(rows.into_iter().next().unwrap().version, 1);
+        assert!(
+            rows.is_empty(),
+            "cancelled job committed after its client went away"
+        );
+    }
+
+    /// A follower cancelled while waiting for the commit guard must never
+    /// succeed later inside an unrelated write's group: the next drain
+    /// discards jobs whose responder is already closed, so a compare that
+    /// the gated group flips true afterwards can never resurrect them.
+    ///
+    /// Shaped so the bug is deterministic: the state change is the gated
+    /// preceding group's own commit (a later submit would sweep the
+    /// stranded job into its group while the change is still uncommitted,
+    /// hiding the bug). Before the fix the unrelated write's group builds
+    /// the cancelled CAS against the flipped state and commits it.
+    #[tokio::test]
+    async fn cancelled_guard_waiter_never_succeeds_in_later_group() {
+        use crate::etcdserverpb::{
+            compare::{CompareResult, CompareTarget, TargetUnion},
+            request_op::Request,
+        };
+        use std::time::Duration;
+        let gate = Arc::new(GateBackend {
+            inner: MemoryBackend::new(),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(true),
+            release: tokio::sync::Notify::new(),
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut svc = service().await;
+        svc.backend = gate.clone();
+        seed(&svc, b"c", b"v1").await;
+        // Arm the gate only after seeding: every backend commit (including
+        // the seed) passes through it, so reset `entered` — it must signal
+        // the preceding group's commit, not the seed. Otherwise the
+        // follower could join the preceding group pre-drain (observing its
+        // staged write legitimately) instead of guard-waiting behind it.
+        gate.entered.store(false, Ordering::SeqCst);
+        gate.released.store(false, Ordering::SeqCst);
+        let svc = Arc::new(svc);
+        // Preceding group holds the guard inside its commit; its commit is
+        // the state change that flips the follower's compare true.
+        let (gtx, _grx) = tokio::sync::oneshot::channel();
+        let g = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Put(put_req(b"c", b"vS"), gtx)).await;
+            })
+        };
+        for _ in 0..100 {
+            if gate.entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gate.entered.load(Ordering::SeqCst));
+        // Follower CAS: true only once `c` reaches version 2 — false now.
+        // It queues behind the gated group, then its client times out.
+        let cas = TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Version as i32,
+                key: b"c".to_vec(),
+                target_union: Some(TargetUnion::Version(2)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"c", b"vF"))),
+            }],
+            ..Default::default()
+        };
+        let (ftx, frx) = tokio::sync::oneshot::channel();
+        let f = {
+            let svc = svc.clone();
+            tokio::spawn(async move {
+                svc.submit(PendingRpc::Txn(cas, ftx)).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        f.abort();
+        drop(frx);
+        // Gate release commits the state change; the unrelated write that
+        // follows must not carry the cancelled CAS to success.
+        gate.released.store(true, Ordering::SeqCst);
+        gate.release.notify_waiters();
+        let (wtx, wrx) = tokio::sync::oneshot::channel();
+        svc.submit(PendingRpc::Put(put_req(b"w", b"v"), wtx)).await;
+        tokio::time::timeout(Duration::from_secs(10), wrx)
+            .await
+            .expect("unrelated write commits")
+            .expect("write channel open")
+            .unwrap();
+        let (_, rows, _) = svc
+            .backend
+            .list(b"c", None, ListOptions::default())
+            .await
+            .unwrap();
+        let kv = rows.into_iter().next().unwrap();
+        assert_eq!(kv.value, Bytes::from("vS"));
+        assert_eq!(kv.version, 2, "cancelled CAS succeeded in a later group");
+        drop(g);
     }
 
     #[tokio::test]

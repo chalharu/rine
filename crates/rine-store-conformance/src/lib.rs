@@ -238,6 +238,24 @@ pub async fn point_count_only_reports_row<B: Backend>(b: &B, ns: &str) {
         ranges: Vec::new(),
     };
     b.commit(guard, vec![]).await.unwrap();
+    // A revision-pinned point read honors the same contract through the
+    // history path: the row comes back for recording instead of absence.
+    let cur = b.current_revision().await;
+    let (_, rows, count) = b
+        .list(
+            &k,
+            None,
+            ListOptions {
+                revision: cur,
+                count_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, k);
 }
 
 /// A batch violating the unique backstop fails atomically: conflict error,
