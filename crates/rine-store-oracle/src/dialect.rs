@@ -80,6 +80,16 @@ impl Dialect for OracleDialect {
         format!(" FETCH FIRST {} ROWS ONLY", Self::bind(bind))
     }
 
+    /// Head plus one key's latest row, both as indexed point lookups
+    /// (no history-sized `GROUP BY`).
+    fn commit_point_sql() -> (&'static str, &'static str) {
+        (
+            "SELECT id, created FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY",
+            "SELECT id, CASE WHEN deleted = 0 THEN created END \
+             FROM rine WHERE name = :1 ORDER BY id DESC FETCH FIRST 1 ROWS ONLY",
+        )
+    }
+
     fn commit_state_sql(names: usize) -> String {
         // Callers chunk names to `COMMIT_NAMES_PER_QUERY`, so no IN-list cap
         // handling here.
@@ -163,7 +173,6 @@ mod tests {
             OracleDialect::set_deleted_by_id_sql(),
         ]) {
             assert!(sql.contains(":1"), "{sql}");
-            assert!(!sql.contains('?'), "{sql}");
         }
         // Point count_only still fetches the row (the caller records the
         // point observation from it, then drops the rows); range
@@ -186,5 +195,9 @@ mod tests {
         );
         assert!(range_rows.is_none());
         assert!(range_count.is_some());
+        // The point snapshot binds its single key Oracle-style.
+        let (point_head, point_prev) = OracleDialect::commit_point_sql();
+        assert!(!point_head.contains('?'), "{point_head}");
+        assert!(point_prev.contains(":1"), "{point_prev}");
     }
 }

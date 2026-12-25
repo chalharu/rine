@@ -170,7 +170,7 @@ def num(s):
     return float(s)
 
 phases = ['Put', 'Txn', 'TxnWide', 'Overwrite1', 'Overwrite8', 'DeleteSeq',
-          'DeleteCAS', 'GrownOverwrite', 'GrownDelete',
+          'DeleteCAS', 'GrownOverwrite', 'GrownDelete', 'MirrorSweep',
           'CAS', 'CASParallel', 'Get', 'Range',
           'GetMixed', 'ListMixed', 'Watch', 'WatchFanout']
 variants = sorted({v for v, _ in vals}, key=lambda v: {'base': 0, 'head': 1, 'ref': 2}[v])

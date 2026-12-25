@@ -13,8 +13,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rine_etcd::{
     backend::{
-        BROADCAST_CAP, Backend, Event, KeyValue, LeaseId, LeaseState, ListOptions, ObservedRange,
-        ReadSet, Revision, StorageStats, in_range,
+        BROADCAST_CAP, Backend, DeleteOneResponse, Event, KeyValue, LeaseId, LeaseState,
+        ListOptions, ObservedRange, PutOneRequest, PutOneResponse, ReadSet, Revision, StorageStats,
+        in_range,
     },
     error::{Error, Result},
 };
@@ -271,6 +272,54 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
             }
         }
         self.exec.execute(None, stmt, vec![]).await.map(|_| ())
+    }
+
+    /// Single-key commit snapshot for the unary one-unit paths: current max
+    /// revision/id plus this key's latest physical id and live revision.
+    /// One `query_batch` (one snapshot) of two point lookups — never the
+    /// history-sized `GROUP BY` of [`read_commit_snapshot`](Self::read_commit_snapshot),
+    /// so the cost is independent of the key's history length. Shape and
+    /// defaults mirror the group snapshot: callers stage through
+    /// [`stage_events`] exactly like the group path.
+    async fn read_point_snapshot(
+        &self,
+        name: &str,
+        tok: UnitToken,
+    ) -> Result<(Revision, i64, HashMap<String, (i64, Option<Revision>)>)> {
+        let (head_sql, prev_sql) = D::commit_point_sql();
+        let mut results = self
+            .exec
+            .query_batch(
+                Some(tok),
+                vec![
+                    (head_sql.into(), vec![]),
+                    (prev_sql.into(), vec![SqlValue::Str(name.to_owned())]),
+                ],
+            )
+            .await?
+            .into_iter();
+        let head = results.next().and_then(|rows| rows.into_iter().next());
+        let (fresh, id) = match head {
+            Some(row) => (row.get_int(1)? + 1, row.get_int(0)?),
+            None => (2, 1),
+        };
+        let prev = results
+            .next()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|row| -> Result<(i64, Option<Revision>)> {
+                let live = if row.is_null(1) {
+                    None
+                } else {
+                    Some(row.get_int(1)?)
+                };
+                Ok((row.get_int(0)?, live))
+            })
+            .transpose()?;
+        let mut latest = HashMap::with_capacity(1);
+        if let Some((prev_id, live)) = prev {
+            latest.insert(name.to_owned(), (prev_id, live));
+        }
+        Ok((fresh, id, latest))
     }
 
     /// Pre-group commit snapshot: current max revision/id plus the live state
@@ -1304,6 +1353,153 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             .collect()
     }
 
+    /// Unconditional single-key put in one commit unit: predecessor fetch,
+    /// ignore-flag resolution, lease existence check, and the write share
+    /// the unit opened here, so this costs one unit instead of
+    /// fetch-then-commit. Runs detached (like [`commit`](Self::commit))
+    /// and never conflicts: a moved predecessor links onto the latest
+    /// state instead. Lease attach/detach ride separate units afterwards,
+    /// exactly like the guarded path's post-commit lease step; watchers
+    /// receive the committed event with its in-unit predecessor.
+    async fn put_one(&self, req: PutOneRequest) -> Result<PutOneResponse> {
+        check_sql_key(&req.key)?;
+        let PutOneRequest {
+            key,
+            value,
+            lease,
+            ignore_value,
+            ignore_lease,
+            want_prev_kv,
+        } = req;
+        let name = key_str(&key);
+        let post_key = key.clone();
+        let (fresh, event) = self
+            .lease_unit(|tok| async move {
+                let (_, rows, _) = self
+                    .list_inner(&key, None, &ListOptions::default(), Some(tok))
+                    .await?;
+                let prev = rows.into_iter().next();
+                let (value, lease) = match (ignore_value, ignore_lease) {
+                    (false, false) => (value, lease),
+                    _ => {
+                        let Some(p) = &prev else {
+                            return Err(Error::InvalidArgument(
+                                "etcdserver: ignore_value/ignore_lease on missing key".into(),
+                            ));
+                        };
+                        (
+                            if ignore_value { p.value.clone() } else { value },
+                            if ignore_lease { p.lease } else { lease },
+                        )
+                    }
+                };
+                if lease != 0 && self.lease_row(lease, Some(tok)).await?.is_none() {
+                    return Err(Error::LeaseNotFound(lease));
+                }
+                let (fresh, mut id, latest) = self.read_point_snapshot(&name, tok).await?;
+                let event = Event {
+                    revision: fresh,
+                    key: key.clone(),
+                    deleted: false,
+                    kv: Some(KeyValue {
+                        key: key.clone(),
+                        value,
+                        lease,
+                        mod_revision: fresh,
+                        create_revision: prev.as_ref().map_or(fresh, |kv| kv.create_revision),
+                        version: prev.as_ref().map_or(1, |kv| kv.version + 1),
+                    }),
+                    prev_kv: prev,
+                };
+                let mut statements = Vec::new();
+                stage_events::<D>(
+                    std::slice::from_ref(&event),
+                    &latest,
+                    &mut id,
+                    fresh,
+                    &mut statements,
+                );
+                self.exec.execute_batch(Some(tok), statements).await?;
+                Ok((fresh, event))
+            })
+            .await?;
+        let old_lease = event.prev_kv.as_ref().map_or(0, |kv| kv.lease);
+        let new_lease = event.kv.as_ref().map_or(0, |kv| kv.lease);
+        if old_lease != 0 {
+            self.lease_detach(old_lease, &post_key).await?;
+        }
+        if new_lease != 0 {
+            let _ = self.lease_attach(new_lease, post_key.to_vec()).await?;
+        }
+        self.stats.history.fetch_add(1, Ordering::Relaxed);
+        if event.prev_kv.is_none() {
+            self.stats.live.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = self.tx.send(vec![event.clone()]);
+        Ok(PutOneResponse {
+            revision: fresh,
+            prev_kv: want_prev_kv.then_some(event.prev_kv).flatten(),
+        })
+    }
+
+    /// Unconditional single-key delete in one commit unit, mirroring
+    /// [`put_one`](Self::put_one): predecessor fetch, tombstone write, and
+    /// lease detach share the unit. A missing key is a no-op reporting the
+    /// current revision (no tombstone is stored), exactly like the
+    /// fetch-then-commit flow.
+    async fn delete_one(&self, key: Bytes, want_prev_kv: bool) -> Result<DeleteOneResponse> {
+        check_sql_key(&key)?;
+        let name = key_str(&key);
+        let post_key = key.clone();
+        let out = self
+            .lease_unit(|tok| async move {
+                let (_, rows, _) = self
+                    .list_inner(&key, None, &ListOptions::default(), Some(tok))
+                    .await?;
+                let Some(prev) = rows.into_iter().next() else {
+                    return Ok(None);
+                };
+                let (fresh, mut id, latest) = self.read_point_snapshot(&name, tok).await?;
+                let event = Event {
+                    revision: fresh,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(prev),
+                };
+                let mut statements = Vec::new();
+                stage_events::<D>(
+                    std::slice::from_ref(&event),
+                    &latest,
+                    &mut id,
+                    fresh,
+                    &mut statements,
+                );
+                self.exec.execute_batch(Some(tok), statements).await?;
+                Ok(Some((fresh, event)))
+            })
+            .await?;
+        let Some((fresh, event)) = out else {
+            return Ok(DeleteOneResponse {
+                revision: self.current_revision().await,
+                deleted: false,
+                prev_kv: None,
+            });
+        };
+        let old_lease = event.prev_kv.as_ref().map_or(0, |kv| kv.lease);
+        if old_lease != 0 {
+            self.lease_detach(old_lease, &post_key).await?;
+        }
+        self.stats.history.fetch_add(1, Ordering::Relaxed);
+        self.stats.live.fetch_add(-1, Ordering::Relaxed);
+        let _ = self.tx.send(vec![event.clone()]);
+        Ok(DeleteOneResponse {
+            revision: fresh,
+            deleted: true,
+            prev_kv: want_prev_kv.then_some(event.prev_kv).flatten(),
+        })
+    }
+
     async fn list(
         &self,
         prefix: &[u8],
@@ -1631,6 +1827,9 @@ mod tests {
         }
         fn commit_state_sql(_names: usize) -> String {
             String::new()
+        }
+        fn commit_point_sql() -> (&'static str, &'static str) {
+            ("", "")
         }
         fn set_deleted_by_id_sql() -> &'static str {
             ""

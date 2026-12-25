@@ -366,6 +366,30 @@ func (f *perfFixture) grownDeletePhase() {
 	})
 }
 
+// Sequential overwrite sweep over a large existing key set (1 worker):
+// the mirror shape (`etcdctl make-mirror` re-run) the unary fast lane
+// serves without a fetch round trip per key.
+func (f *perfFixture) mirrorSweepPhase() {
+	f.t.Helper()
+	f.t.Run("MirrorSweep", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		const sweepkeys = 2000
+		keys := make([]string, sweepkeys)
+		for i := range keys {
+			keys[i] = f.p + "m/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p50, p95, p99, rate, err := measure(ctx, 1, keys, f.overwriteOp, f.budgets)
+		noError(t, err)
+		t.Logf("%d-key sequential overwrite sweep: %.1f ops/s, p50=%v p95=%v p99=%v",
+			sweepkeys, rate, p50, p95, p99)
+		perfResult(t, "MirrorSweep", float64(sweepkeys), rate, p50, p95, p99)
+	})
+}
+
 // One apiserver-style CAS: Get then conditional Put on ModRevision
 // (2 RPCs on a 2-byte value). Split out of casRun to keep that method's
 // nesting within the project's cognitive-complexity budget.
@@ -741,6 +765,7 @@ func TestPerformance(t *testing.T) {
 		f.deleteCASPhase()
 		f.grownOverwritePhase()
 		f.grownDeletePhase()
+		f.mirrorSweepPhase()
 		f.casRun("CAS", 1, 200)
 		f.casRun("CASParallel", 8, 200)
 		f.getPhase()
