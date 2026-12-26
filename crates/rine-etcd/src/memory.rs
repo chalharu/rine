@@ -435,6 +435,7 @@ impl Backend for MemoryBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::PutOneRequest;
 
     /// Test-only single-key writes over `commit`.
     pub(super) async fn put(b: &MemoryBackend, key: &[u8], value: &[u8]) -> Revision {
@@ -533,6 +534,61 @@ mod tests {
             .await
             .unwrap();
         (cur, rows.into_iter().next())
+    }
+
+    /// The default `put_one`/`delete_one` (fetch-then-commit) on the
+    /// in-memory backend: the same contract the SQL overrides fold into
+    /// one commit unit.
+    #[tokio::test]
+    async fn unary_one() {
+        let b = MemoryBackend::new();
+        let r1 = b
+            .put_one(PutOneRequest {
+                key: Bytes::from("u"),
+                value: Bytes::from("v1"),
+                lease: 0,
+                ignore_value: false,
+                ignore_lease: false,
+                want_prev_kv: true,
+            })
+            .await
+            .unwrap();
+        assert!(r1.prev_kv.is_none());
+        let r2 = b
+            .put_one(PutOneRequest {
+                key: Bytes::from("u"),
+                value: Bytes::from("v2"),
+                lease: 0,
+                ignore_value: true,
+                ignore_lease: false,
+                want_prev_kv: true,
+            })
+            .await
+            .unwrap();
+        // `ignore_value` keeps the predecessor's value.
+        assert_eq!(r2.prev_kv.unwrap().value, Bytes::from("v1"));
+        let (_, kv) = get(&b, b"u", 0).await;
+        assert_eq!(kv.unwrap().value, Bytes::from("v1"));
+        assert!(r2.revision > r1.revision);
+        // Ignore flags on a missing key are invalid.
+        let err = b
+            .put_one(PutOneRequest {
+                key: Bytes::from("absent"),
+                value: Bytes::from("v"),
+                lease: 0,
+                ignore_value: true,
+                ignore_lease: false,
+                want_prev_kv: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        let d1 = b.delete_one(Bytes::from("u"), true).await.unwrap();
+        assert!(d1.deleted);
+        assert!(d1.prev_kv.is_some());
+        let d2 = b.delete_one(Bytes::from("u"), false).await.unwrap();
+        assert!(!d2.deleted);
+        assert!(d2.prev_kv.is_none());
     }
 
     #[tokio::test]

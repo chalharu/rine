@@ -10,6 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -17,8 +18,8 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 
 use crate::{
     backend::{
-        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, ReadSet,
-        Revision, header, in_range,
+        Backend, CommitLock, Event, KeyValue, LeaseId, ListOptions, ObservedRange, PutOneRequest,
+        ReadSet, Revision, header, in_range,
     },
     error::{Error, status_err},
     etcdserverpb::{
@@ -277,16 +278,40 @@ impl KvService {
 
     /// Lease attach/detach for committed events. Runs after the commit
     /// resolves, both on the solo path and once per request in a group.
+    /// A vanished `new` lease surfaces as `LeaseNotFound` — the same answer
+    /// the unary fast lane (`put_one`) gives — instead of silently keeping
+    /// a key bound to a dead lease. The write itself stays committed either
+    /// way; only the RPC response changes. This also affects plain Txn
+    /// traffic by construction: every grouped write funnels through here.
     async fn apply_lease_vec(&self, changes: Vec<(Bytes, LeaseId, LeaseId)>) -> Result<(), Error> {
+        let mut first: Option<Error> = None;
         for (key, old, new) in changes {
+            // Every change runs even when an earlier one failed: the kv
+            // rows are already committed, so stopping early would leave a
+            // later key bound with no expiry-deletion entry — a silent
+            // leak. Only the first error surfaces; the write stays
+            // committed either way.
             if old != 0 {
-                self.backend.lease_detach(old, &key).await?;
+                let err = self.backend.lease_detach(old, &key).await.err();
+                if first.is_none() {
+                    first = err;
+                }
             }
             if new != 0 {
-                self.backend.lease_attach(new, key.to_vec()).await?;
+                let err = match self.backend.lease_attach(new, key.to_vec()).await {
+                    Ok(true) => None,
+                    Ok(false) => Some(Error::LeaseNotFound(new)),
+                    Err(e) => Some(e),
+                };
+                if first.is_none() {
+                    first = err;
+                }
             }
         }
-        Ok(())
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Rewrite staged (`base + 1`) header revisions with the assigned one.
@@ -1286,21 +1311,122 @@ impl KvService {
         out
     }
 
-    /// Build the drained group sequentially, commit it in one backend unit,
-    /// and finish each request. Holds the commit lock throughout, so the
-    /// group is equivalent to the same RPCs run one after another.
+    /// Drain the group: a solo unary Put / single-key DeleteRange commits
+    /// through the backend's one-unit fast lane ([`Backend::put_one`] /
+    /// [`delete_one`](Backend::delete_one)) — but only while recent groups
+    /// show no contention at all (the same signal that disables the grouping
+    /// linger) and the backend's own solo path does not already beat the
+    /// fast lane (Oracle keeps its one-round-trip `COMMIT_PUT`/`COMMIT_DEL`
+    /// route). Under contention every request batches as before, so joining
+    /// a group is never traded for a solo fast write; a sequential writer
+    /// skips the fetch it could never batch anyway. Holds the commit lock
+    /// throughout, so the group is equivalent to the same RPCs run one
+    /// after another.
     ///
-    /// After building everything queued, re-drains: requests that arrived
-    /// while builds ran join the same group instead of starting their own
-    /// unit. An idle write still commits alone with no added wait.
+    /// After each solo fast write, re-drains: requests that arrived while
+    /// it ran join the next round instead of starting their own unit — the
+    /// same coalescing the build path provides, without the extra fetch.
+    /// An idle write still commits alone with no added wait.
     async fn run_group(&self, jobs: Vec<PendingRpc>, _guard: OwnedMutexGuard<()>) {
-        let built = self.build_group_jobs(jobs).await;
-        if built.is_empty() {
+        let mut queued: VecDeque<PendingRpc> = jobs.into();
+        loop {
+            if queued.len() == 1
+                && self.solo_streak.load(Ordering::Relaxed) >= Self::SOLO_STREAK_DISABLE
+                && self.backend.supports_fast_one()
+                && Self::fast_one_eligible(&queued[0])
+            {
+                let job = queued.pop_front().expect("length checked above");
+                self.finish_fast_one(job).await;
+                let more: Vec<PendingRpc> = self.pending.lock().await.drain(..).collect();
+                if more.is_empty() {
+                    return;
+                }
+                queued = more.into();
+                continue;
+            }
+            let built = self.build_group_jobs(queued.into_iter().collect()).await;
+            if built.is_empty() {
+                return;
+            }
+            self.track_contention(built.len());
+            let (results, leases, elapsed) = self.commit_built(built).await;
+            self.finish_built(results, leases, elapsed).await;
             return;
         }
-        self.track_contention(built.len());
-        let (results, leases, elapsed) = self.commit_built(built).await;
-        self.finish_built(results, leases, elapsed).await;
+    }
+
+    /// Whether a queued RPC can take the solo fast lane: unary Put and
+    /// single-key DeleteRange with non-empty keys. Empty keys stay on the
+    /// normal path so the missing-key `InvalidArgument` surfaces exactly as
+    /// before; Txn and range deletes keep the build-then-commit path
+    /// (compare/branch semantics, multi-key atomicity, range overlay). Txn
+    /// never takes the fast lane, so the apiserver path is untouched.
+    fn fast_one_eligible(job: &PendingRpc) -> bool {
+        match job {
+            PendingRpc::Put(req, _) => !req.key.is_empty(),
+            PendingRpc::Delete(req, _) => !req.key.is_empty() && req.range_end.is_empty(),
+            PendingRpc::Txn(..) => false,
+        }
+    }
+
+    /// Commit one fast-lane request and answer it: the backend folds
+    /// predecessor fetch and write into one unit, so this skips the build
+    /// plus group commit entirely. Accounting mirrors
+    /// [`finish_built`](Self::finish_built) for a solo request: latency
+    /// feeds the adaptive linger, the solo streak, and the commit metrics.
+    /// A hard failure answers only this request; joiners were already
+    /// re-drained by the caller.
+    async fn finish_fast_one(&self, job: PendingRpc) {
+        let start = Instant::now();
+        match job {
+            PendingRpc::Put(req, respond) => {
+                let result = self
+                    .backend
+                    .put_one(PutOneRequest {
+                        key: Bytes::copy_from_slice(&req.key),
+                        value: Bytes::copy_from_slice(&req.value),
+                        lease: req.lease,
+                        ignore_value: req.ignore_value,
+                        ignore_lease: req.ignore_lease,
+                        want_prev_kv: req.prev_kv,
+                    })
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(PutResponse {
+                        header: Some(header(out.revision)),
+                        prev_kv: out.prev_kv.map(to_proto_kv),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Delete(req, respond) => {
+                let result = self
+                    .backend
+                    .delete_one(Bytes::copy_from_slice(&req.key), req.prev_kv)
+                    .await;
+                let elapsed = start.elapsed();
+                self.record_commit_latency(elapsed);
+                self.metrics.observe_commit(elapsed);
+                self.track_contention(1);
+                let status = match result {
+                    Ok(out) => Ok(DeleteRangeResponse {
+                        header: Some(header(out.revision)),
+                        deleted: i64::from(out.deleted),
+                        prev_kvs: out.prev_kv.map(to_proto_kv).into_iter().collect(),
+                    }),
+                    Err(e) => Err(status_err(e)),
+                };
+                let _ = respond.send(status);
+            }
+            PendingRpc::Txn(..) => {
+                unreachable!("Txn never takes the fast lane (see fast_one_eligible)")
+            }
+        }
     }
 
     /// Phase 1: build each request against the backend plus earlier staged
@@ -2305,6 +2431,216 @@ mod eval_tests {
         }
     }
 
+    /// Lease-failing backend wrapper: delegates everything to the memory
+    /// backend except `lease_attach`/`lease_detach`, which fail while the
+    /// flag is set. Models a lease-table outage after the write committed.
+    struct FailLeaseBackend {
+        inner: MemoryBackend,
+        fail: std::sync::atomic::AtomicBool,
+        /// When set, `lease_attach` reports the lease as vanished
+        /// (`Ok(false)`) instead of failing: the grant exists at check time
+        /// but is gone by the post-commit attach.
+        vanish: std::sync::atomic::AtomicBool,
+        /// Per-lease variant of `vanish`: only these ids report vanished,
+        /// so a test can fail one change in a multi-lease batch while the
+        /// rest attach normally.
+        vanish_ids: std::sync::Mutex<Vec<LeaseId>>,
+    }
+    #[async_trait::async_trait]
+    impl Backend for FailLeaseBackend {
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::error::Error::Backend(
+                    "injected lease failure".into(),
+                ));
+            }
+            if self.vanish.load(Ordering::SeqCst) || self.vanish_ids.lock().unwrap().contains(&id) {
+                return Ok(false);
+            }
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(crate::error::Error::Backend(
+                    "injected lease failure".into(),
+                ));
+            }
+            self.inner.lease_detach(id, key).await
+        }
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn commit(
+            &self,
+            reads: crate::backend::ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.inner.commit(reads, events).await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
+    /// Counting backend wrapper for fast-lane routing tests: records
+    /// `put_one`/`delete_one`/`commit` calls so tests prove which path a
+    /// write took, and gates the fast lane via `supports_fast_one`. Sits
+    /// above [`FailLeaseBackend`] so lease outages hit both paths.
+    struct SpyBackend {
+        inner: FailLeaseBackend,
+        fast_one: std::sync::atomic::AtomicBool,
+        put_ones: std::sync::atomic::AtomicUsize,
+        delete_ones: std::sync::atomic::AtomicUsize,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Backend for SpyBackend {
+        fn supports_fast_one(&self) -> bool {
+            self.fast_one.load(Ordering::SeqCst)
+        }
+        async fn put_one(
+            &self,
+            req: crate::backend::PutOneRequest,
+        ) -> crate::error::Result<crate::backend::PutOneResponse> {
+            self.put_ones.fetch_add(1, Ordering::SeqCst);
+            self.inner.put_one(req).await
+        }
+        async fn delete_one(
+            &self,
+            key: Bytes,
+            want_prev_kv: bool,
+        ) -> crate::error::Result<crate::backend::DeleteOneResponse> {
+            self.delete_ones.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete_one(key, want_prev_kv).await
+        }
+        async fn commit(
+            &self,
+            reads: crate::backend::ReadSet,
+            events: Vec<Event>,
+        ) -> crate::error::Result<Revision> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            self.inner.commit(reads, events).await
+        }
+        async fn lease_attach(&self, id: LeaseId, key: Vec<u8>) -> crate::error::Result<bool> {
+            self.inner.lease_attach(id, key).await
+        }
+        async fn lease_detach(&self, id: LeaseId, key: &[u8]) -> crate::error::Result<()> {
+            self.inner.lease_detach(id, key).await
+        }
+        async fn current_revision(&self) -> Revision {
+            self.inner.current_revision().await
+        }
+        async fn initialize(&self) -> crate::error::Result<()> {
+            self.inner.initialize().await
+        }
+        async fn list(
+            &self,
+            prefix: &[u8],
+            range_end: Option<&[u8]>,
+            opts: ListOptions,
+        ) -> crate::error::Result<(Revision, Vec<KeyValue>, i64)> {
+            self.inner.list(prefix, range_end, opts).await
+        }
+        async fn compact(&self, rev: Revision) -> crate::error::Result<Revision> {
+            self.inner.compact(rev).await
+        }
+        async fn db_size(&self) -> i64 {
+            self.inner.db_size().await
+        }
+        async fn events(&self, from: Revision, to: Revision) -> crate::error::Result<Vec<Event>> {
+            self.inner.events(from, to).await
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<Event>> {
+            self.inner.subscribe()
+        }
+        async fn lease_grant(
+            &self,
+            ttl: i64,
+            requested: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<LeaseId> {
+            self.inner.lease_grant(ttl, requested, now_ms).await
+        }
+        async fn lease_lookup(
+            &self,
+            id: LeaseId,
+        ) -> crate::error::Result<Option<crate::backend::LeaseState>> {
+            self.inner.lease_lookup(id).await
+        }
+        async fn lease_keepalive(
+            &self,
+            id: LeaseId,
+            now_ms: u64,
+        ) -> crate::error::Result<Option<i64>> {
+            self.inner.lease_keepalive(id, now_ms).await
+        }
+        async fn lease_take_expired(
+            &self,
+            now_ms: u64,
+        ) -> crate::error::Result<Vec<(LeaseId, Vec<Vec<u8>>)>> {
+            self.inner.lease_take_expired(now_ms).await
+        }
+        async fn lease_revoke(&self, id: LeaseId) -> crate::error::Result<Vec<Vec<u8>>> {
+            self.inner.lease_revoke(id).await
+        }
+        async fn lease_ids(&self) -> crate::error::Result<Vec<LeaseId>> {
+            self.inner.lease_ids().await
+        }
+    }
+
     /// A stale prefetch is only a hint: the build records the stale
     /// observation, and the commit revalidates it into a conflict instead
     /// of committing over the rival write.
@@ -2332,6 +2668,117 @@ mod eval_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict));
+    }
+
+    /// Only solo unary puts and single-key deletes with keys take the
+    /// fast lane; empty keys, range deletes, and transactions stay on the
+    /// build-then-commit path, so the apiserver (Txn) path is untouched.
+    #[test]
+    fn fast_lane_eligibility() {
+        fn put_rpc(key: &[u8]) -> PendingRpc {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            PendingRpc::Put(put_req(key, b"v"), tx)
+        }
+        fn del_rpc(key: &[u8], end: &[u8]) -> PendingRpc {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            PendingRpc::Delete(
+                DeleteRangeRequest {
+                    key: key.to_vec(),
+                    range_end: end.to_vec(),
+                    ..Default::default()
+                },
+                tx,
+            )
+        }
+        fn txn_rpc() -> PendingRpc {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            PendingRpc::Txn(TxnRequest::default(), tx)
+        }
+        assert!(KvService::fast_one_eligible(&put_rpc(b"k")));
+        assert!(!KvService::fast_one_eligible(&put_rpc(b"")));
+        assert!(KvService::fast_one_eligible(&del_rpc(b"k", b"")));
+        assert!(!KvService::fast_one_eligible(&del_rpc(b"", b"")));
+        assert!(!KvService::fast_one_eligible(&del_rpc(b"k", b"z")));
+        assert!(!KvService::fast_one_eligible(&txn_rpc()));
+    }
+
+    /// A solo unary put/delete with a quiet streak commits through the
+    /// fast lane (fetch skipped, predecessor honored); empty keys and
+    /// transactions stay on the existing path with identical outcomes.
+    #[tokio::test]
+    async fn fast_lane_serves_solo_unary_writes() {
+        use crate::etcdserverpb::{
+            compare::{CompareResult, CompareTarget, TargetUnion},
+            request_op::Request,
+        };
+        let svc = service().await;
+        // Quiet streak: the fast lane is armed from the first write.
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        async fn run_put(svc: &KvService, req: PutRequest) -> PutResponse {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let guard = svc.writes.clone().lock_owned().await;
+            svc.run_group(vec![PendingRpc::Put(req, tx)], guard).await;
+            rx.await.unwrap().unwrap()
+        }
+        async fn run_del(svc: &KvService, req: DeleteRangeRequest) -> DeleteRangeResponse {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let guard = svc.writes.clone().lock_owned().await;
+            svc.run_group(vec![PendingRpc::Delete(req, tx)], guard)
+                .await;
+            rx.await.unwrap().unwrap()
+        }
+        // Overwrite chain answers with predecessors when asked.
+        run_put(&svc, put_req(b"u", b"v0")).await;
+        let mut req = put_req(b"u", b"v1");
+        req.prev_kv = true;
+        let resp = run_put(&svc, req).await;
+        assert_eq!(resp.prev_kv.unwrap().value, b"v0");
+        assert_eq!(resp.header.unwrap().revision, 3);
+        // Single-key delete, then its absent-key no-op.
+        let del = |prev_kv: bool| DeleteRangeRequest {
+            key: b"u".to_vec(),
+            prev_kv,
+            ..Default::default()
+        };
+        let resp = run_del(&svc, del(true)).await;
+        assert_eq!(resp.deleted, 1);
+        assert_eq!(resp.prev_kvs[0].value, b"v1");
+        let resp = run_del(&svc, del(false)).await;
+        assert_eq!(resp.deleted, 0);
+        assert!(resp.prev_kvs.is_empty());
+        // A solo transaction never takes the fast lane: compare semantics
+        // still decide the branch, committed through the group path.
+        let txn = TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Version as i32,
+                key: b"t".to_vec(),
+                target_union: Some(TargetUnion::Version(0)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"t", b"v"))),
+            }],
+            ..Default::default()
+        };
+        let (probe_tx, _probe_rx) = tokio::sync::oneshot::channel();
+        assert!(!KvService::fast_one_eligible(&PendingRpc::Txn(
+            txn.clone(),
+            probe_tx
+        )));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Txn(txn, tx)], guard).await;
+        let resp = rx.await.unwrap().unwrap();
+        assert!(resp.succeeded);
+        assert_eq!(resp.header.unwrap().revision, 5);
+        // Empty keys stay on the existing path with the same error.
+        let err = svc
+            .put(tonic::Request::new(put_req(b"", b"v")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     /// Collected keys the backend cannot store never reach a backend read:
@@ -2597,6 +3044,293 @@ mod eval_tests {
             backend.lists.load(Ordering::SeqCst),
             3,
             "group round + solo round + build read, then the error surfaces"
+        );
+    }
+
+    /// Solo-write routing helpers: run one unary Put/Delete through a full
+    /// group drain and report the RPC outcome.
+    async fn run_put(
+        svc: &KvService,
+        req: crate::etcdserverpb::PutRequest,
+    ) -> Result<crate::etcdserverpb::PutResponse, tonic::Status> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Put(req, tx)], guard).await;
+        rx.await.unwrap()
+    }
+    async fn run_delete(
+        svc: &KvService,
+        req: crate::etcdserverpb::DeleteRangeRequest,
+    ) -> Result<crate::etcdserverpb::DeleteRangeResponse, tonic::Status> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Delete(req, tx)], guard)
+            .await;
+        rx.await.unwrap()
+    }
+    async fn spy_service() -> (KvService, std::sync::Arc<SpyBackend>) {
+        let mut svc = service().await;
+        let spy = std::sync::Arc::new(SpyBackend {
+            inner: FailLeaseBackend {
+                inner: MemoryBackend::new(),
+                fail: std::sync::atomic::AtomicBool::new(false),
+                vanish: std::sync::atomic::AtomicBool::new(false),
+                vanish_ids: std::sync::Mutex::new(Vec::new()),
+            },
+            fast_one: std::sync::atomic::AtomicBool::new(true),
+            put_ones: std::sync::atomic::AtomicUsize::new(0),
+            delete_ones: std::sync::atomic::AtomicUsize::new(0),
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        });
+        svc.backend = spy.clone();
+        (svc, spy)
+    }
+
+    /// The fast lane serves an armed solo put: exactly one `put_one`
+    /// backend call, no group commit.
+    #[tokio::test]
+    async fn fast_lane_serves_armed_solo_put() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_put(&svc, put_req(b"f1", b"v")).await.unwrap();
+        assert_eq!(resp.header.unwrap().revision, 2);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Same for a single-key delete.
+    #[tokio::test]
+    async fn fast_lane_serves_armed_solo_delete() {
+        use crate::etcdserverpb::DeleteRangeRequest;
+        let (svc, spy) = spy_service().await;
+        run_put(&svc, put_req(b"f2", b"v")).await.unwrap();
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_delete(
+            &svc,
+            DeleteRangeRequest {
+                key: b"f2".to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.deleted > 0);
+        assert_eq!(spy.delete_ones.load(Ordering::SeqCst), 1);
+    }
+
+    /// Below the streak threshold the same write takes the group path:
+    /// a real commit, no `put_one`.
+    #[tokio::test]
+    async fn cold_streak_falls_back_to_group_path() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak.store(0, Ordering::SeqCst);
+        run_put(&svc, put_req(b"c1", b"v")).await.unwrap();
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A backend that cannot beat its own solo path keeps the existing
+    /// route even with an armed streak: Oracle's one-round-trip solo
+    /// commits must never be displaced by the multi-step override.
+    #[tokio::test]
+    async fn fast_lane_respects_backend_gate() {
+        let (svc, spy) = spy_service().await;
+        spy.fast_one.store(false, Ordering::SeqCst);
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let resp = run_put(&svc, put_req(b"g1", b"v")).await.unwrap();
+        assert_eq!(resp.header.unwrap().revision, 2);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A fast-lane error still feeds the adaptive linger and the streak,
+    /// exactly like a group batch that records latency and contention
+    /// regardless of per-request outcomes.
+    #[tokio::test]
+    async fn fast_lane_error_advances_streak_and_ema() {
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut req = put_req(b"missing", b"v");
+        req.ignore_value = true;
+        let err = run_put(&svc, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            svc.solo_streak.load(Ordering::SeqCst),
+            KvService::SOLO_STREAK_DISABLE + 1
+        );
+        assert!(svc.commit_ema_us.load(Ordering::SeqCst) > 0);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
+    }
+
+    /// Transaction traffic never takes the fast lane, even solo and armed:
+    /// the apiserver (Txn-centered) path keeps its build plus group commit
+    /// exactly as before.
+    #[tokio::test]
+    async fn txn_never_takes_fast_lane() {
+        use crate::etcdserverpb::{RequestOp, TxnRequest, request_op::Request};
+        let (svc, spy) = spy_service().await;
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let req = TxnRequest {
+            success: vec![RequestOp {
+                request: Some(Request::RequestPut(put_req(b"t1", b"v"))),
+            }],
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Txn(req, tx)], guard).await;
+        let resp = rx.await.unwrap().unwrap();
+        assert_eq!(resp.responses.len(), 1);
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.delete_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A post-commit lease outage answers the same on both paths: the
+    /// write stays published, the client sees `Internal` either way.
+    #[tokio::test]
+    async fn fast_lane_lease_failure_matches_existing_path() {
+        let (svc, spy) = spy_service().await;
+        let lease = svc.backend.lease_grant(60, 0, 60_000).await.unwrap();
+        spy.inner.fail.store(true, Ordering::SeqCst);
+        let mut sub = svc.backend.subscribe();
+        // Existing path: group commit, then the KV layer's post-commit
+        // lease step fails.
+        let mut req = put_req(b"lease-group", b"v");
+        req.lease = lease;
+        let group_err = run_put(&svc, req).await.unwrap_err();
+        let group_events = sub.try_recv().expect("group write publishes");
+        assert!(
+            group_events
+                .iter()
+                .any(|e| e.key == Bytes::from_static(b"lease-group"))
+        );
+        // Fast lane: same shape, one unit instead of fetch-then-commit.
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut sub = svc.backend.subscribe();
+        let mut req = put_req(b"lease-fast", b"v");
+        req.lease = lease;
+        let fast_err = run_put(&svc, req).await.unwrap_err();
+        let fast_events = sub.try_recv().expect("fast write publishes");
+        assert!(
+            fast_events
+                .iter()
+                .any(|e| e.key == Bytes::from_static(b"lease-fast"))
+        );
+        assert_eq!(group_err.code(), fast_err.code());
+        assert_eq!(group_err.code(), tonic::Code::Internal);
+        assert_eq!(svc.backend.current_revision().await, 3);
+    }
+
+    /// A lease that vanishes between the existence check and the
+    /// post-commit attach answers identically on both unary routes:
+    /// `FailedPrecondition` (`LeaseNotFound`), with the write committed
+    /// either way. Before the `apply_lease_vec` fix the grouped route
+    /// answered success while the fast lane errored, so the same RPC
+    /// changed meaning at streak 4.
+    #[tokio::test]
+    async fn vanished_lease_answers_identically_on_both_unary_paths() {
+        let (svc, spy) = spy_service().await;
+        let lease = svc.backend.lease_grant(60, 0, 60_000).await.unwrap();
+        spy.inner.vanish.store(true, Ordering::SeqCst);
+        // Grouped route: build, commit, then the KV layer's post-commit
+        // lease step meets the vanished lease.
+        let mut req = put_req(b"lease-group", b"v");
+        req.lease = lease;
+        let group = run_put(&svc, req).await;
+        // Prove the first leg actually took the grouped route (a cold
+        // streak never reaches `put_one`): without this, both legs could
+        // pass through the same route and the parity would prove nothing.
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.commits.load(Ordering::SeqCst), 1);
+        // Fast lane: the streak gate routes the same RPC to `put_one`.
+        svc.solo_streak
+            .store(KvService::SOLO_STREAK_DISABLE, Ordering::SeqCst);
+        let mut req = put_req(b"lease-fast", b"v");
+        req.lease = lease;
+        let fast = run_put(&svc, req).await;
+        assert_eq!(spy.put_ones.load(Ordering::SeqCst), 1);
+        assert!(
+            group.is_err() && fast.is_err(),
+            "both routes must error on a vanished lease (group ok: {}, fast ok: {})",
+            group.is_ok(),
+            fast.is_ok()
+        );
+        let (group_err, fast_err) = (group.unwrap_err(), fast.unwrap_err());
+        assert_eq!(group_err.code(), fast_err.code());
+        assert_eq!(group_err.code(), tonic::Code::FailedPrecondition);
+        assert!(group_err.message().contains("lease not found"));
+        assert!(fast_err.message().contains("lease not found"));
+        // Both writes stayed committed: only the response changed.
+        let (_, rows, _) = svc
+            .backend
+            .list(b"lease-group", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (_, rows, _) = svc
+            .backend
+            .list(b"lease-fast", None, ListOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// Every lease change runs even when an earlier one fails: the kv rows
+    /// are already committed, so stopping at the first vanished lease
+    /// would leave the later key attached with no expiry-deletion entry —
+    /// a silent leak. The first error still surfaces and the write stays
+    /// committed. Fails before the fix (the second attach never runs, so
+    /// the live lease holds no keys); passes after.
+    #[tokio::test]
+    async fn apply_lease_vec_processes_all_changes_after_first_failure() {
+        use crate::etcdserverpb::request_op::Request;
+        // The build-time lease check passes (both grants exist); only the
+        // post-commit attach of `bad` reports vanished, so the group
+        // commits and the fix is what carries the second attach through.
+        let (svc, spy) = spy_service().await;
+        let bad = svc.backend.lease_grant(60, 0, 0).await.unwrap();
+        let good = svc.backend.lease_grant(60, 0, 0).await.unwrap();
+        spy.inner.vanish_ids.lock().unwrap().push(bad);
+        let put = |key: &'static [u8], lease: LeaseId| RequestOp {
+            request: Some(Request::RequestPut({
+                let mut r = put_req(key, b"v");
+                r.lease = lease;
+                r
+            })),
+        };
+        let txn = TxnRequest {
+            compare: vec![],
+            success: vec![put(b"lk1", bad), put(b"lk2", good)],
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = svc.writes.clone().lock_owned().await;
+        svc.run_group(vec![PendingRpc::Txn(txn, tx)], guard).await;
+        let res = rx.await.unwrap();
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        // The second attach ran despite the first failure: lk2 is
+        // registered on the live lease, so it expires with it.
+        let state = svc
+            .backend
+            .lease_lookup(good)
+            .await
+            .unwrap()
+            .expect("live lease present");
+        assert!(state.keys.iter().any(|k| k == b"lk2"));
+        let expired = svc.backend.lease_take_expired(u64::MAX).await.unwrap();
+        assert!(
+            expired
+                .iter()
+                .any(|(id, keys)| *id == good && keys.iter().any(|k| k == b"lk2")),
+            "lk2 must be expiry-deleted with its lease"
         );
     }
 

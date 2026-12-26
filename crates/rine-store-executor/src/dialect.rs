@@ -141,6 +141,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// latest physical id for that key, and its live revision (or NULL).
     fn commit_state_sql(names: usize) -> String;
 
+    /// Head `(id, created)` plus one key's `(latest id, live created)`,
+    /// both as point lookups (index order, one row each). The unary
+    /// one-unit paths' snapshot: unlike [`commit_state_sql`](Self::commit_state_sql)
+    /// there is no history-sized `GROUP BY`, so the cost never grows with
+    /// the key's history length.
+    fn commit_point_sql() -> (&'static str, &'static str);
+
     /// Delete marks the live row deleted and appends a tombstone revision.
     fn set_deleted_by_id_sql() -> &'static str;
 

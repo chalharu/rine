@@ -67,6 +67,16 @@ impl Dialect for SqliteDialect {
     /// Commit lookup in one statement, mirroring the Oracle fast path:
     /// current revision, highest physical id, then one row per matched key
     /// (latest physical id plus its live revision, NULL when deleted/absent).
+    /// Head plus one key's latest row, both as indexed point lookups
+    /// (no history-sized `GROUP BY`).
+    fn commit_point_sql() -> (&'static str, &'static str) {
+        (
+            "SELECT id, created FROM rine ORDER BY id DESC LIMIT 1",
+            "SELECT id, CASE WHEN deleted = 0 THEN created END \
+             FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+        )
+    }
+
     fn commit_state_sql(names: usize) -> String {
         let meta = "(SELECT created, id FROM rine ORDER BY id DESC LIMIT 1)";
         let header = "MAX(COALESCE(m.created, 1), 1), MAX(COALESCE(m.id, 1), 1)";
@@ -178,5 +188,15 @@ mod tests {
         );
         assert!(range_rows.is_none());
         assert!(range_count.is_some());
+        // The point snapshot binds its single key positionally.
+        let (point_head, point_prev) = SqliteDialect::commit_point_sql();
+        assert!(!point_head.contains(":1"), "{point_head}");
+        assert!(point_prev.contains('?'), "{point_prev}");
+        assert!(!point_prev.contains(":1"), "{point_prev}");
+        // Both statements return the head id/revision or the key's
+        // (latest id, live revision) as exactly two columns.
+        for sql in [point_head, point_prev] {
+            assert!(sql.to_ascii_uppercase().contains("SELECT ID,"), "{sql}");
+        }
     }
 }
