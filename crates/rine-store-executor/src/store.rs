@@ -637,25 +637,31 @@ impl<E: SqlExecutor, D: Dialect> SqlBackend<E, D> {
         out
     }
 
-    /// Previous solo-commit behavior, unchanged: the single-Put fast path
-    /// first, otherwise validation plus writes in one commit unit.
+    /// Previous solo-commit behavior, unchanged: the single-event fast paths
+    /// first (Put, then Delete), otherwise validation plus writes in one
+    /// commit unit.
     async fn commit_solo(&self, reads: ReadSet, events: Vec<Event>) -> Result<Revision> {
         // The guarded path rides the same unit helper as the lease
         // read-modify-write cycles; publication follows the commit.
-        // (The helper takes the write lock itself, so the fast path below
-        // holds it directly instead of nesting the same mutex.)
+        // (The helper takes the write lock itself, so the fast paths below
+        // hold it directly instead of nesting the same mutex.)
         let guard = self.writes.clone().lock_owned().await;
         if let [event] = events.as_slice()
-            && !event.deleted
             && reads.ranges.is_empty()
             && reads.points.iter().all(|(key, revision)| {
                 *key == event.key && *revision == event.prev_kv.as_ref().map(|kv| kv.mod_revision)
             })
-            && let Some(fresh) = self.exec.try_commit_put(event).await?
+            && let Some(fresh) = if event.deleted {
+                self.exec.try_commit_delete(event).await?
+            } else {
+                self.exec.try_commit_put(event).await?
+            }
         {
             self.stats.history.fetch_add(1, Ordering::Relaxed);
-            if event.prev_kv.is_none() {
+            if event.prev_kv.is_none() && !event.deleted {
                 self.stats.live.fetch_add(1, Ordering::Relaxed);
+            } else if event.prev_kv.is_some() && event.deleted {
+                self.stats.live.fetch_add(-1, Ordering::Relaxed);
             }
             let _ = self.tx.send(vec![rebase(event.clone(), fresh)]);
             return Ok(fresh);
@@ -1087,7 +1093,7 @@ fn key_str(key: &[u8]) -> String {
 /// colliding. The in-memory backend keeps raw byte keys and is unaffected.
 const MAX_SQL_KEY_BYTES: usize = 630;
 
-fn check_sql_key(key: &[u8]) -> Result<()> {
+pub fn check_sql_key(key: &[u8]) -> Result<()> {
     let s = std::str::from_utf8(key)
         .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?;
     if s.len() > MAX_SQL_KEY_BYTES {
@@ -1309,9 +1315,11 @@ impl<E: SqlExecutor + 'static, D: Dialect> Backend for SqlBackend<E, D> {
             check_sql_key(end)?;
         }
         // No exclusion: every path in `list_inner` issues one `query_batch`,
-        // which the executor serves from a single snapshot. Reads run fully
-        // concurrent with each other and with commits, on any number of
-        // nodes sharing the database.
+        // which the executor serves from a single snapshot: a read never
+        // straddles a concurrent commit, on any number of nodes sharing
+        // the database. (On SQLite the reads share one read connection, so
+        // they serialize among themselves while staying concurrent with
+        // writes.)
         self.list_inner(prefix, range_end, &opts, None).await
     }
 
@@ -1667,6 +1675,8 @@ mod tests {
         short_results: Option<usize>,
         probe_err: bool,
         fast: bool,
+        fast_delete: bool,
+        fail_fast: bool,
     }
 
     impl RacyExec {
@@ -1680,6 +1690,8 @@ mod tests {
                 short_results: None,
                 probe_err: false,
                 fast: false,
+                fast_delete: false,
+                fail_fast: false,
             }
         }
     }
@@ -1687,7 +1699,16 @@ mod tests {
     #[async_trait]
     impl SqlExecutor for RacyExec {
         async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
+            if self.fail_fast {
+                return Err(Error::Backend("fast path failed".into()));
+            }
             Ok(self.fast.then_some(7))
+        }
+        async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
+            if self.fail_fast {
+                return Err(Error::Backend("fast path failed".into()));
+            }
+            Ok(self.fast_delete.then_some(9))
         }
         async fn execute(
             &self,
@@ -1887,6 +1908,45 @@ mod tests {
         }
     }
 
+    /// Without a fast delete path the solo delete still commits through the
+    /// guarded path: tombstone stored, key gone, revision advances.
+    #[tokio::test]
+    async fn commit_solo_delete_without_fast_path_uses_guarded_path() {
+        let exec = Arc::new(GroupingExec::new());
+        let backend = SqlBackend::<GroupingExec, TestDialect>::new(exec.clone());
+        let r1 = backend
+            .commit(ReadSet::default(), vec![put_event("kd")])
+            .await
+            .unwrap();
+        let key = Bytes::from("kd");
+        let prev = || KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: r1,
+            mod_revision: r1,
+            version: 1,
+            lease: 0,
+        };
+        let r2 = backend
+            .commit(
+                ReadSet {
+                    points: vec![(key.clone(), Some(r1))],
+                    ranges: vec![],
+                },
+                vec![Event {
+                    revision: 0,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(prev()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(r2 > r1);
+        assert!(exec.live_rev("kd").await.is_none());
+    }
+
     /// A commit lookup with no rows surfaces a backend error.
     #[tokio::test]
     async fn commit_rejects_missing_metadata() {
@@ -1898,6 +1958,118 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
+    }
+
+    /// The single-delete fast path assigns the executor's revision directly,
+    /// symmetric with the single-Put one.
+    #[tokio::test]
+    async fn commit_takes_executor_fast_delete() {
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let key = Bytes::from("k");
+        let rev = backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 2,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev, 9);
+    }
+
+    /// Fast-path commits advance the counters exactly like guarded ones:
+    /// history on every commit, live only when a key appears or disappears.
+    /// A fast-path failure surfaces the error with both counters untouched.
+    #[tokio::test]
+    async fn commit_solo_fast_paths_advance_stats_after_commit() {
+        let stats_of = |backend: &SqlBackend<RacyExec, TestDialect>| {
+            (
+                backend.stats.history.load(Ordering::SeqCst),
+                backend.stats.live.load(Ordering::SeqCst),
+            )
+        };
+        // Fresh put: history and live both advance.
+        let mut exec = RacyExec::new(0);
+        exec.fast = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        backend
+            .commit(ReadSet::default(), vec![put_event("m1")])
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, 1));
+        // Overwrite with a predecessor: history only, the key was live.
+        let mut over = put_event("m1");
+        over.prev_kv = over.kv.clone();
+        backend
+            .commit(ReadSet::default(), vec![over])
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (2, 1));
+        // Delete of a live key: history advances, live retreats.
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let key = Bytes::from("m1");
+        backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 3,
+                    key: key.clone(),
+                    deleted: true,
+                    kv: None,
+                    prev_kv: Some(KeyValue {
+                        key,
+                        value: Bytes::from("v"),
+                        create_revision: 1,
+                        mod_revision: 2,
+                        version: 1,
+                        lease: 0,
+                    }),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, -1));
+        // Fast-path failure: the error surfaces, counters untouched.
+        let mut exec = RacyExec::new(0);
+        exec.fast = true;
+        exec.fail_fast = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let err = backend
+            .commit(ReadSet::default(), vec![put_event("m9")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)), "{err:?}");
+        assert_eq!(stats_of(&backend), (0, 0));
+        // Delete with no predecessor (absent key): history still advances —
+        // the fast path stores a tombstone — while live stays put, since
+        // only an existing key's removal decrements it.
+        let mut exec = RacyExec::new(0);
+        exec.fast_delete = true;
+        let backend = SqlBackend::<RacyExec, TestDialect>::new(Arc::new(exec));
+        let absent = Bytes::from("gone");
+        backend
+            .commit(
+                ReadSet::default(),
+                vec![Event {
+                    revision: 4,
+                    key: absent,
+                    deleted: true,
+                    kv: None,
+                    prev_kv: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_of(&backend), (1, 0));
     }
 
     /// The single-Put fast path assigns the executor's revision directly.

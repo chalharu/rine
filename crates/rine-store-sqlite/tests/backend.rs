@@ -8,7 +8,7 @@ use rine_etcd::backend::{Backend, ListOptions};
 use rine_store_conformance::{
     commit_duplicate_events_conflict_atomically, commit_guards_per_key, crud,
     history_compact_events, kv_create, kv_delete, kv_get, kv_update, point_count_only_reports_row,
-    watch_stream,
+    solo_delete_parity, watch_stream,
 };
 use rine_store_executor::SqlExecutor;
 use rine_store_sqlite::{SqliteBackend, SqliteDb};
@@ -50,6 +50,11 @@ async fn conformance_commit_duplicate_events_conflict_atomically() {
 #[tokio::test]
 async fn conformance_point_count_only_reports_row() {
     point_count_only_reports_row(&backend().await, "t").await;
+}
+
+#[tokio::test]
+async fn conformance_solo_delete_parity() {
+    solo_delete_parity(&backend().await, "t").await;
 }
 
 #[tokio::test]
@@ -131,6 +136,635 @@ async fn sqlite_live_range_counts_only_visible_rows_before_limiting() {
         .unwrap();
     assert!(rows.is_empty());
     assert_eq!(count, 0);
+}
+
+/// The solo fast paths commit, validate, and conflict exactly like the
+/// guarded path, in one `BEGIN IMMEDIATE` unit each.
+#[tokio::test]
+async fn sqlite_solo_put_and_delete_fast_paths() {
+    use rine_etcd::{
+        backend::{Event, KeyValue},
+        error::Error,
+    };
+
+    let db = SqliteDb::open_in_memory().unwrap();
+    let b = SqliteBackend::new(Arc::new(db.clone()));
+    b.initialize().await.unwrap();
+    let key = Bytes::from("solo");
+    let put = |revision: i64, create: i64, prev: Option<KeyValue>| Event {
+        revision,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: create,
+            mod_revision: revision,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: prev,
+    };
+
+    // Fresh put takes the fast path.
+    let r1 = SqlExecutor::try_commit_put(&db, &put(2, 2, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r1 >= 2);
+    // A put over the now-live key with no predecessor is stale: conflict,
+    // like the guarded unique-index backstop.
+    let err = SqlExecutor::try_commit_put(&db, &put(r1 + 1, r1 + 1, None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Overwrite with the fetched predecessor commits.
+    let (_, rows, _) = b.list(&key, None, ListOptions::default()).await.unwrap();
+    let prev = rows.into_iter().next().unwrap();
+    let mut over = put(
+        prev.mod_revision + 1,
+        prev.create_revision,
+        Some(prev.clone()),
+    );
+    if let Some(kv) = over.kv.as_mut() {
+        kv.version = prev.version + 1;
+    }
+    let r2 = SqlExecutor::try_commit_put(&db, &over)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r2 > r1);
+
+    // Delete with the fetched predecessor takes the fast path.
+    let (_, rows, _) = b.list(&key, None, ListOptions::default()).await.unwrap();
+    let prev = rows.into_iter().next().unwrap();
+    let del = Event {
+        revision: prev.mod_revision + 1,
+        key: key.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: Some(prev.clone()),
+    };
+    let r3 = SqlExecutor::try_commit_delete(&db, &del)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r3 > r2);
+    assert!(
+        b.list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    // The same predecessor is now stale: conflict, not a second tombstone.
+    let err = SqlExecutor::try_commit_delete(&db, &del).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Absent key with no predecessor: tombstone, like the guarded path
+    // (callers needing a no-op check existence first).
+    let gone = Event {
+        revision: r3 + 1,
+        key: Bytes::from("gone"),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let r4 = SqlExecutor::try_commit_delete(&db, &gone)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r4 > r3);
+
+    // Shape guards: puts never take the delete path and vice versa.
+    assert!(
+        SqlExecutor::try_commit_delete(&db, &put(r4 + 1, r4 + 1, None))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SqlExecutor::try_commit_put(&db, &del)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// With a commit unit open, the solo fast paths stand down (`None`): the
+/// group path stages in the unit instead of committing beside it.
+#[tokio::test]
+async fn sqlite_solo_fast_paths_stand_down_while_unit_open() {
+    use rine_etcd::backend::{Event, KeyValue};
+    let db = SqliteDb::open_in_memory().unwrap();
+    let backend = SqliteBackend::new(std::sync::Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    let key = Bytes::from("unit-stand-down");
+    let put = Event {
+        revision: 1,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key: key.clone(),
+            value: Bytes::from("v"),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: None,
+    };
+    let del = Event {
+        revision: 2,
+        key: key.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let tok = db.begin_unit().await.unwrap();
+    assert!(
+        SqlExecutor::try_commit_put(&db, &put)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        SqlExecutor::try_commit_delete(&db, &del)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.end_unit(tok, false).await.unwrap();
+    // The unit above committed nothing: the key is still absent.
+    assert!(
+        backend
+            .list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    // And the guarded path still drives a real commit afterwards.
+    kv_create(&backend, key.clone(), Bytes::from("v2"), 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .list(&key, None, ListOptions::default())
+            .await
+            .unwrap()
+            .1
+            .into_iter()
+            .next()
+            .unwrap()
+            .value,
+        Bytes::from("v2")
+    );
+}
+
+/// On a file DB, an out-of-unit read never waits out an open unit: it
+/// rides the read-only connection (WAL snapshot of committed state).
+/// Fails before the read-connection split (the read blocks on the `tx`
+/// scope until `end_unit`); passes after.
+#[tokio::test]
+async fn sqlite_outsider_reads_do_not_wait_for_open_unit() {
+    let path = std::env::temp_dir().join(format!(
+        "rine-read-split-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = SqliteDb::open(&path).unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    // Hold the write scope with an open unit (BEGIN IMMEDIATE on the
+    // write connection, released only by `end_unit` below).
+    let tok = db.begin_unit().await.unwrap();
+    // The outsider read must complete while the unit is still open, and
+    // see the pre-unit committed state.
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the open unit")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+    db.end_unit(tok, true).await.unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// On a file DB, a unit carrying staged rows still serves outsiders the
+/// pre-commit snapshot without waiting, while participants observe the
+/// staged rows and a rollback erases them — all in one test. Fails before
+/// the read-connection split (the outsider read blocks on the `tx` scope
+/// until `end_unit`, tripping the timeout); passes after.
+#[tokio::test]
+async fn sqlite_file_staged_unit_snapshot_pins() {
+    use rine_store_executor::{Dialect, SqlValue};
+    use rine_store_sqlite::SqliteDialect;
+
+    let path = std::env::temp_dir().join(format!(
+        "rine-staged-snapshot-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let db = SqliteDb::open(&path).unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    // Setup reads run outside the unit (before the split they would block
+    // on the scope once the unit below opens).
+    let head = db
+        .query_all(None, &SqliteDialect::commit_state_sql(0), vec![])
+        .await
+        .unwrap();
+    let (head_rev, head_id) = (head[0].get_int(0).unwrap(), head[0].get_int(1).unwrap());
+    let cur = db
+        .query_all(
+            None,
+            "SELECT id, created, version FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+            vec![SqlValue::Str("k".into())],
+        )
+        .await
+        .unwrap();
+    let (prev_id, create_rev, version) = (
+        cur[0].get_int(0).unwrap(),
+        cur[0].get_int(1).unwrap(),
+        cur[0].get_int(2).unwrap(),
+    );
+    let tok = db.begin_unit().await.unwrap();
+    // Stage k=v1 through the unit only (an overwrite of the same key).
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            SqliteDialect::insert_event_sql(),
+            vec![
+                SqlValue::Int(head_id + 1),
+                SqlValue::Str("k".into()),
+                SqlValue::Int(head_rev + 1),
+                SqlValue::Int(0),
+                SqlValue::Int(create_rev),
+                SqlValue::Int(prev_id),
+                SqlValue::Int(0),
+                SqlValue::Int(version + 1),
+                SqlValue::Bytes(b"v1".to_vec()),
+            ],
+        )],
+    )
+    .await
+    .unwrap();
+    // Outsider: completes while the unit is still open, on the pre-commit
+    // value — proving the snapshot, not just non-blocking.
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the staged unit")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    // Participant: observes the staged row through the unit.
+    let staged = db
+        .query_all(
+            Some(tok),
+            "SELECT value FROM rine WHERE name = ? ORDER BY id DESC LIMIT 1",
+            vec![SqlValue::Str("k".into())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(staged[0].get_bytes(0).unwrap(), b"v1");
+    // Rollback erases the staged row; outsiders still see v0.
+    db.end_unit(tok, false).await.unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+/// In-memory DBs have no second connection (it would be a second,
+/// empty database), so out-of-unit reads still wait out the `tx` scope.
+/// This pins the documented exception to the read-connection split.
+#[tokio::test]
+async fn sqlite_in_memory_outsider_reads_wait_out_the_scope() {
+    let db = SqliteDb::open_in_memory().unwrap();
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let tok = db.begin_unit().await.unwrap();
+    let mut read = Box::pin(kv_get(&backend, b"k", 0));
+    // Still blocked after a grace period: the scope is held by the unit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut read)
+            .await
+            .is_err(),
+        "in-memory outsider read must wait out the open unit"
+    );
+    db.end_unit(tok, true).await.unwrap();
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("read never completed after the unit closed")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
+/// `open(":memory:")` and `open("")` stay single-connection: an ephemeral
+/// database has no file for a second connection to share, so a read-only
+/// handle would open a *different*, empty database. Fails before the
+/// ephemeral fallback (reads hit TableMissing on the empty read
+/// connection); passes after.
+#[tokio::test]
+async fn sqlite_open_ephemeral_stays_single_connection() {
+    for path in [":memory:", ""] {
+        let db = SqliteDb::open(path).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(got.unwrap().value, Bytes::from("v1"));
+    }
+}
+
+/// Memory `file:` URIs (`file::memory:?cache=shared`,
+/// `file:name?mode=memory`) have no shared file either: the read handle
+/// must not exist, so these take the single connection with the normal
+/// `tune`. Fails before the URI classification (the read handle opens the
+/// URI as a literal filename and `open()` itself fails); passes after.
+#[tokio::test]
+async fn sqlite_open_memory_uri_stays_single_connection() {
+    for path in ["file::memory:?cache=shared", "file:memdb1?mode=memory"] {
+        let db = SqliteDb::open(path).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(got.unwrap().value, Bytes::from("v1"), "memory URI {path:?}");
+    }
+}
+
+/// Percent-encoded memory URIs read their own database even when a
+/// same-name real file exists: SQLite decodes the URI before the write
+/// handle opens it, so classification must decode too. The decoy file
+/// holds `WRONG`; the memory database gets `RIGHT`, and the test asserts
+/// `RIGHT`. Fails before the decoding fix: the rewritten read URI (mode
+/// rewritten to `ro`) resolves to the decoy file and reads its `WRONG`
+/// row silently (confirmed by probing the read URI directly); end to end
+/// the failure surfaces at `initialize` on this toolchain because the
+/// write side is an empty memory database. Passes after (single
+/// connection, no read handle).
+#[tokio::test]
+async fn sqlite_encoded_memory_uri_reads_own_db() {
+    let decoy = std::env::temp_dir().join(format!(
+        "rine-uri-decoy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    // Plant a real WAL database at the decoy path holding a wrong row.
+    {
+        let db = SqliteDb::open(&decoy).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("WRONG"), 0)
+            .await
+            .unwrap();
+    }
+    for uri in [
+        format!("file:{}?mode=%6demory", decoy.display()),
+        format!("file:{}?mo%64e=memory", decoy.display()),
+    ] {
+        let db = SqliteDb::open(&uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("RIGHT"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("RIGHT"),
+            "encoded memory URI {uri:?} must not read the decoy file"
+        );
+    }
+    let _ = std::fs::remove_file(&decoy);
+    let _ = std::fs::remove_file(decoy.with_extension("db-wal"));
+    let _ = std::fs::remove_file(decoy.with_extension("db-shm"));
+}
+
+/// Fragment and NUL cuts are not reproduced by the classifier: SQLite
+/// drops `#junk` and truncates at a `%00`-decoded NUL, so these URIs are
+/// memory databases while a naive split hands the read handle a `mode=ro`
+/// URI naming the same-name real file. The decoy file holds `WRONG`;
+/// each URI's own database gets `RIGHT`, and the test asserts `RIGHT`.
+/// Fails before the fallback fix: the rewritten read URI resolves to the
+/// decoy file and reads its `WRONG` row silently (confirmed by probing
+/// the read URI directly); end to end the failure surfaces at
+/// `initialize` on this toolchain because the write side is an empty
+/// memory database. Passes after (single connection, no read handle).
+#[tokio::test]
+async fn sqlite_fragment_nul_memory_uri_reads_own_db() {
+    let decoy = std::env::temp_dir().join(format!(
+        "rine-uri-frag-decoy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    // Plant a real WAL database at the decoy path holding a wrong row.
+    {
+        let db = SqliteDb::open(&decoy).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("WRONG"), 0)
+            .await
+            .unwrap();
+    }
+    for uri in [
+        format!("file:{}?mode=memory#junk", decoy.display()),
+        format!("file:{}?mode=memory%00junk", decoy.display()),
+        format!("file:{}?mode%00=memory", decoy.display()),
+    ] {
+        let db = SqliteDb::open(&uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("RIGHT"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("RIGHT"),
+            "fragment/NUL memory URI {uri:?} must not read the decoy file"
+        );
+    }
+    let _ = std::fs::remove_file(&decoy);
+    let _ = std::fs::remove_file(decoy.with_extension("db-wal"));
+    let _ = std::fs::remove_file(decoy.with_extension("db-shm"));
+}
+
+/// A fragment after a memory path is dropped by SQLite too:
+/// `file::memory:#x` opens the single connection. Fails before the
+/// fallback fix (the split's read handle opens a different, empty
+/// database and reads fail); passes after.
+#[tokio::test]
+async fn sqlite_memory_path_with_fragment_stays_single_connection() {
+    let db = SqliteDb::open("file::memory:#x").unwrap();
+    let backend = SqliteBackend::new(Arc::new(db));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
+/// Empty-path `file:` URIs are private temporary databases in SQLite
+/// (`file:`, `file:?mode=rwc`, `file:?cache=shared`, `file://`,
+/// `file://localhost`, `file:#junk` — the fragment is dropped before
+/// the path comparison): each opens, writes, and reads its own database.
+/// Fails before the Temp routing (the split's WAL switch fails the open
+/// loudly); passes after. `file:%00junk` is SQLite-temp as well and
+/// lands in Temp via the empty-path rule (checked before the raw-`%00`
+/// single-connection rule, whose WAL tune would fail on a temp
+/// database) — same open/write/read proof.
+#[tokio::test]
+async fn sqlite_empty_path_file_uris_open_temp_db() {
+    for uri in [
+        "file:?mode=rwc",
+        "file:?cache=shared",
+        "file://",
+        "file://localhost",
+        "file:%00junk",
+        "file:#junk",
+    ] {
+        let db = SqliteDb::open(uri).unwrap();
+        let backend = SqliteBackend::new(Arc::new(db));
+        backend.initialize().await.unwrap();
+        kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+            .await
+            .unwrap();
+        let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+        assert_eq!(
+            got.unwrap().value,
+            Bytes::from("v1"),
+            "empty-path URI {uri:?}"
+        );
+    }
+}
+
+/// An encoded `:memory:` path is memory too: `file:%3Amemory%3A` opens
+/// the single connection. Fails before the decoding fix (the read handle
+/// opens a different, empty database and reads fail); passes after.
+#[tokio::test]
+async fn sqlite_encoded_memory_path_stays_single_connection() {
+    let db = SqliteDb::open("file:%3Amemory%3A").unwrap();
+    let backend = SqliteBackend::new(Arc::new(db));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v1"), 0)
+        .await
+        .unwrap();
+    let (_, got) = kv_get(&backend, b"k", 0).await.unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v1"));
+}
+
+/// A real-file `file:` URI keeps the read split: the read handle carries
+/// the URI flag, so it opens the same database the write handle sees.
+/// The unit-held outsider read proves the split end to end — a
+/// misclassification as single-connection would block on the `tx` scope
+/// and trip the timeout. Fails before the URI flag (`open()` itself fails
+/// at the read handle: `access mode not allowed: rwc`); passes after.
+#[tokio::test]
+async fn sqlite_file_uri_keeps_read_split() {
+    let file = std::env::temp_dir().join(format!(
+        "rine-file-uri-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let uri = format!("file:{}?mode=rwc", file.display());
+    let db = SqliteDb::open(&uri).unwrap();
+    // The write handle interpreted the URI: the file exists at the URI path.
+    assert!(file.exists(), "write handle must create {uri:?}");
+    let backend = SqliteBackend::new(Arc::new(db.clone()));
+    backend.initialize().await.unwrap();
+    kv_create(&backend, Bytes::from("k"), Bytes::from("v0"), 0)
+        .await
+        .unwrap();
+    let tok = db.begin_unit().await.unwrap();
+    let (_, got) = tokio::time::timeout(Duration::from_secs(10), kv_get(&backend, b"k", 0))
+        .await
+        .expect("outsider read blocked by the open unit on a file URI")
+        .unwrap();
+    assert_eq!(got.unwrap().value, Bytes::from("v0"));
+    db.end_unit(tok, true).await.unwrap();
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(file.with_extension("db-wal"));
+    let _ = std::fs::remove_file(file.with_extension("db-shm"));
+}
+
+/// Direct executor calls validate keys too: overlong and non-UTF-8 keys
+/// are refused before any database write, exactly like the commit entry.
+#[tokio::test]
+async fn sqlite_solo_fast_paths_validate_keys() {
+    use rine_etcd::{
+        backend::{Event, KeyValue},
+        error::Error,
+    };
+    let db = SqliteDb::open_in_memory().unwrap();
+    let event = |key: Bytes| Event {
+        revision: 1,
+        key: key.clone(),
+        deleted: false,
+        kv: Some(KeyValue {
+            key,
+            value: Bytes::from("v"),
+            create_revision: 1,
+            mod_revision: 1,
+            version: 1,
+            lease: 0,
+        }),
+        prev_kv: None,
+    };
+    let err = SqlExecutor::try_commit_put(&db, &event(Bytes::from(vec![b'k'; 631])))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    let del = Event {
+        revision: 1,
+        key: Bytes::from(vec![0xff, 0xfe]),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let err = SqlExecutor::try_commit_delete(&db, &del).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    // Validation runs before the unit check: an unrepresentable key is an
+    // error even while a unit is open, never a silent stand-down.
+    let tok = db.begin_unit().await.unwrap();
+    let err = SqlExecutor::try_commit_put(&db, &event(Bytes::from(vec![b'k'; 631])))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidKey(_)), "{err:?}");
+    db.end_unit(tok, false).await.unwrap();
 }
 
 #[tokio::test]

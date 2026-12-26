@@ -32,7 +32,7 @@ use rine_etcd::{
     backend::{BackendFactory, Event, Revision},
     error::{Error, Result},
 };
-use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken};
+use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken, check_sql_key};
 
 /// At most this many concurrent Oracle sessions (small-XE friendly);
 /// extra checkouts wait instead of failing, which backpressures bursts.
@@ -715,6 +715,54 @@ BEGIN
     END IF;
 END;";
 
+// Tombstone twin of `COMMIT_PUT`: same lock, head/predecessor lookup,
+// expected-revision validation, link stamp, and event row — but a delete
+// carries no value and zeroed bookkeeping, exactly like the guarded path's
+// `stage_events` for `kv: None`. An absent key (no predecessor, none
+// expected) stores the tombstone against `prev_id = 0`, again like the
+// guarded path; callers that need a no-op check existence first.
+const COMMIT_DEL: &str = r"
+DECLARE
+    k rine.name%TYPE := :key;
+    expected NUMBER := :expected;
+    head_id NUMBER := 1;
+    head_rev NUMBER := 1;
+    prev_id NUMBER := 0;
+    live_rev NUMBER;
+BEGIN
+    LOCK TABLE rine IN EXCLUSIVE MODE;
+    BEGIN
+        SELECT id, created INTO head_id, head_rev
+        FROM rine ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        head_id := 1;
+        head_rev := 1;
+    END;
+    BEGIN
+        SELECT id, CASE WHEN deleted = 0 THEN created END
+        INTO prev_id, live_rev
+        FROM rine WHERE name = k ORDER BY id DESC FETCH FIRST 1 ROWS ONLY;
+    EXCEPTION WHEN NO_DATA_FOUND THEN
+        prev_id := 0;
+        live_rev := NULL;
+    END;
+    IF NVL(live_rev, -1) != NVL(expected, -1) THEN
+        ROLLBACK;
+        :fresh := 0;
+    ELSE
+        head_id := GREATEST(head_id, 1) + 1;
+        head_rev := GREATEST(head_rev, 1) + 1;
+        IF live_rev IS NOT NULL THEN
+            UPDATE rine SET deleted = head_id WHERE id = prev_id AND deleted = 0;
+        END IF;
+        INSERT INTO rine (id, name, created, deleted, create_revision, prev_revision,
+                          lease, version, value)
+        VALUES (head_id, k, head_rev, 1, 0, prev_id, 0, 0, NULL);
+        :fresh := head_rev;
+        COMMIT WRITE IMMEDIATE WAIT;
+    END IF;
+END;";
+
 #[async_trait]
 impl SqlExecutor for OracleDb {
     async fn try_commit_put(&self, event: &Event) -> Result<Option<Revision>> {
@@ -728,7 +776,12 @@ impl SqlExecutor for OracleDb {
         else {
             return Ok(None);
         };
-        let key = String::from_utf8_lossy(&event.key).into_owned();
+        // Defensive: the commit entry validates first, but a direct call
+        // must still refuse keys the VARCHAR2(630) column cannot store.
+        check_sql_key(&event.key)?;
+        let key = std::str::from_utf8(&event.key)
+            .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?
+            .to_owned();
         let value = kv.value.clone();
         let expected = event.prev_kv.as_ref().map(|kv| kv.mod_revision);
         let create = (kv.create_revision != event.revision).then_some(kv.create_revision);
@@ -748,6 +801,39 @@ impl SqlExecutor for OracleDb {
                             &oracledb::DB_TYPE_NUMBER,
                         ],
                     )
+                    .and_then(|mut result| result.out_bind_data().get::<i64>(0));
+                if result.is_err() {
+                    conn.rollback()?;
+                }
+                result
+            })
+            .await?;
+        if fresh == 0 {
+            return Err(Error::Conflict);
+        }
+        Ok(Some(fresh))
+    }
+
+    async fn try_commit_delete(&self, event: &Event) -> Result<Option<Revision>> {
+        // Unit driver, not participant: like `COMMIT_PUT`, the PL/SQL block
+        // opens, commits, and rolls back its own transaction, so it always
+        // rides a pooled session (`None`) even when another unit is open
+        // elsewhere. The commit entry point validates keys first, and the
+        // conversion below re-checks explicitly instead of mangling them.
+        if !event.deleted || event.kv.is_some() {
+            return Ok(None);
+        }
+        // Defensive, like `try_commit_put`: the commit entry validates
+        // first, but a direct call must still refuse unrepresentable keys.
+        check_sql_key(&event.key)?;
+        let key = std::str::from_utf8(&event.key)
+            .map_err(|_| Error::InvalidKey("key is not valid UTF-8".to_string()))?;
+        let key = key.to_owned();
+        let expected = event.prev_kv.as_ref().map(|kv| kv.mod_revision);
+        let fresh = self
+            .run_blocking(None, move |conn, _| {
+                let result = conn
+                    .execute(COMMIT_DEL, &[&key, &expected, &oracledb::DB_TYPE_NUMBER])
                     .and_then(|mut result| result.out_bind_data().get::<i64>(0));
                 if result.is_err() {
                     conn.rollback()?;

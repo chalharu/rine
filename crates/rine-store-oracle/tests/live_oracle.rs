@@ -17,6 +17,7 @@ use rine_etcd::{
 };
 use rine_store_conformance::{
     crud, history_compact_events, kv_create, kv_get, kv_update, point_count_only_reports_row,
+    solo_delete_parity,
 };
 use rine_store_executor::{SqlExecutor as _, SqlValue};
 use rine_store_oracle::{OracleBackend, OracleDb};
@@ -159,6 +160,105 @@ async fn live_backend_crud_and_compact() {
         .await
         .unwrap();
     assert_eq!((header, rows.len(), count), (revision, 0, 0));
+}
+
+/// Solo delete/overwrite parity on live XE: tombstone deletes, absent-key
+/// no-ops, stale predecessors conflicting, and lease attach surviving the
+/// commit. Runs through the commit entry, so the `COMMIT_DEL` fast path
+/// serves these; every assertion must hold on that path.
+#[tokio::test]
+async fn live_solo_delete_parity() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = connect_retry().await;
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_leases", vec![]).await;
+    let backend = OracleBackend::new(Arc::new(db));
+    backend.initialize().await.expect("ensure_schema");
+    let ns = format!("live-solo-p{}-{}", std::process::id(), run_nanos());
+    solo_delete_parity(&backend, &ns).await;
+}
+
+/// `COMMIT_DEL` on live XE: the tombstone fast path commits, validates,
+/// and conflicts exactly like the guarded path. This is XE's first sight
+/// of `COMMIT_DEL` (the unit suite cannot run PL/SQL).
+#[tokio::test]
+async fn live_commit_del_fast_path() {
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = Arc::new(connect_retry().await);
+    let _ = db.execute(None, "DROP TABLE rine", vec![]).await;
+    let _ = db.execute(None, "DROP TABLE rine_leases", vec![]).await;
+    let backend = OracleBackend::new(db.clone());
+    backend.initialize().await.expect("ensure_schema");
+    let ns = format!("live-del-p{}-{}", std::process::id(), run_nanos());
+    let k = Bytes::from(format!("{ns}/k"));
+
+    // Absent key with no predecessor: tombstone, like the guarded path
+    // (callers needing a no-op check existence first).
+    let absent = Event {
+        revision: 2,
+        key: k.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: None,
+    };
+    let r1 = db.try_commit_delete(&absent).await.unwrap().unwrap();
+    assert!(r1 >= 2);
+
+    // Live key: fast-path delete removes it and advances the revision.
+    let rc = kv_create(&backend, k.clone(), Bytes::from_static(b"v"), 0)
+        .await
+        .unwrap();
+    let (_, prev) = kv_get(&backend, &k, 0).await.unwrap();
+    let prev = prev.unwrap();
+    let del = Event {
+        revision: rc + 1,
+        key: k.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: Some(prev.clone()),
+    };
+    let rd = db.try_commit_delete(&del).await.unwrap().unwrap();
+    assert!(rd > rc);
+    assert!(kv_get(&backend, &k, 0).await.unwrap().1.is_none());
+
+    // The same predecessor is now stale: conflict, not a second tombstone.
+    let err = db.try_commit_delete(&del).await.unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+
+    // Lease attach survives the fast-path commit; detach stays post-commit.
+    let lk = Bytes::from(format!("{ns}/leased"));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let lease = backend.lease_grant(60, 0, now_ms).await.unwrap();
+    kv_create(&backend, lk.clone(), Bytes::from_static(b"v"), lease)
+        .await
+        .unwrap();
+    assert!(backend.lease_attach(lease, lk.to_vec()).await.unwrap());
+    let (_, lprev) = kv_get(&backend, &lk, 0).await.unwrap();
+    let lprev = lprev.unwrap();
+    let cur = backend.current_revision().await;
+    let ldel = Event {
+        revision: cur + 1,
+        key: lk.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: Some(lprev),
+    };
+    db.try_commit_delete(&ldel).await.unwrap().unwrap();
+    assert!(kv_get(&backend, &lk, 0).await.unwrap().1.is_none());
+    let state = backend.lease_lookup(lease).await.unwrap().unwrap();
+    assert!(state.keys.contains(&lk.to_vec()));
+    backend.lease_detach(lease, &lk).await.unwrap();
 }
 
 /// Reads must stay correct across DROP + CREATE of the table on one connection.

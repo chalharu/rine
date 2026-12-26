@@ -93,8 +93,24 @@ impl UnitToken {
 pub trait SqlExecutor: Send + Sync {
     /// Optional durable single-Put path. Defaults to `None` (unsupported):
     /// an implementation must validate the predecessor under the same
-    /// cross-node lock used by normal commits.
+    /// cross-node lock used by normal commits. A stale predecessor (live
+    /// revision moved since the caller fetched it) is an
+    /// [`crate::error::Error::Conflict`], exactly like the guarded path's
+    /// unique-index backstop. The commit entry validates keys first, but
+    /// implementations re-validate defensively so direct calls stay safe.
     async fn try_commit_put(&self, _event: &Event) -> Result<Option<Revision>> {
+        Ok(None)
+    }
+
+    /// Optional durable single-delete path, mirroring
+    /// [`try_commit_put`](Self::try_commit_put): one commit unit that
+    /// validates the predecessor, stamps the live row deleted, and appends
+    /// the tombstone. A stale predecessor is an
+    /// [`crate::error::Error::Conflict`], exactly like the guarded path.
+    /// Defaults to `None` (unsupported); the guarded path covers deletes
+    /// then. Key validation mirrors `try_commit_put`: the commit entry
+    /// validates first, implementations re-validate defensively.
+    async fn try_commit_delete(&self, _event: &Event) -> Result<Option<Revision>> {
         Ok(None)
     }
 

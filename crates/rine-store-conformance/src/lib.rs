@@ -169,6 +169,72 @@ pub async fn history_compact_events<B: Backend>(b: &B, ns: &str) {
     assert!(b.events(r2 - 1, r2).await.is_err());
 }
 
+/// Solo delete/overwrite parity: single-key deletes and overwrites behave
+/// identically whether the backend serves them from a solo fast path or
+/// the guarded path. Covers tombstone deletes, absent-key no-ops, stale
+/// predecessors conflicting, and lease attach surviving the commit
+/// (detach stays the KV layer's post-commit job, on both paths alike).
+pub async fn solo_delete_parity<B: Backend>(b: &B, ns: &str) {
+    // Overwrite keeps create_revision and bumps version.
+    let k = key(ns, "solo");
+    let r1 = kv_create(b, k.clone(), val("v1"), 0).await.unwrap();
+    let r2 = kv_update(b, k.clone(), val("v2"), 0, 0).await.unwrap();
+    let (_, kv) = kv_get(b, &k, 0).await.unwrap();
+    let kv = kv.unwrap();
+    assert_eq!(kv.version, 2);
+    assert_eq!(kv.create_revision, r1);
+    assert_eq!(kv.mod_revision, r2);
+    // A stale overwrite conflicts instead of rebasing.
+    let err = kv_update(b, k.clone(), val("stale"), r1, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Delete removes the key and reports its predecessor.
+    let (rd, prev) = kv_delete(b, &k).await.unwrap();
+    assert!(prev.is_some());
+    assert!(rd > r2);
+    assert!(kv_get(b, &k, 0).await.unwrap().1.is_none());
+    // Deleting again is a no-op reporting the current revision.
+    let (rd2, prev2) = kv_delete(b, &k).await.unwrap();
+    assert!(prev2.is_none());
+    assert_eq!(rd2, b.current_revision().await);
+    assert_eq!(rd2, rd);
+    // A stale delete conflicts instead of relinking.
+    let prev = prev.unwrap();
+    let stale = Event {
+        revision: rd + 1,
+        key: k.clone(),
+        deleted: true,
+        kv: None,
+        prev_kv: Some(prev.clone()),
+    };
+    let err = b
+        .commit(
+            ReadSet {
+                points: vec![(k.clone(), Some(prev.mod_revision))],
+                ranges: Vec::new(),
+            },
+            vec![stale],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict));
+    // Lease attach survives the commit: detach stays the caller's
+    // post-commit job, so the lease still lists the deleted key here.
+    let lk = key(ns, "leased");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let lease = b.lease_grant(60, 0, now_ms).await.unwrap();
+    kv_create(b, lk.clone(), val("v"), lease).await.unwrap();
+    assert!(b.lease_attach(lease, lk.to_vec()).await.unwrap());
+    kv_delete(b, &lk).await.unwrap();
+    let state = b.lease_lookup(lease).await.unwrap().unwrap();
+    assert!(state.keys.contains(&lk.to_vec()));
+    b.lease_detach(lease, &lk).await.unwrap();
+}
+
 /// Committed events reach subscribers.
 pub async fn watch_stream<B: Backend>(b: &B, ns: &str) {
     let mut rx = b.subscribe();
