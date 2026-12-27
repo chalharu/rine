@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           components: clippy, llvm-tools-preview
       - &rust-cache
         uses: Swatinem/rust-cache@v2.9.3
@@ -87,7 +87,7 @@ jobs:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           components: llvm-tools-preview
       - *rust-cache
       - name: wait for Oracle XE (TCP + PDB open)
@@ -147,7 +147,7 @@ jobs:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - *rust-cache
       - name: build rine
         run: cargo build --locked -p rine
@@ -231,7 +231,7 @@ jobs:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - *rust-cache
       - name: wait for Oracle XE (TCP + PDB open)
         run: |
@@ -302,7 +302,7 @@ jobs:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - *rust-cache
       - name: build rine
         run: cargo build --locked -p rine
@@ -334,7 +334,7 @@ jobs:
       - *checkout
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - *rust-cache
       - name: wait for Oracle XE (TCP + PDB open)
         run: |
@@ -432,7 +432,7 @@ jobs:
           git worktree add base d693ef9
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - *rust-cache
       - name: wait for Oracle XE (TCP + PDB open)
         run: |
@@ -559,7 +559,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           lookup-only: true
