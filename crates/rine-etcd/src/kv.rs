@@ -200,6 +200,16 @@ impl BuiltJob {
     }
 }
 
+/// Parse the `RINE_PREFETCH_WIDTH` override: a positive integer wins,
+/// anything else (unset, unparsable, zero) keeps `default`. Pure for unit
+/// tests; the env read lives in
+/// [`prefetch_width`](KvService::prefetch_width).
+fn parse_prefetch_width(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .filter(|&w| w >= 1)
+        .unwrap_or(default)
+}
+
 /// Lease transitions of committed events: `(key, old lease, new lease)` for
 /// every event whose lease changed.
 fn lease_changes(events: &[Event]) -> Vec<(Bytes, LeaseId, LeaseId)> {
@@ -1272,6 +1282,17 @@ impl KvService {
     /// client deadlines hit. The rest queue behind this bound.
     const PREFETCH_WIDTH: usize = 4;
 
+    /// Effective prefetch width: `RINE_PREFETCH_WIDTH` overrides the default
+    /// (measurement knob for the wide-transaction tail; unset, unparsable,
+    /// or < 1 falls back to the default). Read per prefetch round, so a
+    /// sweep needs no rebuild and no restart beyond the next round.
+    fn prefetch_width() -> usize {
+        parse_prefetch_width(
+            std::env::var("RINE_PREFETCH_WIDTH").ok().as_deref(),
+            Self::PREFETCH_WIDTH,
+        )
+    }
+
     /// Concurrently read the live predecessors of `keys` (deduped, capped).
     /// Pooled backends serve a chunk in parallel; single-connection ones
     /// serialize it, degenerating to the sequential cost. Either way a miss
@@ -1292,7 +1313,10 @@ impl KvService {
         }
         // Bounded parallelism: one chunk in flight at a time, so an
         // unbounded key set can never fan out into unbounded queries.
-        for chunk in sorted.chunks(Self::PREFETCH_WIDTH) {
+        // Capped at 1: a zero width would panic `chunks` instead of
+        // degrading to sequential reads.
+        let width = Self::prefetch_width().max(1);
+        for chunk in sorted.chunks(width) {
             let mut set = tokio::task::JoinSet::new();
             for key in chunk {
                 let backend = self.backend.clone();
@@ -2808,6 +2832,20 @@ mod eval_tests {
             out.get(&Bytes::from(vec![0xff, 0xfe])).unwrap().is_none(),
             "invalid key reads as a miss on a permissive backend"
         );
+    }
+
+    #[test]
+    fn prefetch_width_override_parses_positive_ints_only() {
+        // The measurement knob: a positive integer wins, anything else
+        // keeps the default — a typo'd env must never wedge or widen the
+        // prefetch beyond the pool the default was sized against.
+        assert_eq!(parse_prefetch_width(None, 4), 4);
+        assert_eq!(parse_prefetch_width(Some("8"), 4), 8);
+        assert_eq!(parse_prefetch_width(Some("1"), 4), 1);
+        assert_eq!(parse_prefetch_width(Some("0"), 4), 4);
+        assert_eq!(parse_prefetch_width(Some("wide"), 4), 4);
+        assert_eq!(parse_prefetch_width(Some(""), 4), 4);
+        assert_eq!(parse_prefetch_width(Some("-2"), 4), 4);
     }
 
     /// Strict delegate for collection tests: permissive in-memory reads,
