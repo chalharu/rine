@@ -64,6 +64,10 @@ impl Dialect for SqliteDialect {
         "COALESCE(MAX(created), 1)"
     }
 
+    fn point_single_statement() -> bool {
+        false
+    }
+
     fn bind(_: usize) -> String {
         "?".into()
     }

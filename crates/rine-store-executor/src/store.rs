@@ -576,9 +576,11 @@ impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
         opts: &ListOptions,
         unit: Option<UnitToken>,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
-        // Point Gets ride one statement (header plus the live row);
-        // ranges keep the split header/rows/count batch.
-        if matches!(range_end, None | Some([])) {
+        // Point Gets ride one statement (header plus the live row) on
+        // backends that opt in; the rest keep the header/rows batch with
+        // the identical contract. Ranges always keep the split
+        // header/rows/count batch.
+        if matches!(range_end, None | Some([])) && D::point_single_statement() {
             return self.list_point_latest(prefix, opts, unit).await;
         }
         let (rows_sql, count_sql) = D::live_range_queries(range_end, opts);
@@ -1910,6 +1912,9 @@ mod tests {
         fn revision_scalar_sql() -> &'static str {
             "1"
         }
+        fn point_single_statement() -> bool {
+            true
+        }
         fn commit_state_sql(_names: usize) -> String {
             String::new()
         }
@@ -2915,18 +2920,15 @@ mod tests {
             _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
-            // Point `list` reads (default options) are served from the
-            // stored rows; everything else keeps the commit-state shape.
-            // Exact SQL match: any other option set falls through to the
-            // old behavior and fails loudly in row parsing, never silently.
-            let (rows_sql, count_sql) =
-                TestDialect::live_range_queries(None, &ListOptions::default());
+            // Point `list` reads (default options) ride the single statement
+            // (this dialect opts in) and are served from the stored rows;
+            // everything else keeps the commit-state shape. Exact SQL match:
+            // any other option set falls through to the old behavior and
+            // fails loudly in row parsing, never silently.
             let point_sql = TestDialect::live_point_sql(false, 0);
             let mut out = Vec::with_capacity(statements.len());
             for (sql, params) in statements {
-                if Some(sql.as_str()) == rows_sql.as_deref() {
-                    out.push(self.serve_list_rows(&params).await);
-                } else if sql == point_sql {
+                if sql == point_sql {
                     // Single-statement point read (default options): header
                     // plus the row in one row, all-NULL row columns when the
                     // key is absent.
@@ -2937,11 +2939,6 @@ mod tests {
                         None => values.extend((0..9).map(|_| SqlValue::Null)),
                     }
                     out.push(vec![Row { values }]);
-                } else if Some(sql.as_str()) == count_sql.as_deref() {
-                    let n = self.serve_list_rows(&params).await.len() as i64;
-                    out.push(vec![Row {
-                        values: vec![SqlValue::Int(n)],
-                    }]);
                 } else {
                     out.push(self.query_all(None, &sql, params).await?);
                 }

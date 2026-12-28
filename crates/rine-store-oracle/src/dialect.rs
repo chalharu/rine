@@ -84,6 +84,10 @@ impl Dialect for OracleDialect {
         "NVL(MAX(created), 1)"
     }
 
+    fn point_single_statement() -> bool {
+        true
+    }
+
     /// Head plus one key's latest row, both as indexed point lookups
     /// (no history-sized `GROUP BY`).
     fn commit_point_sql() -> (&'static str, &'static str) {

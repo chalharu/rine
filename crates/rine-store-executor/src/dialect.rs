@@ -132,19 +132,32 @@ pub trait Dialect: Send + Sync + 'static {
         (rows, count)
     }
 
+    /// Whether point reads ride [`live_point_sql`](Self::live_point_sql)
+    /// (one statement) instead of the header + rows `query_batch`. The
+    /// observable contract is identical either way — same snapshot
+    /// guarantees, same header, same rows — only the physical plan differs,
+    /// like every other method on this trait. Backends with a network round
+    /// trip per statement (Oracle) opt in: one statement saves a round
+    /// trip. Backends that execute locally (SQLite) stay on the batch path:
+    /// with no round trip to save, the extra join work measured slower
+    /// (-21% Get on SQLite, same conditions), so each backend keeps its
+    /// fastest plan under the one semantic.
+    fn point_single_statement() -> bool;
+
     /// Single-statement point read: header plus the live row in one result
     /// row, so a point Get costs one statement (one server round trip on
-    /// pooled backends) instead of header + rows. The single statement
-    /// observes one snapshot by construction, so header and row can never
-    /// straddle a rival commit — the same contract as the multi-statement
-    /// `query_batch` path, with no process-side exclusion. Always yields
-    /// exactly one row: the header aggregate never goes empty, and the row
-    /// side is a `LEFT JOIN` (all-NULL when the key is absent — the caller
-    /// checks the id). `limit` mirrors
-    /// [`live_range_queries`](Self::live_range_queries): a bind is appended
-    /// after the key when positive. Range reads keep the split rows/count
-    /// shape: a single-statement `COUNT(*) OVER ()` would force a sort over
-    /// the full range into a temp B-tree.
+    /// backends that opt in via
+    /// [`point_single_statement`](Self::point_single_statement)) instead of
+    /// header + rows. The single statement observes one snapshot by
+    /// construction, so header and row can never straddle a rival commit —
+    /// the same contract as the multi-statement `query_batch` path, with no
+    /// process-side exclusion. Always yields exactly one row: the header
+    /// aggregate never goes empty, and the row side is a `LEFT JOIN`
+    /// (all-NULL when the key is absent — the caller checks the id).
+    /// `limit` mirrors [`live_range_queries`](Self::live_range_queries): a
+    /// bind is appended after the key when positive. Range reads keep the
+    /// split rows/count shape: a single-statement `COUNT(*) OVER ()` would
+    /// force a sort over the full range into a temp B-tree.
     fn live_point_sql(keys_only: bool, limit: i64) -> String {
         let cols = if keys_only {
             "id, name, created, deleted, create_revision, prev_revision, lease, version, NULL AS value"
