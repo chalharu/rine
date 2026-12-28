@@ -458,8 +458,17 @@ jobs:
       # base/head fails open to RUN (same gate semantics as perf-gate).
       - name: guard against base==head self-comparison (push to main)
         id: guard
+        # Context values reach the script through env, never through inline
+        # `${{ }}` expansion into the script body (zizmor template-injection
+        # rule): env indirection keeps attacker-controllable contexts out of
+        # the code the runner parses.
+        env:
+          GUARD_BASE: ${{ steps.base.outputs.base_sha }}
+          GUARD_HEAD: ${{ steps.base.outputs.head_sha }}
+          GUARD_EVENT: ${{ github.event_name }}
+          GUARD_REF: ${{ github.ref }}
         run: |
-          out="$(bash scripts/perf-compare-guard.sh --base "${{ steps.base.outputs.base_sha }}" --head "${{ steps.base.outputs.head_sha }}" --event-name "${{ github.event_name }}" --ref "${{ github.ref }}")"
+          out="$(bash scripts/perf-compare-guard.sh --base "$GUARD_BASE" --head "$GUARD_HEAD" --event-name "$GUARD_EVENT" --ref "$GUARD_REF")"
           decision="$(sed -n 1p <<<"$out")"
           reason="$(sed -n 2p <<<"$out")"
           skip=false
@@ -470,8 +479,8 @@ jobs:
             echo ""
             echo "- decision: **$decision**"
             echo "- reason: $reason"
-            echo "- base: \`${{ steps.base.outputs.base_sha }}\`"
-            echo "- head: \`${{ steps.base.outputs.head_sha }}\`"
+            echo "- base: \`$GUARD_BASE\`"
+            echo "- head: \`$GUARD_HEAD\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "guard: decision=$decision ($reason)"
       - uses: dtolnay/rust-toolchain@stable
