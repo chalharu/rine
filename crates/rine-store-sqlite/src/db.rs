@@ -19,7 +19,7 @@ use rine_etcd::{
     error::{Error, Result},
 };
 use rine_store_executor::{Dialect as _, Row, SqlExecutor, SqlValue, UnitToken, check_sql_key};
-use rusqlite::{OptionalExtension as _, ToSql, types::ToSqlOutput};
+use rusqlite::{OptionalExtension as _, ToSql};
 
 use super::dialect::SqliteDialect;
 use tokio::sync::Mutex;
@@ -613,12 +613,12 @@ fn cvt_error(e: rusqlite::Error) -> Error {
 struct Bind<'a>(&'a SqlValue);
 
 impl ToSql for Bind<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self.0 {
-            SqlValue::Int(v) => v.to_sql(),
-            SqlValue::Str(v) => v.to_sql(),
-            SqlValue::Bytes(v) => v.to_sql(),
-            SqlValue::Null => Ok(ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Null)),
+            SqlValue::Int(v) => v.to_sql(a),
+            SqlValue::Str(v) => v.to_sql(a),
+            SqlValue::Bytes(v) => v.to_sql(a),
+            SqlValue::Null => a.assign_null(),
         }
     }
 }
