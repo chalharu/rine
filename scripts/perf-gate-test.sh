@@ -59,6 +59,9 @@ decide "docs" SKIP README.md
 # The perf label forces a run whatever the paths say.
 decide "perf" RUN README.md
 decide "perf,docs" RUN rine-docs/guide.md
+# Label order does not matter: perf anywhere in the list forces RUN
+# (the CI caller joins labels with ",", never with spaces).
+decide "docs,perf" RUN README.md
 
 # An actually empty change set skips (nothing to prove); the CI caller
 # never feeds an undeterminable listing here — it runs directly instead.
