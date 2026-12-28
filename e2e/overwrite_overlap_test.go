@@ -46,7 +46,11 @@ func TestOverwriteReadWindowOverlap(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	w, r, window := runOverlapWindow(ctx, 4, writeKeys, writeOp, 8, readKeys, readOp, budgets)
+	w, r, window := runOverlapWindow(ctx, overlapConfig{
+		writes:  overlapSide{workers: 4, keys: writeKeys, op: writeOp},
+		reads:   overlapSide{workers: 8, keys: readKeys, op: readOp},
+		budgets: budgets,
+	})
 
 	if w.outcome.err != nil {
 		t.Fatalf("writer error: %v", w.outcome.err)
@@ -139,7 +143,11 @@ func TestOverwriteReadWindowPropagatesWriteError(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	w, r, _ := runOverlapWindow(ctx, 2, writeKeys, writeOp, 2, readKeys, readOp, budgets)
+	w, r, _ := runOverlapWindow(ctx, overlapConfig{
+		writes:  overlapSide{workers: 2, keys: writeKeys, op: writeOp},
+		reads:   overlapSide{workers: 2, keys: readKeys, op: readOp},
+		budgets: budgets,
+	})
 	if w.outcome.err == nil {
 		t.Fatal("writer error must surface on the writer outcome")
 	}

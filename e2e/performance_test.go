@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -238,6 +237,121 @@ type overlapOutcome struct {
 	ops     int
 }
 
+// overlapSide bundles one side's worker fan-out for the shared-window
+// measurement below: how many workers, which keys, and what one op does.
+type overlapSide struct {
+	workers int
+	keys    []string
+	op      func(context.Context, string) error
+}
+
+// overlapConfig bundles the shared-window measurement's inputs. A struct
+// (not a long parameter list) so the entry point stays within the
+// project's function-parameter budget.
+type overlapConfig struct {
+	writes  overlapSide
+	reads   overlapSide
+	budgets perfBudgets
+}
+
+// One writer pass over the side's keys (each key exactly once), fanning out
+// over its workers. Split out of runOverlapWindow to keep each function's
+// cognitive complexity within the project's budget.
+func overlapWriteOnce(run context.Context, stop context.CancelCauseFunc, side overlapSide, opTimeout time.Duration) ([]time.Duration, error) {
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+	per := make([][]time.Duration, side.workers)
+	for worker := range side.workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := worker; i < len(side.keys) && run.Err() == nil; i += side.workers {
+				rpc, done := context.WithTimeout(run, opTimeout)
+				sent := time.Now()
+				err := side.op(rpc, side.keys[i])
+				lat := time.Since(sent)
+				done()
+				if err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					stop(err)
+					return
+				}
+				per[worker] = append(per[worker], lat)
+			}
+		}(worker)
+	}
+	wg.Wait()
+	var lat []time.Duration
+	for _, p := range per {
+		lat = append(lat, p...)
+	}
+	select {
+	case err := <-errCh:
+		return lat, err
+	default:
+		return lat, nil
+	}
+}
+
+// Reader loop until the writers finish, fanning out over its workers and
+// cycling over the keys. Split out of runOverlapWindow for the same reason
+// as overlapWriteOnce.
+func overlapReadUntilDone(run context.Context, stop context.CancelCauseFunc, side overlapSide, opTimeout time.Duration, writerDone <-chan struct{}) ([]time.Duration, int64, error) {
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+	per := make([][]time.Duration, side.workers)
+	counts := make([]int64, side.workers)
+	for worker := range side.workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := worker; ; i += side.workers {
+				select {
+				case <-writerDone:
+					return
+				default:
+				}
+				if run.Err() != nil {
+					return
+				}
+				rpc, done := context.WithTimeout(run, opTimeout)
+				sent := time.Now()
+				err := side.op(rpc, side.keys[i%len(side.keys)])
+				lat := time.Since(sent)
+				done()
+				if err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					stop(err)
+					return
+				}
+				per[worker] = append(per[worker], lat)
+				counts[worker]++
+			}
+		}(worker)
+	}
+	wg.Wait()
+	var lat []time.Duration
+	for _, p := range per {
+		lat = append(lat, p...)
+	}
+	var n int64
+	for _, c := range counts {
+		n += c
+	}
+	select {
+	case err := <-errCh:
+		return lat, n, err
+	default:
+		return lat, n, nil
+	}
+}
+
 // runOverlapWindow runs writers (each key exactly once) and readers (looping
 // over the keys until the writers finish) from one shared start barrier, and
 // measures both sides over the same window [start, writers-done]. Overlap is
@@ -246,136 +360,56 @@ type overlapOutcome struct {
 // covered the same way — it simply completes fewer looping passes, while the
 // window still spans the full writer duration. Any op error cancels the other
 // side and surfaces on both outcomes.
-func runOverlapWindow(
-	parent context.Context,
-	writeWorkers int, writeKeys []string, writeOp func(context.Context, string) error,
-	readWorkers int, readKeys []string, readOp func(context.Context, string) error,
-	budgets perfBudgets,
-) (w overlapOutcome, r overlapOutcome, window time.Duration) {
+func runOverlapWindow(parent context.Context, cfg overlapConfig) (w overlapOutcome, r overlapOutcome, window time.Duration) {
 	run, stop := context.WithCancelCause(parent)
 	defer stop(nil)
 	start := make(chan struct{})
 	writerDone := make(chan struct{})
 
-	var wLat []time.Duration
-	var rLat []time.Duration
-	var readOps atomic.Int64
+	type writeRes struct {
+		lat []time.Duration
+		err error
+	}
+	type readRes struct {
+		lat []time.Duration
+		ops int64
+		err error
+	}
 
 	// Writers: one pass over the keys, then close writerDone to release
 	// the readers. The window ends here.
-	writeErr := make(chan error, 1)
+	writeCh := make(chan writeRes, 1)
 	go func() {
 		defer close(writerDone)
 		<-start
-		var wg sync.WaitGroup
-		errCh := make(chan error, 1)
-		per := make([][]time.Duration, writeWorkers)
-		for worker := range writeWorkers {
-			wg.Add(1)
-			go func(worker int) {
-				defer wg.Done()
-				for i := worker; i < len(writeKeys) && run.Err() == nil; i += writeWorkers {
-					rpc, done := context.WithTimeout(run, budgets.opTimeout)
-					sent := time.Now()
-					err := writeOp(rpc, writeKeys[i])
-					lat := time.Since(sent)
-					done()
-					if err != nil {
-						select {
-						case errCh <- err:
-						default:
-						}
-						stop(err)
-						return
-					}
-					per[worker] = append(per[worker], lat)
-				}
-			}(worker)
-		}
-		wg.Wait()
-		for _, p := range per {
-			wLat = append(wLat, p...)
-		}
-		select {
-		case err := <-errCh:
-			writeErr <- err
-		default:
-			writeErr <- nil
-		}
+		lat, err := overlapWriteOnce(run, stop, cfg.writes, cfg.budgets.opTimeout)
+		writeCh <- writeRes{lat, err}
 	}()
 
 	// Readers: loop until the writers finish, so the fast side never idles
 	// while the slow side is still under pressure.
-	readErr := make(chan error, 1)
+	readCh := make(chan readRes, 1)
 	go func() {
 		<-start
-		var wg sync.WaitGroup
-		errCh := make(chan error, 1)
-		per := make([][]time.Duration, readWorkers)
-		counts := make([]int64, readWorkers)
-		for worker := range readWorkers {
-			wg.Add(1)
-			go func(worker int) {
-				defer wg.Done()
-				for i := worker; ; i += readWorkers {
-					select {
-					case <-writerDone:
-						return
-					default:
-					}
-					if run.Err() != nil {
-						return
-					}
-					rpc, done := context.WithTimeout(run, budgets.opTimeout)
-					sent := time.Now()
-					err := readOp(rpc, readKeys[i%len(readKeys)])
-					lat := time.Since(sent)
-					done()
-					if err != nil {
-						select {
-						case errCh <- err:
-						default:
-						}
-						stop(err)
-						return
-					}
-					per[worker] = append(per[worker], lat)
-					counts[worker]++
-				}
-			}(worker)
-		}
-		wg.Wait()
-		for _, p := range per {
-			rLat = append(rLat, p...)
-		}
-		var n int64
-		for _, c := range counts {
-			n += c
-		}
-		readOps.Store(n)
-		select {
-		case err := <-errCh:
-			readErr <- err
-		default:
-			readErr <- nil
-		}
+		lat, n, err := overlapReadUntilDone(run, stop, cfg.reads, cfg.budgets.opTimeout, writerDone)
+		readCh <- readRes{lat, n, err}
 	}()
 
 	t0 := time.Now()
 	close(start)
-	wErr := <-writeErr
+	wres := <-writeCh
 	window = time.Since(t0)
 	// Freeze the window at writers-done: late reader bookkeeping after
 	// writerDone must not stretch either side's rate window.
-	rErr := <-readErr
+	rres := <-readCh
 
-	w.outcome.rate, w.outcome.p50, w.outcome.p95, w.outcome.p99 = summarizeLatencies(wLat, window)
-	w.outcome.err = wErr
-	w.ops = len(writeKeys)
-	r.outcome.rate, r.outcome.p50, r.outcome.p95, r.outcome.p99 = summarizeLatencies(rLat, window)
-	r.outcome.err = rErr
-	r.ops = int(readOps.Load())
-	if ctxErr := context.Cause(run); ctxErr != nil && wErr == nil && rErr == nil {
+	w.outcome.rate, w.outcome.p50, w.outcome.p95, w.outcome.p99 = summarizeLatencies(wres.lat, window)
+	w.outcome.err = wres.err
+	w.ops = len(cfg.writes.keys)
+	r.outcome.rate, r.outcome.p50, r.outcome.p95, r.outcome.p99 = summarizeLatencies(rres.lat, window)
+	r.outcome.err = rres.err
+	r.ops = int(rres.ops)
+	if ctxErr := context.Cause(run); ctxErr != nil && wres.err == nil && rres.err == nil {
 		w.outcome.err = ctxErr
 		r.outcome.err = ctxErr
 	}
@@ -417,7 +451,11 @@ func (f *perfFixture) overwriteReadPhase() {
 				t.Fatal(err)
 			}
 		}
-		w, r, window := runOverlapWindow(ctx, 4, keys, f.overwriteOp, 8, keys, f.mixedGetOp, f.budgets)
+		w, r, window := runOverlapWindow(ctx, overlapConfig{
+			writes:  overlapSide{workers: 4, keys: keys, op: f.overwriteOp},
+			reads:   overlapSide{workers: 8, keys: keys, op: f.mixedGetOp},
+			budgets: f.budgets,
+		})
 		noError(t, w.outcome.err)
 		noError(t, r.outcome.err)
 		t.Logf("mixed read/write over shared %.0fms window: overwrite %.1f ops/s (p50=%v p95=%v p99=%v) + get %.1f ops/s (p50=%v p95=%v p99=%v, %d reads)",
@@ -1018,59 +1056,37 @@ func TestPerformance(t *testing.T) {
 		} else if phaseEnabled(enabled, "Get") {
 			t.Fatal("ETCD_PERF_PHASES enables Get without Put, but Get reads Put's keys; enable both")
 		}
-		if phaseEnabled(enabled, "Txn") {
-			f.txnPhase()
+		// Table-driven so the phase filter adds one branch per phase
+		// instead of one nesting level each: straight-line code stays
+		// within the project's cognitive-complexity budget no matter how
+		// many phases the suite grows to.
+		phases := []struct {
+			name string
+			run  func()
+		}{
+			{"Txn", f.txnPhase},
+			{"TxnWide", f.txnWidePhase},
+			{"Overwrite1", func() { f.overwritePhase("Overwrite1", 1, 200) }},
+			{"Overwrite8", func() { f.overwritePhase("Overwrite8", 8, 1000) }},
+			{"OverwriteRead", f.overwriteReadPhase},
+			{"DeleteSeq", f.deleteSeqPhase},
+			{"DeleteCAS", f.deleteCASPhase},
+			{"GrownOverwrite", f.grownOverwritePhase},
+			{"GrownDelete", f.grownDeletePhase},
+			{"MirrorSweep", f.mirrorSweepPhase},
+			{"CAS", func() { f.casRun("CAS", 1, 200) }},
+			{"CASParallel", func() { f.casRun("CASParallel", 8, 200) }},
+			{"Get", f.getPhase},
+			{"Range", f.rangePhase},
+			{"GetList", f.getListPhase},
+			{"Watch", f.watchPhase},
+			{"WatchFanout", f.watchFanoutPhase},
+			{"LeaseExpiry", f.leaseExpiryPhase},
 		}
-		if phaseEnabled(enabled, "TxnWide") {
-			f.txnWidePhase()
-		}
-		if phaseEnabled(enabled, "Overwrite1") {
-			f.overwritePhase("Overwrite1", 1, 200)
-		}
-		if phaseEnabled(enabled, "Overwrite8") {
-			f.overwritePhase("Overwrite8", 8, 1000)
-		}
-		if phaseEnabled(enabled, "OverwriteRead") {
-			f.overwriteReadPhase()
-		}
-		if phaseEnabled(enabled, "DeleteSeq") {
-			f.deleteSeqPhase()
-		}
-		if phaseEnabled(enabled, "DeleteCAS") {
-			f.deleteCASPhase()
-		}
-		if phaseEnabled(enabled, "GrownOverwrite") {
-			f.grownOverwritePhase()
-		}
-		if phaseEnabled(enabled, "GrownDelete") {
-			f.grownDeletePhase()
-		}
-		if phaseEnabled(enabled, "MirrorSweep") {
-			f.mirrorSweepPhase()
-		}
-		if phaseEnabled(enabled, "CAS") {
-			f.casRun("CAS", 1, 200)
-		}
-		if phaseEnabled(enabled, "CASParallel") {
-			f.casRun("CASParallel", 8, 200)
-		}
-		if phaseEnabled(enabled, "Get") {
-			f.getPhase()
-		}
-		if phaseEnabled(enabled, "Range") {
-			f.rangePhase()
-		}
-		if phaseEnabled(enabled, "GetList") {
-			f.getListPhase()
-		}
-		if phaseEnabled(enabled, "Watch") {
-			f.watchPhase()
-		}
-		if phaseEnabled(enabled, "WatchFanout") {
-			f.watchFanoutPhase()
-		}
-		if phaseEnabled(enabled, "LeaseExpiry") {
-			f.leaseExpiryPhase()
+		for _, ph := range phases {
+			if phaseEnabled(enabled, ph.name) {
+				ph.run()
+			}
 		}
 	})
 }
