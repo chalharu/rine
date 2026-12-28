@@ -201,6 +201,14 @@ jobs:
             cat "$reference_dir/etcd.log"
             exit 1
           fi
+      # Overlap-window and phase-filter unit tests (no server needed, <1s):
+      # pin the OverwriteRead shared-window guarantee and the loud
+      # ETCD_PERF_PHASES parsing next to the suite that uses them.
+      - name: overlap-window and phase-filter unit tests
+        working-directory: e2e
+        env:
+          GOTOOLCHAIN: auto
+        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases)$' .
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log
@@ -427,11 +435,14 @@ jobs:
     steps:
       - *checkout
       - name: materialize base (origin/main) via worktree
+        id: base
         run: |
           git fetch --deepen=50 origin "$GITHUB_SHA"
           git fetch --depth=50 origin main
           BASE_SHA="$(git rev-parse origin/main)"
           echo "perf base: origin/main at $BASE_SHA (head: $GITHUB_SHA)"
+          echo "base_sha=$BASE_SHA" >>"$GITHUB_OUTPUT"
+          echo "head_sha=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
           git worktree add base "$BASE_SHA"
           {
             echo "## perf-compare base"
@@ -439,6 +450,39 @@ jobs:
             echo "- base: origin/main at \`$BASE_SHA\`"
             echo "- head: \`$GITHUB_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
+      # Push to main makes base==head (origin/main IS the new head): a
+      # base-vs-head comparison there is a meaningless self-comparison, so
+      # this guard skips the builds and runs loudly instead of burning two
+      # release builds to measure noise. The performance proof stays on the
+      # PR runs; it never moves to the post-merge run. An undeterminable
+      # base/head fails open to RUN (same gate semantics as perf-gate).
+      - name: guard against base==head self-comparison (push to main)
+        id: guard
+        # Context values reach the script through env, never through inline
+        # `${{ }}` expansion into the script body (zizmor template-injection
+        # rule): env indirection keeps attacker-controllable contexts out of
+        # the code the runner parses.
+        env:
+          GUARD_BASE: ${{ steps.base.outputs.base_sha }}
+          GUARD_HEAD: ${{ steps.base.outputs.head_sha }}
+          GUARD_EVENT: ${{ github.event_name }}
+          GUARD_REF: ${{ github.ref }}
+        run: |
+          out="$(bash scripts/perf-compare-guard.sh --base "$GUARD_BASE" --head "$GUARD_HEAD" --event-name "$GUARD_EVENT" --ref "$GUARD_REF")"
+          decision="$(sed -n 1p <<<"$out")"
+          reason="$(sed -n 2p <<<"$out")"
+          skip=false
+          [[ $decision == SKIP ]] && skip=true
+          echo "skip=$skip" >>"$GITHUB_OUTPUT"
+          {
+            echo "## perf-compare guard"
+            echo ""
+            echo "- decision: **$decision**"
+            echo "- reason: $reason"
+            echo "- base: \`$GUARD_BASE\`"
+            echo "- head: \`$GUARD_HEAD\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "guard: decision=$decision ($reason)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -456,11 +500,14 @@ jobs:
           echo "Oracle XE did not open port 1521 in time"
           exit 1
       - name: build head (release)
+        if: steps.guard.outputs.skip != 'true'
         run: cargo build --release --locked -p rine
       - name: build base (release)
+        if: steps.guard.outputs.skip != 'true'
         working-directory: base
         run: cargo build --release --locked -p rine
       - name: download upstream etcd (release, pinned)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           curl -sL --proto '=https' --tlsv1.2 https://github.com/etcd-io/etcd/releases/download/v3.5.35/etcd-v3.5.35-linux-amd64.tar.gz -o /tmp/etcd.tgz
           tar xzf /tmp/etcd.tgz -C /tmp
@@ -473,8 +520,10 @@ jobs:
       # Runs only when the perf-gate job says so (perf paths or `perf`
       # label); the gate summary records the reason each time.
       - name: install oracledb (perf oracle reset only)
+        if: steps.guard.outputs.skip != 'true'
         run: pip install --quiet --only-binary ":all:" oracledb==26.2.0
       - name: compare on SQLite
+        if: steps.guard.outputs.skip != 'true'
         env:
           BACKEND: sqlite
           HEAD_RINE: ./target/release/rine
@@ -486,6 +535,7 @@ jobs:
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-sqlite.log
           { echo "## perf-compare (SQLite, release)"; sed -n '/### median/,$p' /tmp/perf-sqlite.log; } >> "$GITHUB_STEP_SUMMARY"
       - name: compare on Oracle XE
+        if: steps.guard.outputs.skip != 'true'
         env:
           BACKEND: oracle
           HEAD_RINE: ./target/release/rine
@@ -496,6 +546,18 @@ jobs:
         run: |
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-oracle.log
           { echo "## perf-compare (Oracle XE, release)"; sed -n '/### median/,$p' /tmp/perf-oracle.log; } >> "$GITHUB_STEP_SUMMARY"
+      # TASK-4 tail sweep (head release only, knobs vary): TxnWide p50/p95/p99
+      # across prefetch widths 2/4/8 at pool 16 plus pool 32 at width 4
+      # (round-robin repeats, DB reset per run). Same runner as the
+      # comparison above; numbers are CI-XE only, never production claims.
+      - name: sweep TxnWide knobs on Oracle XE (TASK-4)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          HEAD_RINE: ./target/release/rine
+          GOTOOLCHAIN: auto
+        run: |
+          bash scripts/perf-sweep-xe.sh 2>&1 | tee /tmp/perf-sweep-xe.log
+          { echo "## perf-sweep-xe (TxnWide tail, head release)"; sed -n '/### sweep/,/perf-sweep-xe done/p' /tmp/perf-sweep-xe.log; } >> "$GITHUB_STEP_SUMMARY"
   sonarcloud:
     name: SonarCloud analysis
     runs-on: ubuntu-latest

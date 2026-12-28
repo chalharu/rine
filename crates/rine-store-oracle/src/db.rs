@@ -37,6 +37,13 @@ use rine_store_executor::{Row, SqlExecutor, SqlValue, UnitToken, check_sql_key};
 /// At most this many concurrent Oracle sessions (small-XE friendly);
 /// extra checkouts wait instead of failing, which backpressures bursts.
 const POOL_MAX_SESSIONS: usize = 16;
+/// Hard ceiling for the `RINE_POOL_MAX_SESSIONS` measurement knob. Permits
+/// bound open sessions, so an unbounded value lets a typo'd env flood XE
+/// with hundreds of concurrent sessions. The default (16) and the sweep
+/// point (32) sit far below this ceiling, so hitting it is operator error,
+/// not tuning — hence loud refusal in [`parse_pool_max_sessions`] instead
+/// of a silent clamp that would hide the typo.
+const MAX_POOL_SESSIONS: usize = 64;
 /// Sessions established in parallel at startup so the first burst never
 /// pays serial connect latency.
 const POOL_WARM_SESSIONS: usize = 8;
@@ -85,12 +92,21 @@ struct SessionPool {
 }
 
 /// Parse the `RINE_POOL_MAX_SESSIONS` override: a positive integer wins,
-/// anything else (unset, unparsable, zero) keeps `default`. Pure for unit
-/// tests; the env read lives in [`SessionPool::new`].
+/// anything else (unset, unparsable, zero) keeps `default`. Values above
+/// [`MAX_POOL_SESSIONS`] panic loudly instead of flooding Oracle with
+/// unbounded sessions. Pure for unit tests; the env read lives in
+/// [`SessionPool::new`].
 fn parse_pool_max_sessions(raw: Option<&str>, default: usize) -> usize {
-    raw.and_then(|v| v.parse::<usize>().ok())
+    let parsed = raw
+        .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(default)
+        .unwrap_or(default);
+    assert!(
+        parsed <= MAX_POOL_SESSIONS,
+        "RINE_POOL_MAX_SESSIONS={parsed} exceeds maximum {MAX_POOL_SESSIONS} \
+         (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
+    );
+    parsed
 }
 
 impl SessionPool {
@@ -98,7 +114,8 @@ impl SessionPool {
         // Measurement knob for the wide-transaction tail (see the prefetch
         // width knob): a sweep needs no rebuild. The default stays 16
         // (small-XE friendly); a typo'd env falls back instead of wedging
-        // the pool at zero permits.
+        // the pool at zero permits, while a value above 64 panics loudly
+        // (see MAX_POOL_SESSIONS) instead of flooding XE.
         let max = parse_pool_max_sessions(
             std::env::var("RINE_POOL_MAX_SESSIONS").ok().as_deref(),
             POOL_MAX_SESSIONS,
@@ -1195,9 +1212,26 @@ mod tests {
         assert_eq!(parse_pool_max_sessions(None, 16), 16);
         assert_eq!(parse_pool_max_sessions(Some("32"), 16), 32);
         assert_eq!(parse_pool_max_sessions(Some("1"), 16), 1);
+        assert_eq!(parse_pool_max_sessions(Some("64"), 16), 64);
         assert_eq!(parse_pool_max_sessions(Some("0"), 16), 16);
         assert_eq!(parse_pool_max_sessions(Some("lots"), 16), 16);
         assert_eq!(parse_pool_max_sessions(Some(""), 16), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn pool_max_sessions_override_rejects_values_above_the_ceiling() {
+        // Loud refusal, not a silent clamp: hundreds of sessions would
+        // flood small XE, so operator error must surface, never hide.
+        let _ = parse_pool_max_sessions(Some("65"), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn pool_max_sessions_override_rejects_huge_values() {
+        // The unbounded-knob failure mode from the review: a typo with
+        // several zeros must not widen the pool without bound.
+        let _ = parse_pool_max_sessions(Some("1000000"), 16);
     }
 
     #[test]

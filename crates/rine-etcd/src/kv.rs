@@ -200,14 +200,31 @@ impl BuiltJob {
     }
 }
 
+/// Hard ceiling for the `RINE_PREFETCH_WIDTH` measurement knob. A chunk
+/// spawns one concurrent backend read per key, each holding a pooled
+/// session on Oracle: an unbounded width lets a typo'd env fan a single
+/// 512-key round into hundreds of concurrent sessions and convoy the pool.
+/// The default (4) and the sweep range (2-8) sit far below this ceiling,
+/// so hitting it is operator error, not tuning — hence loud refusal below
+/// instead of a silent clamp that would hide the typo.
+const MAX_PREFETCH_WIDTH: usize = 64;
+
 /// Parse the `RINE_PREFETCH_WIDTH` override: a positive integer wins,
-/// anything else (unset, unparsable, zero) keeps `default`. Pure for unit
-/// tests; the env read lives in
+/// anything else (unset, unparsable, zero) keeps `default`. Values above
+/// [`MAX_PREFETCH_WIDTH`] panic loudly instead of widening the pool
+/// without bound. Pure for unit tests; the env read lives in
 /// [`prefetch_width`](KvService::prefetch_width).
 fn parse_prefetch_width(raw: Option<&str>, default: usize) -> usize {
-    raw.and_then(|v| v.parse::<usize>().ok())
+    let parsed = raw
+        .and_then(|v| v.parse::<usize>().ok())
         .filter(|&w| w >= 1)
-        .unwrap_or(default)
+        .unwrap_or(default);
+    assert!(
+        parsed <= MAX_PREFETCH_WIDTH,
+        "RINE_PREFETCH_WIDTH={parsed} exceeds maximum {MAX_PREFETCH_WIDTH} \
+         (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
+    );
+    parsed
 }
 
 /// Lease transitions of committed events: `(key, old lease, new lease)` for
@@ -1284,8 +1301,9 @@ impl KvService {
 
     /// Effective prefetch width: `RINE_PREFETCH_WIDTH` overrides the default
     /// (measurement knob for the wide-transaction tail; unset, unparsable,
-    /// or < 1 falls back to the default). Read per prefetch round, so a
-    /// sweep needs no rebuild and no restart beyond the next round.
+    /// or < 1 falls back to the default; above 64 panics loudly — see
+    /// [`MAX_PREFETCH_WIDTH`]). Read per prefetch round, so a sweep needs
+    /// no rebuild and no restart beyond the next round.
     fn prefetch_width() -> usize {
         parse_prefetch_width(
             std::env::var("RINE_PREFETCH_WIDTH").ok().as_deref(),
@@ -2842,10 +2860,28 @@ mod eval_tests {
         assert_eq!(parse_prefetch_width(None, 4), 4);
         assert_eq!(parse_prefetch_width(Some("8"), 4), 8);
         assert_eq!(parse_prefetch_width(Some("1"), 4), 1);
+        assert_eq!(parse_prefetch_width(Some("64"), 4), 64);
         assert_eq!(parse_prefetch_width(Some("0"), 4), 4);
         assert_eq!(parse_prefetch_width(Some("wide"), 4), 4);
         assert_eq!(parse_prefetch_width(Some(""), 4), 4);
         assert_eq!(parse_prefetch_width(Some("-2"), 4), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn prefetch_width_override_rejects_values_above_the_ceiling() {
+        // Loud refusal, not a silent clamp: a huge width would fan one
+        // round into hundreds of concurrent backend reads and convoy the
+        // Oracle pool, so operator error must surface, never hide.
+        let _ = parse_prefetch_width(Some("65"), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn prefetch_width_override_rejects_huge_values() {
+        // The unbounded-knob failure mode from the review: a typo with
+        // several zeros must not widen concurrency without bound.
+        let _ = parse_prefetch_width(Some("1000000"), 4);
     }
 
     /// Strict delegate for collection tests: permissive in-memory reads,

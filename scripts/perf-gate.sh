@@ -23,8 +23,9 @@
 # - e2e/ — the performance client itself
 # - any Cargo.toml / Cargo.lock — dependency changes can shift codegen/perf
 # - .github/workflows/ — this gating and the harness must be exercised
-# - scripts/perf-compare.sh, scripts/perf-gate*.sh, scripts/xe-reset*.py —
-#   harness changes must be exercised by the harness
+# - scripts/perf-compare.sh, scripts/perf-gate*.sh,
+#   scripts/perf-compare-guard.sh, scripts/perf-sweep-xe.sh,
+#   scripts/xe-reset*.py — harness changes must be exercised by the harness
 # Anything else (docs, conformance-only helpers, unrelated scripts) skips.
 # A `perf` label forces a run regardless of paths.
 set -uo pipefail
@@ -84,6 +85,7 @@ for f in "${FILES[@]}"; do
   crates/rine-store-*/* | crates/rine-etcd/* | crates/rine/* | e2e/* | \
     Cargo.toml | Cargo.lock | */Cargo.toml | */Cargo.lock | \
     .github/workflows/* | scripts/perf-compare.sh | scripts/perf-gate.sh | \
+    scripts/perf-compare-guard.sh | scripts/perf-sweep-xe.sh | \
     scripts/perf-gate-test.sh | scripts/xe-reset.py | scripts/xe-reset-guard-test.py)
     MATCHED="$f"
     break
