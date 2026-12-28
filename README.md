@@ -250,16 +250,16 @@ like apiserver's steady-state writes) and their conditions:
 | --- | --- | --- | --- | --- |
 | Put | 8 | 1 Put | none (partitioned keys) | bulk write throughput |
 | Txn | 8 | 1 Txn (compare+put/get) | none | guarded-write path |
-| TxnWide | 8 | 1 Txn (compare + 10 puts) | none | wide-transaction prefetch + group commit tail |
-| Overwrite1 | 1 | 1 Put (existing key) | none | solo-overwrite latency |
-| Overwrite8 | 8 | 1 Put (existing key) | none | parallel overwrites, solo-path serialization |
-| OverwriteRW | 4 write | 1 Put (existing key) | shared keys with GetRW | overwrites under concurrent reads |
-| GetRW | 8 read | 1 Get | shared keys with OverwriteRW | point reads under concurrent overwrites |
+| TxnWide | 8 | 1 Txn (compare+10 puts) | none | wide prefetch, commit tail |
+| Overwrite1 | 1 | 1 Put (existing) | none | solo-overwrite latency |
+| Overwrite8 | 8 | 1 Put (existing) | none | parallel solo overwrites |
+| OverwriteRW | 4 write | 1 Put (existing) | w/ GetRW | writes under reads |
+| GetRW | 8 read | 1 Get | shared w/ OverwriteRW | point reads under writes |
 | DeleteSeq | 1 | 1 DeleteRange | none | sequential delete latency |
-| DeleteCAS | 1 | Get + conditional Txn delete | none | guarded delete path |
-| GrownOverwrite | 1 | 1 Put on 2000-version history | none | history-independent overwrite |
-| GrownDelete | 1 | delete cycles on 2000-version history | none | history-independent delete |
-| MirrorSweep | 1 | 1 Put x 2000 keys (existing) | none | mirror re-run sweep throughput |
+| DeleteCAS | 1 | Get + cond. Txn delete | none | guarded delete path |
+| GrownOverwrite | 1 | 1 Put, history 2000 | none | history-independent put |
+| GrownDelete | 1 | delete cycles, history 2000 | none | history-free delete |
+| MirrorSweep | 1 | 1 Put x 2000 keys | none | mirror re-run sweep |
 | CAS | 1 | Get + conditional Put | none | apiserver steady-state CAS latency |
 | CASParallel | 8 | Get + conditional Put | none | CAS under read parallelism |
 | Get | 8 | 1 Get | none | point-read throughput |
