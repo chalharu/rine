@@ -132,6 +132,56 @@ pub trait Dialect: Send + Sync + 'static {
         (rows, count)
     }
 
+    /// Single-statement point read: header plus the live row in one result
+    /// row, so a point Get costs one statement (one server round trip on
+    /// pooled backends) instead of header + rows. The single statement
+    /// observes one snapshot by construction, so header and row can never
+    /// straddle a rival commit — the same contract as the multi-statement
+    /// `query_batch` path, with no process-side exclusion. Always yields
+    /// exactly one row: the header aggregate never goes empty, and the row
+    /// side is a `LEFT JOIN` (all-NULL when the key is absent — the caller
+    /// checks the id). `limit` mirrors
+    /// [`live_range_queries`](Self::live_range_queries): a bind is appended
+    /// after the key when positive. Range reads keep the split rows/count
+    /// shape: a single-statement `COUNT(*) OVER ()` would force a sort over
+    /// the full range into a temp B-tree.
+    fn live_point_sql(keys_only: bool, limit: i64) -> String {
+        let cols = if keys_only {
+            "id, name, created, deleted, create_revision, prev_revision, lease, version, NULL AS value"
+        } else {
+            Self::cols()
+        };
+        let rcols = cols
+            .split(", ")
+            .map(|c| {
+                if c == "NULL AS value" {
+                    c.to_string()
+                } else {
+                    format!("r.{c}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bind = Self::bind(1);
+        let lim = if limit > 0 {
+            Self::row_limit(2)
+        } else {
+            String::new()
+        };
+        format!(
+            "SELECT h.rev, {rcols} FROM (SELECT {rev} AS rev FROM rine) h \
+             LEFT JOIN (SELECT {cols} FROM rine WHERE name = {bind} AND deleted = 0 \
+             ORDER BY name, id{lim}) r ON 1=1",
+            rev = Self::revision_scalar_sql()
+        )
+    }
+
+    /// Scalar current-revision expression for the single-statement point
+    /// read: the head revision, or 1 on an empty table. An aggregate, so it
+    /// yields exactly one row even on an empty table — the point query's
+    /// `LEFT JOIN` against it always produces its header row.
+    fn revision_scalar_sql() -> &'static str;
+
     /// Row-limit suffix for [`live_range_queries`](Self::live_range_queries):
     /// `bind` is the 1-based placeholder index following the key binds
     /// (positional `?` dialects ignore it).

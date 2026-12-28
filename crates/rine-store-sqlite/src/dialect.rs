@@ -60,6 +60,10 @@ impl Dialect for SqliteDialect {
         " LIMIT ?".into()
     }
 
+    fn revision_scalar_sql() -> &'static str {
+        "COALESCE(MAX(created), 1)"
+    }
+
     fn bind(_: usize) -> String {
         "?".into()
     }
@@ -188,6 +192,15 @@ mod tests {
         );
         assert!(range_rows.is_none());
         assert!(range_count.is_some());
+        // The single-statement point read binds its key (plus the limit
+        // when positive) positionally, and carries header plus row in one
+        // query; keys-only still blanks the value.
+        let point_sql = SqliteDialect::live_point_sql(false, 0);
+        assert!(point_sql.contains('?'), "{point_sql}");
+        assert!(!point_sql.contains(":1"), "{point_sql}");
+        assert!(point_sql.contains("LEFT JOIN"), "{point_sql}");
+        let point_limited = SqliteDialect::live_point_sql(true, 5);
+        assert!(point_limited.contains("NULL AS value"), "{point_limited}");
         // The point snapshot binds its single key positionally.
         let (point_head, point_prev) = SqliteDialect::commit_point_sql();
         assert!(!point_head.contains(":1"), "{point_head}");
