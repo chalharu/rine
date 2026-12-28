@@ -80,6 +80,14 @@ impl Dialect for OracleDialect {
         format!(" FETCH FIRST {} ROWS ONLY", Self::bind(bind))
     }
 
+    fn revision_scalar_sql() -> &'static str {
+        "NVL(MAX(created), 1)"
+    }
+
+    fn point_single_statement() -> bool {
+        true
+    }
+
     /// Head plus one key's latest row, both as indexed point lookups
     /// (no history-sized `GROUP BY`).
     fn commit_point_sql() -> (&'static str, &'static str) {
@@ -196,6 +204,16 @@ mod tests {
         );
         assert!(range_rows.is_none());
         assert!(range_count.is_some());
+        // The single-statement point read binds its key (plus the limit
+        // when positive) Oracle-style, and carries header plus row in one
+        // query.
+        let point_sql = OracleDialect::live_point_sql(false, 0);
+        assert!(point_sql.contains(":1"), "{point_sql}");
+        assert!(!point_sql.contains('?'), "{point_sql}");
+        assert!(point_sql.contains("LEFT JOIN"), "{point_sql}");
+        let point_limited = OracleDialect::live_point_sql(true, 5);
+        assert!(point_limited.contains(":2"), "{point_limited}");
+        assert!(!point_limited.contains('?'), "{point_limited}");
         // The point snapshot binds its single key Oracle-style.
         let (point_head, point_prev) = OracleDialect::commit_point_sql();
         assert!(!point_head.contains('?'), "{point_head}");

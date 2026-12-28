@@ -576,6 +576,13 @@ impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
         opts: &ListOptions,
         unit: Option<UnitToken>,
     ) -> Result<(Revision, Vec<KeyValue>, i64)> {
+        // Point Gets ride one statement (header plus the live row) on
+        // backends that opt in; the rest keep the header/rows batch with
+        // the identical contract. Ranges always keep the split
+        // header/rows/count batch.
+        if matches!(range_end, None | Some([])) && D::point_single_statement() {
+            return self.list_point_latest(prefix, opts, unit).await;
+        }
         let (rows_sql, count_sql) = D::live_range_queries(range_end, opts);
         let mut params = vec![SqlValue::Str(key_str(prefix))];
         if let Some(end) = range_end.filter(|end| !end.is_empty() && *end != [0]) {
@@ -615,6 +622,45 @@ impl<E: SqlExecutor + 'static, D: Dialect> SqlBackend<E, D> {
         } else {
             kvs.len() as i64
         };
+        Ok((revision, kvs, total))
+    }
+
+    /// Point Get in one statement: header plus the live row ride a single
+    /// query, which observes one snapshot by construction — header and row
+    /// can never straddle a rival commit, with any number of nodes or
+    /// readers, and no process-side exclusion. A missing key still yields
+    /// its header row (all-NULL row columns via the `LEFT JOIN`), so the
+    /// response revision stays exact. Inside a commit unit the statement
+    /// runs on the pinned session and observes the unit's staged writes,
+    /// exactly like the batch path.
+    async fn list_point_latest(
+        &self,
+        prefix: &[u8],
+        opts: &ListOptions,
+        unit: Option<UnitToken>,
+    ) -> Result<(Revision, Vec<KeyValue>, i64)> {
+        let sql = D::live_point_sql(opts.keys_only, opts.limit);
+        let mut params = vec![SqlValue::Str(key_str(prefix))];
+        if opts.limit > 0 {
+            params.push(SqlValue::Int(opts.limit));
+        }
+        let mut results = self
+            .exec
+            .query_batch(unit, vec![(sql, params)])
+            .await?
+            .into_iter();
+        let row = results
+            .next()
+            .and_then(|rows| rows.into_iter().next())
+            .ok_or_else(|| Error::Backend("point read returned no row".into()))?;
+        let revision = row.get_int(0)?.max(1);
+        let mut kvs = Vec::new();
+        if !row.is_null(1) {
+            kvs.push(row_to_kv(&Row {
+                values: row.values[1..].to_vec(),
+            })?);
+        }
+        let total = kvs.len() as i64;
         Ok((revision, kvs, total))
     }
 
@@ -1863,6 +1909,12 @@ mod tests {
         fn row_limit(_: usize) -> String {
             String::new()
         }
+        fn revision_scalar_sql() -> &'static str {
+            "1"
+        }
+        fn point_single_statement() -> bool {
+            true
+        }
         fn commit_state_sql(_names: usize) -> String {
             String::new()
         }
@@ -2868,21 +2920,25 @@ mod tests {
             _unit: Option<UnitToken>,
             statements: Vec<(String, Vec<SqlValue>)>,
         ) -> Result<Vec<Vec<Row>>> {
-            // Point `list` reads (default options) are served from the
-            // stored rows; everything else keeps the commit-state shape.
-            // Exact SQL match: any other option set falls through to the
-            // old behavior and fails loudly in row parsing, never silently.
-            let (rows_sql, count_sql) =
-                TestDialect::live_range_queries(None, &ListOptions::default());
+            // Point `list` reads (default options) ride the single statement
+            // (this dialect opts in) and are served from the stored rows;
+            // everything else keeps the commit-state shape. Exact SQL match:
+            // any other option set falls through to the old behavior and
+            // fails loudly in row parsing, never silently.
+            let point_sql = TestDialect::live_point_sql(false, 0);
             let mut out = Vec::with_capacity(statements.len());
             for (sql, params) in statements {
-                if Some(sql.as_str()) == rows_sql.as_deref() {
-                    out.push(self.serve_list_rows(&params).await);
-                } else if Some(sql.as_str()) == count_sql.as_deref() {
-                    let n = self.serve_list_rows(&params).await.len() as i64;
-                    out.push(vec![Row {
-                        values: vec![SqlValue::Int(n)],
-                    }]);
+                if sql == point_sql {
+                    // Single-statement point read (default options): header
+                    // plus the row in one row, all-NULL row columns when the
+                    // key is absent.
+                    let rev = self.state.lock().await.rev;
+                    let mut values = vec![SqlValue::Int(rev)];
+                    match self.serve_list_rows(&params).await.into_iter().next() {
+                        Some(row) => values.extend(row.values),
+                        None => values.extend((0..9).map(|_| SqlValue::Null)),
+                    }
+                    out.push(vec![Row { values }]);
                 } else {
                     out.push(self.query_all(None, &sql, params).await?);
                 }
@@ -3412,7 +3468,8 @@ mod tests {
 
     /// 指摘1 (store side): latest header/rows/count ride one `query_batch`,
     /// which the executor serves from a single snapshot. A split into
-    /// separate round trips could straddle a rival commit.
+    /// separate round trips could straddle a rival commit. Point reads go
+    /// further and ride a single statement inside that one call.
     #[tokio::test]
     async fn latest_batches_header_rows_count_in_one_call() {
         struct CountingExec {
@@ -3459,9 +3516,27 @@ mod tests {
                 statements: Vec<(String, Vec<SqlValue>)>,
             ) -> Result<Vec<Vec<Row>>> {
                 self.batches.fetch_add(1, Ordering::SeqCst);
+                if statements.len() == 1 {
+                    // Single-statement point read: header plus the row in
+                    // one row.
+                    return Ok(vec![vec![Row {
+                        values: vec![
+                            SqlValue::Int(1),
+                            SqlValue::Int(1),
+                            SqlValue::Str("k".to_string()),
+                            SqlValue::Int(1),
+                            SqlValue::Int(0),
+                            SqlValue::Int(1),
+                            SqlValue::Int(0),
+                            SqlValue::Int(0),
+                            SqlValue::Int(1),
+                            SqlValue::Bytes(b"v".to_vec()),
+                        ],
+                    }]]);
+                }
                 // current_revision + rows (+ count when needed).
                 assert!(
-                    (1..=3).contains(&statements.len()),
+                    (2..=3).contains(&statements.len()),
                     "unexpected batch size {}",
                     statements.len()
                 );

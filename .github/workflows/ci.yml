@@ -426,10 +426,19 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - *checkout
-      - name: materialize base (d693ef9) via worktree
+      - name: materialize base (origin/main) via worktree
         run: |
           git fetch --deepen=50 origin "$GITHUB_SHA"
-          git worktree add base d693ef9
+          git fetch --depth=50 origin main
+          BASE_SHA="$(git rev-parse origin/main)"
+          echo "perf base: origin/main at $BASE_SHA (head: $GITHUB_SHA)"
+          git worktree add base "$BASE_SHA"
+          {
+            echo "## perf-compare base"
+            echo ""
+            echo "- base: origin/main at \`$BASE_SHA\`"
+            echo "- head: \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0

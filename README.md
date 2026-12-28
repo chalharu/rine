@@ -250,6 +250,16 @@ like apiserver's steady-state writes) and their conditions:
 | --- | --- | --- | --- | --- |
 | Put | 8 | 1 Put | none (partitioned keys) | bulk write throughput |
 | Txn | 8 | 1 Txn (compare+put/get) | none | guarded-write path |
+| TxnWide | 8 | 1 Txn (compare+10 puts) | none | wide prefetch, commit tail |
+| Overwrite1 | 1 | 1 Put (existing) | none | solo-overwrite latency |
+| Overwrite8 | 8 | 1 Put (existing) | none | parallel solo overwrites |
+| OverwriteRW | 4 write | 1 Put (existing) | w/ GetRW | writes under reads |
+| GetRW | 8 read | 1 Get | shared w/ OverwriteRW | point reads under writes |
+| DeleteSeq | 1 | 1 DeleteRange | none | sequential delete latency |
+| DeleteCAS | 1 | Get + cond. Txn delete | none | guarded delete path |
+| GrownOverwrite | 1 | 1 Put, history 2000 | none | history-independent put |
+| GrownDelete | 1 | delete cycles, history 2000 | none | history-free delete |
+| MirrorSweep | 1 | 1 Put x 2000 keys | none | mirror re-run sweep |
 | CAS | 1 | Get + conditional Put | none | apiserver steady-state CAS latency |
 | CASParallel | 8 | Get + conditional Put | none | CAS under read parallelism |
 | Get | 8 | 1 Get | none | point-read throughput |
@@ -266,8 +276,12 @@ parsing) and fails on request errors or unexpected results.
 release builds on the same runner, resetting the database before every
 run and alternating the head/base order per round, and prints median
 tables (see the `perf-compare` CI job); numbers are CI-environment only,
-never production claims. LeaseExpiry is polled-quantization noise, so it
-stays in the raw log but out of the median tables.
+never production claims. The base is `origin/main` (the exact commit is
+recorded in the job summary); LeaseExpiry is polled-quantization noise,
+so it stays in the raw log but out of the median tables. Noise bands for
+the 3-run medians: Oracle XE single deltas up to ±50% are noise, SQLite
+up to ±5%; only a sustained sign agreement across runs counts as a real
+effect.
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
 phase. Slow backends (e.g. cloud Oracle over WAN) can raise

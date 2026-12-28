@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -71,6 +71,14 @@ pub struct SqliteDb {
     unit: Arc<std::sync::Mutex<Option<ActiveUnit>>>,
     /// Generation minted for the next unit.
     next_generation: Arc<AtomicU64>,
+    /// Discarded write connection: set when a unit close fails *and* the
+    /// follow-up rollback fails while a transaction is still open. The
+    /// single shared connection cannot be dropped-and-reopened without
+    /// losing an in-memory database, so it is fenced instead — every later
+    /// write/entry fails loudly and the dirty transaction is never
+    /// successfully reused. The Oracle analogue drops the session instead
+    /// of returning it to the pool.
+    poisoned: Arc<AtomicBool>,
 }
 
 /// Percent-decode one URI component (`%XX` → byte). SQLite decodes URI
@@ -312,6 +320,7 @@ impl SqliteDb {
             tx: Arc::new(tokio::sync::Mutex::new(())),
             unit: Arc::new(std::sync::Mutex::new(None)),
             next_generation: Arc::new(AtomicU64::new(1)),
+            poisoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -423,12 +432,38 @@ impl SqliteDb {
         Ok(())
     }
 
+    /// Loud refusal once the write connection has been discarded (see
+    /// `end_unit`): the dirty transaction is never successfully reused.
+    /// `end_unit`'s own closes run through `run_blocking` too, but they
+    /// always pass: poisoning clears the unit and no new unit opens while
+    /// poisoned, so a poisoned database never has an open unit to close.
+    fn check_live(&self) -> Result<()> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::Backend(
+                "sqlite write connection discarded after a failed unit close; restart the process"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn run_blocking<T, F>(&self, op: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&rusqlite::Connection) -> Result<T, rusqlite::Error> + Send + 'static,
     {
+        self.check_live()?;
         Self::run_on(&self.conn, op).await
+    }
+
+    /// Whether the write connection holds no open transaction. Read after a
+    /// failed `ROLLBACK` to decide reuse vs discard: autocommit means clean
+    /// (nothing staged) even though the rollback errored. A failed check
+    /// reads as dirty (fail closed, never reuse on doubt).
+    async fn is_autocommit(&self) -> bool {
+        Self::run_on(&self.conn, |conn| Ok(conn.is_autocommit()))
+            .await
+            .unwrap_or(false)
     }
 
     /// Run `op` on an arbitrary held connection (write or read).
@@ -466,6 +501,7 @@ impl SqliteDb {
     /// without touching the database when a commit unit is already open:
     /// the group path stages there instead.
     async fn fast_commit_one(&self, event: &Event) -> Result<Option<Revision>> {
+        self.check_live()?;
         // Validate before the unit check: the commit entry validates first
         // and a direct call must still refuse keys the column cannot store,
         // even when a unit is open (no silent `None` for unrepresentable
@@ -525,17 +561,39 @@ impl SqliteDb {
     }
 }
 
+/// True for uniqueness violations (UNIQUE or PRIMARY KEY extended codes):
+/// another writer committed first → [`Error::Conflict`]. Every other
+/// `SQLITE_CONSTRAINT` (foreign key, check, not null) is a caller/data bug,
+/// never a writer race — mirroring Oracle, where only ORA-00001 is a
+/// conflict (ORA-02290 check, ORA-02291 foreign key, ORA-01400 not null are
+/// backend failures). Unknown extended codes fail closed to non-unique
+/// (loud backend failure, never a retried-as-conflict write).
+fn is_unique_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_extended_error_code(),
+        Some(code)
+            if code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+    )
+}
+
 /// Classify driver errors at the boundary, where the typed `rusqlite::Error`
 /// is still in scope. Generic code above this layer matches the typed
 /// [`Error`] variants and never parses messages:
-/// - `ConstraintViolation`: another writer committed first → [`Error::Conflict`].
+/// - Unique `ConstraintViolation`: another writer committed first →
+///   [`Error::Conflict`]; other constraints are loud [`Error::Backend`].
 /// - `DatabaseBusy`/`DatabaseLocked`: transient lock conflict.
 /// - Missing table / already-exists have no distinct SQLite codes, so the
 ///   message is inspected here (once, at the boundary) and exposed upwards
 ///   only as [`Error::TableMissing`] / [`Error::AlreadyExists`].
 fn cvt_error(e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::ConstraintViolation) => return Error::Conflict,
+        Some(rusqlite::ErrorCode::ConstraintViolation) if is_unique_violation(&e) => {
+            return Error::Conflict;
+        }
+        Some(rusqlite::ErrorCode::ConstraintViolation) => {
+            return Error::Backend(e.to_string().into());
+        }
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
             return Error::LockContention(e.to_string());
         }
@@ -796,6 +854,21 @@ fn commit_one(conn: &rusqlite::Connection, commit: &SingleCommit) -> Result<Revi
     }
 }
 
+/// Reuse decision after a failed unit `COMMIT` (or explicit `ROLLBACK`):
+/// reuse when the follow-up rollback closed the transaction, or when the
+/// connection is already back in autocommit (the commit failed with no open
+/// transaction, so the follow-up rollback errors too but nothing is
+/// staged). A still-open transaction on a failed rollback discards the
+/// single shared connection (poisoned, never successfully reused) — the
+/// SQLite analogue of dropping an Oracle session instead of returning it
+/// to the pool. Pinned separately from the solo-path `rollback_loud` below
+/// so a future edit to one path cannot silently change the other's
+/// contract: solo callers keep best-effort cleanup with a loud stderr, unit
+/// closes fence a dirty connection loudly through the API.
+fn sqlite_reuse_after_failed_close(rollback_ok: bool, autocommit: bool) -> bool {
+    rollback_ok || autocommit
+}
+
 /// Best-effort ROLLBACK after a failed solo `COMMIT` (or a failed solo
 /// body): without it the transaction stays open and every later write
 /// fails or piles onto it. A failed ROLLBACK means the connection may be
@@ -1001,6 +1074,7 @@ impl SqlExecutor for SqliteDb {
     /// trip on a nested BEGIN. Units never nest: opening a second unit
     /// while one is open is a logic bug and fails loudly.
     async fn begin_unit(&self) -> Result<UnitToken> {
+        self.check_live()?;
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let guard = self.tx.clone().lock_owned().await;
         let r = self
@@ -1047,9 +1121,49 @@ impl SqlExecutor for SqliteDb {
         }
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
         let r = self.run_blocking(move |conn| conn.execute_batch(sql)).await;
-        // Release the scope after the transaction is closed.
-        self.unit.lock().unwrap().take();
-        r
+        match (commit, r) {
+            (_, Ok(())) => {
+                // Release the scope after the transaction is closed.
+                self.unit.lock().unwrap().take();
+                Ok(())
+            }
+            (true, Err(commit_err)) => {
+                // The commit did not land: the transaction is still open,
+                // and every later write would fail or pile onto it. Roll
+                // back so a clean close leaves the connection reusable
+                // instead of holding the failed transaction open.
+                let rollback_ok = Self::run_on(&self.conn, |conn| conn.execute_batch("ROLLBACK"))
+                    .await
+                    .is_ok();
+                // Reusable when the rollback closed the transaction, or
+                // when the connection is already back in autocommit (the
+                // commit failed with no open transaction, so the follow-up
+                // rollback errors too but nothing is staged). Otherwise the
+                // connection is discarded (poisoned): the single shared
+                // connection cannot be dropped-and-reopened without losing
+                // an in-memory database, and a still-open transaction must
+                // never be silently reused. Either way the original commit
+                // failure is loud, never a silent success.
+                let clean =
+                    sqlite_reuse_after_failed_close(rollback_ok, self.is_autocommit().await);
+                // Release the scope after the transaction is closed.
+                self.unit.lock().unwrap().take();
+                if !clean {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
+                Err(commit_err)
+            }
+            (false, Err(rb_err)) => {
+                // Explicit rollback failed: the same discard rule applies —
+                // a still-open transaction must never be silently reused.
+                let clean = self.is_autocommit().await;
+                self.unit.lock().unwrap().take();
+                if !clean {
+                    self.poisoned.store(true, Ordering::SeqCst);
+                }
+                Err(rb_err)
+            }
+        }
     }
 }
 
@@ -1241,6 +1355,41 @@ mod tests {
             "file:/tmp/x.db?cache=private&mode=ro"
         );
         assert_eq!(read_uri_for("file:/tmp/x.db"), "file:/tmp/x.db?mode=ro");
+    }
+
+    #[test]
+    fn failed_close_reused_only_on_clean_rollback_or_autocommit() {
+        // The reuse decision behind the failed-COMMIT path in `end_unit`:
+        // a closed transaction (rollback ok) is reusable, and so is an
+        // already-autocommit connection (COMMIT failed with no open
+        // transaction, so the follow-up ROLLBACK errors too but nothing is
+        // staged). A still-open transaction on a failed rollback discards
+        // the connection — the regression pin for reuse-on-dirty-close.
+        assert!(sqlite_reuse_after_failed_close(true, true));
+        assert!(sqlite_reuse_after_failed_close(true, false));
+        assert!(sqlite_reuse_after_failed_close(false, true));
+        assert!(!sqlite_reuse_after_failed_close(false, false));
+    }
+
+    /// A discarded connection refuses new work loudly: once `end_unit` has
+    /// poisoned the shared connection (failed close plus failed rollback
+    /// with a transaction still open), `begin_unit` and every write entry
+    /// fail instead of silently reusing the dirty transaction.
+    #[tokio::test]
+    async fn discarded_connection_refuses_new_work_loudly() {
+        use rine_store_executor::SqlExecutor;
+
+        let db = SqliteDb::open_in_memory().unwrap();
+        db.poisoned.store(true, Ordering::SeqCst);
+        for err in [
+            db.begin_unit().await.unwrap_err(),
+            db.execute(None, "SELECT 1", vec![]).await.unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("discarded"),
+                "expected the discard to surface loudly, got {err:?}"
+            );
+        }
     }
 
     /// A failed solo `COMMIT` (or body) must leave a usable connection:
