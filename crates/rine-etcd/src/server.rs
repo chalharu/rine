@@ -120,7 +120,7 @@ impl EtcdServer {
                 backend.clone(),
                 writes,
                 metrics.clone(),
-            )))
+            )?))
             .add_service(WatchServer::new(WatchService::new(
                 backend.clone(),
                 metrics.clone(),

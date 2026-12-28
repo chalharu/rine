@@ -110,6 +110,11 @@ pub(crate) struct KvService {
     /// workload shows no contention, the linger below stays off so a purely
     /// sequential writer pays nothing for grouping it never uses.
     solo_streak: Arc<AtomicUsize>,
+    /// Validated `RINE_PREFETCH_WIDTH` (see [`MAX_PREFETCH_WIDTH`]): read
+    /// once at construction so an over-ceiling value refuses the server at
+    /// startup. A sweep restarts the server per point, so per-point env
+    /// still applies without any per-round re-read.
+    prefetch_width: usize,
 }
 
 /// One queued write RPC. Each is answered through its own channel, so
@@ -211,20 +216,23 @@ const MAX_PREFETCH_WIDTH: usize = 64;
 
 /// Parse the `RINE_PREFETCH_WIDTH` override: a positive integer wins,
 /// anything else (unset, unparsable, zero) keeps `default`. Values above
-/// [`MAX_PREFETCH_WIDTH`] panic loudly instead of widening the pool
+/// [`MAX_PREFETCH_WIDTH`] are an error instead of widening the pool
 /// without bound. Pure for unit tests; the env read lives in
-/// [`prefetch_width`](KvService::prefetch_width).
-fn parse_prefetch_width(raw: Option<&str>, default: usize) -> usize {
+/// [`KvService::new`], so an over-ceiling value refuses the server at
+/// startup instead of panicking mid-request.
+fn parse_prefetch_width(raw: Option<&str>, default: usize) -> Result<usize, String> {
     let parsed = raw
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&w| w >= 1)
         .unwrap_or(default);
-    assert!(
-        parsed <= MAX_PREFETCH_WIDTH,
-        "RINE_PREFETCH_WIDTH={parsed} exceeds maximum {MAX_PREFETCH_WIDTH} \
-         (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
-    );
-    parsed
+    if parsed <= MAX_PREFETCH_WIDTH {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "RINE_PREFETCH_WIDTH={parsed} exceeds maximum {MAX_PREFETCH_WIDTH} \
+             (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
+        ))
+    }
 }
 
 /// Lease transitions of committed events: `(key, old lease, new lease)` for
@@ -245,15 +253,24 @@ impl KvService {
         backend: Arc<dyn Backend>,
         writes: CommitLock,
         metrics: Arc<crate::http::Metrics>,
-    ) -> Self {
-        Self {
+    ) -> anyhow::Result<Self> {
+        // The sweep knob is validated here — once per server startup — so
+        // an over-ceiling value fails the startup loudly instead of
+        // panicking on the first wide transaction mid-request.
+        let prefetch_width = parse_prefetch_width(
+            std::env::var("RINE_PREFETCH_WIDTH").ok().as_deref(),
+            Self::PREFETCH_WIDTH,
+        )
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        Ok(Self {
             backend,
             writes,
             metrics,
             pending: Arc::new(Mutex::new(VecDeque::new())),
             commit_ema_us: Arc::new(AtomicU64::new(0)),
             solo_streak: Arc::new(AtomicUsize::new(0)),
-        }
+            prefetch_width,
+        })
     }
 
     /// Linger before draining, scaled to recent commit latency (1/16th,
@@ -1299,16 +1316,13 @@ impl KvService {
     /// client deadlines hit. The rest queue behind this bound.
     const PREFETCH_WIDTH: usize = 4;
 
-    /// Effective prefetch width: `RINE_PREFETCH_WIDTH` overrides the default
+    /// Effective prefetch width: the startup-validated `RINE_PREFETCH_WIDTH`
     /// (measurement knob for the wide-transaction tail; unset, unparsable,
-    /// or < 1 falls back to the default; above 64 panics loudly — see
-    /// [`MAX_PREFETCH_WIDTH`]). Read per prefetch round, so a sweep needs
-    /// no rebuild and no restart beyond the next round.
-    fn prefetch_width() -> usize {
-        parse_prefetch_width(
-            std::env::var("RINE_PREFETCH_WIDTH").ok().as_deref(),
-            Self::PREFETCH_WIDTH,
-        )
+    /// or < 1 falls back to the default; above 64 refuses the startup —
+    /// see [`MAX_PREFETCH_WIDTH`]). Cached from construction: a sweep
+    /// restarts the server per point, so per-point env still applies.
+    fn prefetch_width(&self) -> usize {
+        self.prefetch_width
     }
 
     /// Concurrently read the live predecessors of `keys` (deduped, capped).
@@ -1331,9 +1345,9 @@ impl KvService {
         }
         // Bounded parallelism: one chunk in flight at a time, so an
         // unbounded key set can never fan out into unbounded queries.
-        // Capped at 1: a zero width would panic `chunks` instead of
-        // degrading to sequential reads.
-        let width = Self::prefetch_width().max(1);
+        // The width is startup-validated to be >= 1, so `chunks` here
+        // cannot panic on a zero width.
+        let width = self.prefetch_width();
         for chunk in sorted.chunks(width) {
             let mut set = tokio::task::JoinSet::new();
             for key in chunk {
@@ -2163,6 +2177,7 @@ mod eval_tests {
         let backend: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
         let writes: CommitLock = Arc::new(tokio::sync::Mutex::new(()));
         KvService::new(backend, writes, Arc::new(crate::http::Metrics::new()))
+            .expect("default knobs validate at construction")
     }
 
     fn cmp_value(key: &[u8]) -> Compare {
@@ -2857,32 +2872,42 @@ mod eval_tests {
         // The measurement knob: a positive integer wins, anything else
         // keeps the default — a typo'd env must never wedge or widen the
         // prefetch beyond the pool the default was sized against.
-        assert_eq!(parse_prefetch_width(None, 4), 4);
-        assert_eq!(parse_prefetch_width(Some("8"), 4), 8);
-        assert_eq!(parse_prefetch_width(Some("1"), 4), 1);
-        assert_eq!(parse_prefetch_width(Some("64"), 4), 64);
-        assert_eq!(parse_prefetch_width(Some("0"), 4), 4);
-        assert_eq!(parse_prefetch_width(Some("wide"), 4), 4);
-        assert_eq!(parse_prefetch_width(Some(""), 4), 4);
-        assert_eq!(parse_prefetch_width(Some("-2"), 4), 4);
+        assert_eq!(parse_prefetch_width(None, 4), Ok(4));
+        assert_eq!(parse_prefetch_width(Some("8"), 4), Ok(8));
+        assert_eq!(parse_prefetch_width(Some("1"), 4), Ok(1));
+        assert_eq!(parse_prefetch_width(Some("64"), 4), Ok(64));
+        assert_eq!(parse_prefetch_width(Some("0"), 4), Ok(4));
+        assert_eq!(parse_prefetch_width(Some("wide"), 4), Ok(4));
+        assert_eq!(parse_prefetch_width(Some(""), 4), Ok(4));
+        assert_eq!(parse_prefetch_width(Some("-2"), 4), Ok(4));
     }
 
     #[test]
-    #[should_panic(expected = "exceeds maximum")]
     fn prefetch_width_override_rejects_values_above_the_ceiling() {
         // Loud refusal, not a silent clamp: a huge width would fan one
         // round into hundreds of concurrent backend reads and convoy the
-        // Oracle pool, so operator error must surface, never hide.
-        let _ = parse_prefetch_width(Some("65"), 4);
+        // Oracle pool, so operator error must surface as an error the
+        // startup propagates — never hide, never panic mid-request.
+        // (Before the fix this panicked via assert!: the request-time panic
+        // the review flagged.)
+        let err = parse_prefetch_width(Some("65"), 4).expect_err("65 must exceed the ceiling");
+        assert!(err.contains("exceeds maximum"), "unexpected: {err}");
     }
 
     #[test]
-    #[should_panic(expected = "exceeds maximum")]
     fn prefetch_width_override_rejects_huge_values() {
         // The unbounded-knob failure mode from the review: a typo with
         // several zeros must not widen concurrency without bound.
-        let _ = parse_prefetch_width(Some("1000000"), 4);
+        let err =
+            parse_prefetch_width(Some("1000000"), 4).expect_err("1000000 must exceed the ceiling");
+        assert!(err.contains("exceeds maximum"), "unexpected: {err}");
     }
+
+    // Construction-time refusal (startup, not request-time panic) is pinned
+    // by scripts/env-knob-guard-test.sh against the real binary in a
+    // separate process: env mutation here would race the parallel
+    // KvService::new constructions in the other unit tests, so the
+    // in-process suite pins the parser and the shell test pins the wiring.
 
     /// Strict delegate for collection tests: permissive in-memory reads,
     /// but SQL-like key rejection (non-UTF-8 or over 630 bytes — the same
@@ -3001,7 +3026,8 @@ mod eval_tests {
             strict.clone(),
             Arc::new(tokio::sync::Mutex::new(())),
             Arc::new(crate::http::Metrics::new()),
-        );
+        )
+        .expect("default knobs validate at construction");
         seed(&svc, b"valid", b"v").await;
         // The seed commit is not a `list`; reset the counter so the round
         // below is measured exactly.
@@ -4035,7 +4061,8 @@ mod eval_tests {
             backend,
             Arc::new(tokio::sync::Mutex::new(())),
             Arc::new(crate::http::Metrics::new()),
-        );
+        )
+        .expect("default knobs validate at construction");
         let err = svc2
             .fetch(
                 b"k",

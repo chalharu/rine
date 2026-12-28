@@ -5,38 +5,52 @@
 #        [--event-name <name> --ref <ref>]
 #
 # Prints `RUN` or `SKIP` on the first stdout line and a human
-# `reason: ...` on the second; exit status is always 0 so a broken
-# invocation degrades to an explicit decision, never to a silent CI error.
+# `reason: ...` on the second; exit status is 0 on a decision. A flag
+# without its value is a malformed invocation, not a decision: it prints
+# `ERROR: ...` to stderr and exits 2 loudly instead of looping forever on
+# an unshifted argument or degrading to a silent decision.
 #
 # Contract with the caller (CI perf-compare job): on a push to main the base
 # (`origin/main`) IS the new head, so comparing them measures nothing but
 # noise. That case skips loudly with the reason below — the performance
 # proof stays on the PR runs, it never moves to the post-merge run. An
-# undeterminable input (missing base or head) fails open to RUN, matching
-# the perf-gate fail-open semantics: an unknown comparison must run, never
-# silently skip.
+# undeterminable input (a present-but-empty base or head) fails open to
+# RUN, matching the perf-gate fail-open semantics: an unknown comparison
+# must run, never silently skip.
 set -uo pipefail
 
 BASE=""
 HEAD=""
 EVENT=""
 REF=""
+# require_value <flag>: the flag consumes the next argument; a missing one
+# is a loud error (exit 2), never a silent empty or an infinite loop.
+require_value() {
+  if [[ $# -lt 2 ]]; then
+    echo "ERROR: $1 needs a value (got end of arguments)" >&2
+    exit 2
+  fi
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --base)
-    BASE="${2:-}"
+    require_value "$@"
+    BASE="$2"
     shift 2
     ;;
   --head)
-    HEAD="${2:-}"
+    require_value "$@"
+    HEAD="$2"
     shift 2
     ;;
   --event-name)
-    EVENT="${2:-}"
+    require_value "$@"
+    EVENT="$2"
     shift 2
     ;;
   --ref)
-    REF="${2:-}"
+    require_value "$@"
+    REF="$2"
     shift 2
     ;;
   --)

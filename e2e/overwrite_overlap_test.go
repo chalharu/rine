@@ -116,6 +116,30 @@ func TestParsePerfPhases(t *testing.T) {
 	if _, err := parsePerfPhases("TxnWide,Bogus"); err == nil {
 		t.Fatal("unknown phase mixed into a valid filter must fail loudly")
 	}
+	// Empty entries are malformed invocations, not skippable noise: each
+	// of these silently succeeded before the fix (stray commas ignored,
+	// blank/comma-only filters running nothing — or everything — and
+	// passing vacuously), so every one must fail loudly now.
+	for _, raw := range []string{" ", ",", " , ", "TxnWide,", ",TxnWide", "TxnWide,,Get", "TxnWide, "} {
+		if _, err := parsePerfPhases(raw); err == nil {
+			t.Fatalf("empty entry in filter %q must fail loudly, not succeed silently", raw)
+		}
+	}
+}
+
+// The unset/explicit-empty distinction must stay loud: an unset filter
+// runs everything (CI default), but an explicitly empty one used to pass
+// vacuously, so it must fail instead.
+func TestResolvePerfPhasesExplicitEmpty(t *testing.T) {
+	if got, err := resolvePerfPhases(false, ""); err != nil || got != nil {
+		t.Fatalf("unset filter must mean all phases, got %v, %v", got, err)
+	}
+	if _, err := resolvePerfPhases(true, ""); err == nil {
+		t.Fatal("explicitly empty filter must fail loudly, not succeed silently")
+	}
+	if got, err := resolvePerfPhases(true, "TxnWide"); err != nil || !phaseEnabled(got, "TxnWide") {
+		t.Fatalf("TxnWide-only filter must parse, got %v, %v", got, err)
+	}
 }
 
 // A write error must cancel the readers and surface on both sides instead
@@ -153,5 +177,33 @@ func TestOverwriteReadWindowPropagatesWriteError(t *testing.T) {
 	}
 	if r.outcome.err == nil {
 		t.Fatal("writer error must cancel the readers and surface there too")
+	}
+}
+
+// Tail-sweep shape knobs: defaults preserve the historical perf-compare
+// client (200 keys, no warmup); malformed values fail loudly instead of
+// silently measuring the wrong shape.
+func TestParseTxnWideShapeKnobs(t *testing.T) {
+	if n, err := parseTxnWideKeys(""); err != nil || n != 200 {
+		t.Fatalf("unset keys must default to 200, got %d, %v", n, err)
+	}
+	if n, err := parseTxnWideKeys("500"); err != nil || n != 500 {
+		t.Fatalf("keys=500 must parse, got %d, %v", n, err)
+	}
+	for _, raw := range []string{"0", "-1", "lots", "1.5", " 500"} {
+		if _, err := parseTxnWideKeys(raw); err == nil {
+			t.Fatalf("keys=%q must fail loudly, not measure a wrong shape", raw)
+		}
+	}
+	if n, err := parseTxnWideWarmup(""); err != nil || n != 0 {
+		t.Fatalf("unset warmup must default to 0, got %d, %v", n, err)
+	}
+	if n, err := parseTxnWideWarmup("50"); err != nil || n != 50 {
+		t.Fatalf("warmup=50 must parse, got %d, %v", n, err)
+	}
+	for _, raw := range []string{"-1", "lots", "1.5"} {
+		if _, err := parseTxnWideWarmup(raw); err == nil {
+			t.Fatalf("warmup=%q must fail loudly, not measure a wrong shape", raw)
+		}
 	}
 }

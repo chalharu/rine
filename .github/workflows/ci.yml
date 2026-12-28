@@ -51,6 +51,10 @@ jobs:
           if-no-files-found: error
       - name: clippy
         run: cargo clippy --workspace --tests
+      - name: env knob startup-refusal guard (no DB)
+        run: |
+          cargo build --locked -p rine
+          RINE_BIN=./target/debug/rine bash scripts/env-knob-guard-test.sh
       - name: install taplo
         uses: taiki-e/install-action@v2.90.19
         with:
@@ -203,12 +207,13 @@ jobs:
           fi
       # Overlap-window and phase-filter unit tests (no server needed, <1s):
       # pin the OverwriteRead shared-window guarantee and the loud
-      # ETCD_PERF_PHASES parsing next to the suite that uses them.
+      # ETCD_PERF_PHASES / TxnWide-shape parsing next to the suite that
+      # uses them.
       - name: overlap-window and phase-filter unit tests
         working-directory: e2e
         env:
           GOTOOLCHAIN: auto
-        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases)$' .
+        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases|TestResolvePerfPhasesExplicitEmpty|TestParseTxnWideShapeKnobs)$' .
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log
@@ -369,10 +374,13 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      sweep: ${{ steps.sweep.outputs.run }}
     steps:
       - *checkout
       - name: gate self-tests (negative + positive)
         run: bash scripts/perf-gate-test.sh
+      - name: sweep validation self-tests (no Oracle)
+        run: bash scripts/perf-sweep-xe-test.sh
       - name: decide whether perf-compare must run
         id: decide
         env:
@@ -408,6 +416,33 @@ jobs:
             echo "- labels: ${labels:-(none)}"
           } >>"$GITHUB_STEP_SUMMARY"
           echo "gate: run=$run ($reason)"
+      # The TxnWide tail sweep is opt-in via the `sweep` label: it no
+      # longer rides along every perf-compare run. An unreadable label
+      # list fails open to RUN (same gate semantics as above); the
+      # perf-compare proof itself is untouched and always stays on PRs.
+      - name: decide whether the tail sweep must run
+        id: sweep
+        run: |
+          if labels="$(jq -r '[.pull_request.labels[]?.name] | join(",")' "$GITHUB_EVENT_PATH")"; then
+            out="$(bash scripts/perf-sweep-gate.sh --labels "$labels")"
+            decision="$(sed -n 1p <<<"$out")"
+            reason="$(sed -n 2p <<<"$out")"
+            run=false
+            [[ $decision == RUN ]] && run=true
+          else
+            run=true
+            reason="label list unreadable; failing open to RUN"
+            labels="(unknown)"
+          fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+          {
+            echo "## tail-sweep gate"
+            echo ""
+            echo "- decision: **$run**"
+            echo "- reason: $reason"
+            echo "- labels: ${labels:-(none)}"
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "sweep gate: run=$run ($reason)"
   perf-compare:
     name: base/head release benchmark comparison
     runs-on: ubuntu-latest
@@ -548,10 +583,13 @@ jobs:
           { echo "## perf-compare (Oracle XE, release)"; sed -n '/### median/,$p' /tmp/perf-oracle.log; } >> "$GITHUB_STEP_SUMMARY"
       # TASK-4 tail sweep (head release only, knobs vary): TxnWide p50/p95/p99
       # across prefetch widths 2/4/8 at pool 16 plus pool 32 at width 4
-      # (round-robin repeats, DB reset per run). Same runner as the
-      # comparison above; numbers are CI-XE only, never production claims.
+      # (shuffled order per round, warmup discarded, DB reset per run).
+      # Same runner as the comparison above; numbers are CI-XE only, never
+      # production claims. Opt-in via the `sweep` label (perf-gate job):
+      # no longer part of every perf-compare run. The perf-compare proof
+      # above is unaffected and always stays on PR runs.
       - name: sweep TxnWide knobs on Oracle XE (TASK-4)
-        if: steps.guard.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true' && needs.perf-gate.outputs.sweep == 'true'
         env:
           HEAD_RINE: ./target/release/rine
           GOTOOLCHAIN: auto
