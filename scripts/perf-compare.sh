@@ -19,6 +19,13 @@
 # LeaseExpiry stays in the raw log but out of the median tables: its value
 # is poll-quantization noise, not a measurable difference.
 #
+# Noise bands (same runner, 3-run medians): Oracle XE single-run deltas up
+# to ±50% are noise (shared, throttled XE in CI — one slow round moves the
+# median a lot); SQLite deltas up to ±5% are noise. A single run's sign
+# means nothing on either backend; only a sustained multi-run sign
+# agreement (the same direction across 3+ runs) counts as a real effect,
+# and Oracle XE numbers are CI-environment only, never production claims.
+#
 # Output: raw per-run PERFRESULT lines (auditable in the log) plus median
 # markdown tables (paste into the PR body; the job also appends them to
 # the step summary).
@@ -169,7 +176,8 @@ def num(s):
     if s.endswith('s'): return float(s[:-1]) * 1000
     return float(s)
 
-phases = ['Put', 'Txn', 'TxnWide', 'Overwrite1', 'Overwrite8', 'DeleteSeq',
+phases = ['Put', 'Txn', 'TxnWide', 'Overwrite1', 'Overwrite8',
+          'OverwriteRW', 'GetRW', 'DeleteSeq',
           'DeleteCAS', 'GrownOverwrite', 'GrownDelete', 'MirrorSweep',
           'CAS', 'CASParallel', 'Get', 'Range',
           'GetMixed', 'ListMixed', 'Watch', 'WatchFanout']

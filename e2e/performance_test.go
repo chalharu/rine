@@ -229,6 +229,47 @@ func (f *perfFixture) overwritePhase(name string, workers, nkeys int) {
 	})
 }
 
+// Concurrent overwrites and point Gets sharing the server: writes ride the
+// solo path (one commit unit each, fsync serialized across writers) while
+// reads ride the read side, so write-serialization pressure on readers is
+// visible in one window. Both sides touch the same 500 keys with the same
+// 1 KiB value, so a Get racing an overwrite still observes the expected
+// value either way. Reports both rates (OverwriteRW for the writers, GetRW
+// for the readers) from the same window.
+func (f *perfFixture) overwriteReadPhase() {
+	f.t.Helper()
+	f.t.Run("OverwriteRead", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const rwkeys = 500
+		keys := make([]string, rwkeys)
+		for i := range keys {
+			keys[i] = f.p + "m/" + strconv.Itoa(i)
+			if _, err := f.c.Put(ctx, keys[i], f.value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeCh := make(chan mixedOutcome, 1)
+		readCh := make(chan mixedOutcome, 1)
+		go func() {
+			p50, p95, p99, rate, err := measure(ctx, 4, keys, f.overwriteOp, f.budgets)
+			writeCh <- mixedOutcome{rate, p50, p95, p99, err}
+		}()
+		go func() {
+			p50, p95, p99, rate, err := measure(ctx, 8, keys, f.mixedGetOp, f.budgets)
+			readCh <- mixedOutcome{rate, p50, p95, p99, err}
+		}()
+		w := <-writeCh
+		r := <-readCh
+		noError(t, w.err)
+		noError(t, r.err)
+		t.Logf("mixed read/write: overwrite %.1f ops/s (p50=%v p95=%v p99=%v) + get %.1f ops/s (p50=%v p95=%v p99=%v)",
+			w.rate, w.p50, w.p95, w.p99, r.rate, r.p50, r.p95, r.p99)
+		perfResult(t, "OverwriteRW", float64(len(keys)), w.rate, w.p50, w.p95, w.p99)
+		perfResult(t, "GetRW", float64(len(keys)), r.rate, r.p50, r.p95, r.p99)
+	})
+}
+
 // One sequential DeleteRange over an existing key.
 func (f *perfFixture) deleteSeqOp(rpc context.Context, key string) error {
 	resp, err := f.c.Delete(rpc, key)
@@ -761,6 +802,7 @@ func TestPerformance(t *testing.T) {
 		f.txnWidePhase()
 		f.overwritePhase("Overwrite1", 1, 200)
 		f.overwritePhase("Overwrite8", 8, 1000)
+		f.overwriteReadPhase()
 		f.deleteSeqPhase()
 		f.deleteCASPhase()
 		f.grownOverwritePhase()
