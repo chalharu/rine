@@ -1489,3 +1489,124 @@ async fn sqlite_unit_isolation_holds_against_concurrent_outsiders() {
     assert_eq!(got.get(&Bytes::from("outsider")), Some(&Bytes::from("w")));
     assert_eq!(after_rev, before_rev + 1);
 }
+
+/// A failed unit `COMMIT` rolls back and leaves a reusable connection: the
+/// violation (a deferred foreign key, checked at COMMIT rather than at
+/// INSERT) forces the commit itself to fail with staged rows pending. The
+/// failure is loud, the staged rows vanish, and the next unit opens and
+/// commits normally.
+#[tokio::test]
+async fn sqlite_end_unit_commit_failure_rolls_back_and_reuses() {
+    use rine_etcd::error::Error;
+    use rine_store_executor::{Dialect as _, SqlValue};
+    use rine_store_sqlite::SqliteDialect;
+
+    let db = SqliteDb::open_in_memory().unwrap();
+    db.execute(None, SqliteDialect::create_table_sql(), vec![])
+        .await
+        .unwrap();
+    db.execute(
+        None,
+        "CREATE TABLE t1_parent (id INTEGER PRIMARY KEY)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        None,
+        "CREATE TABLE t1_child (id INTEGER PRIMARY KEY, \
+         pid INTEGER REFERENCES t1_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute(None, "PRAGMA foreign_keys=ON", vec![])
+        .await
+        .unwrap();
+
+    // Explicit staged id, like the commit path (snapshot max + 1).
+    let head = db
+        .query_row(None, "SELECT COALESCE(MAX(id), 0) FROM rine", vec![])
+        .await
+        .unwrap()
+        .map(|r| r.get_int(0).unwrap())
+        .unwrap_or(0);
+    let tok = db.begin_unit().await.unwrap();
+    // Stage a rine row plus the FK-violating row in the same unit: both
+    // must vanish when the commit fails.
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            SqliteDialect::insert_event_sql(),
+            vec![
+                SqlValue::Int(head + 1),
+                SqlValue::Str("staged".into()),
+                SqlValue::Int(1),
+                SqlValue::Int(0),
+                SqlValue::Int(1),
+                SqlValue::Int(0),
+                SqlValue::Int(0),
+                SqlValue::Int(1),
+                SqlValue::Bytes(b"v".to_vec()),
+            ],
+        )],
+    )
+    .await
+    .unwrap();
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            "INSERT INTO t1_child (id, pid) VALUES (?, ?)".into(),
+            vec![SqlValue::Int(1), SqlValue::Int(999)],
+        )],
+    )
+    .await
+    .unwrap();
+    // COMMIT itself fails (deferred FK): loud, never a silent success.
+    let err = db.end_unit(tok, true).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected loud backend failure, got {err:?}"
+    );
+    assert!(
+        err.to_string().to_lowercase().contains("foreign key"),
+        "expected the FK violation to surface, got {err:?}"
+    );
+
+    // The connection is reusable: a fresh unit opens and commits, and
+    // neither staged row survived the rollback.
+    let tok2 = db.begin_unit().await.unwrap();
+    db.end_unit(tok2, true).await.unwrap();
+    for (table, want) in [("rine", 0), ("t1_child", 0)] {
+        let rows = db
+            .query_all(None, &format!("SELECT COUNT(*) FROM {table}"), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].get_int(0).unwrap(),
+            want,
+            "staged rows survived in {table}"
+        );
+    }
+}
+
+/// `COMMIT` with no open transaction fails, so the follow-up `ROLLBACK`
+/// fails too — but the connection is back in autocommit (nothing staged),
+/// so it stays reusable instead of being discarded.
+#[tokio::test]
+async fn sqlite_end_unit_double_failure_without_txn_stays_reusable() {
+    let db = SqliteDb::open_in_memory().unwrap();
+    db.execute(None, "CREATE TABLE rine (id INTEGER PRIMARY KEY)", vec![])
+        .await
+        .unwrap();
+
+    let tok = db.begin_unit().await.unwrap();
+    // Close the unit's transaction out of band: the unit close then has no
+    // transaction to commit, and the follow-up rollback errors as well.
+    db.execute(Some(tok), "COMMIT", vec![]).await.unwrap();
+    db.end_unit(tok, true).await.unwrap_err();
+
+    // Still usable (and not fenced): the next unit opens and closes.
+    let tok2 = db.begin_unit().await.unwrap();
+    db.end_unit(tok2, true).await.unwrap();
+}

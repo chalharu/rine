@@ -1148,3 +1148,126 @@ async fn live_unit_isolation_holds_against_concurrent_outsiders() {
     );
     assert_eq!(after_rev, before_rev + 1);
 }
+
+/// A failed unit `COMMIT` on live XE rolls back and leaves a reusable
+/// pooled session: a deferred foreign key (checked at COMMIT, not at
+/// INSERT) forces the commit itself to fail with staged rows pending. The
+/// failure is loud, the staged rows vanish, and the next unit opens and
+/// commits on the recycled session.
+#[tokio::test]
+async fn live_end_unit_commit_failure_rolls_back_and_reuses() {
+    use rine_store_executor::Dialect as _;
+    use rine_store_oracle::OracleDialect;
+
+    if !live_enabled() {
+        eprintln!("skipping live OracleBackend test (RINE_LIVE_ORACLE != 1)");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let db = Arc::new(connect_retry().await);
+    let backend = OracleBackend::new(db.clone());
+    backend.initialize().await.expect("ensure_schema");
+    let uniq = run_nanos() % 1_000_000;
+    let parent = format!("t1p{uniq}");
+    let child = format!("t1c{uniq}");
+    let _ = db
+        .execute(None, &format!("DROP TABLE {child}"), vec![])
+        .await;
+    let _ = db
+        .execute(None, &format!("DROP TABLE {parent}"), vec![])
+        .await;
+    db.execute(
+        None,
+        &format!("CREATE TABLE {parent} (id NUMBER PRIMARY KEY)"),
+        vec![],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        None,
+        &format!(
+            "CREATE TABLE {child} (id NUMBER PRIMARY KEY, \
+             pid NUMBER REFERENCES {parent}(id) DEFERRABLE INITIALLY DEFERRED)"
+        ),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Explicit staged id, like the commit path (snapshot max + 1).
+    let head = db
+        .query_row(None, "SELECT COALESCE(MAX(id), 0) FROM rine", vec![])
+        .await
+        .unwrap()
+        .map(|r| r.get_int(0).unwrap())
+        .unwrap_or(0);
+    let tok = db.begin_unit().await.unwrap();
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            OracleDialect::insert_event_sql(),
+            vec![
+                SqlValue::Int(head + 1),
+                SqlValue::Str("live-unit-staged-fk".into()),
+                SqlValue::Int(1),
+                SqlValue::Int(0),
+                SqlValue::Int(1),
+                SqlValue::Int(0),
+                SqlValue::Int(0),
+                SqlValue::Int(1),
+                SqlValue::Bytes(b"v".to_vec()),
+            ],
+        )],
+    )
+    .await
+    .unwrap();
+    db.execute_batch(
+        Some(tok),
+        vec![(
+            format!("INSERT INTO {child} (id, pid) VALUES (:1, :2)"),
+            vec![SqlValue::Int(1), SqlValue::Int(999)],
+        )],
+    )
+    .await
+    .unwrap();
+    // COMMIT itself fails (deferred FK): loud, never a silent success.
+    let err = db.end_unit(tok, true).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(_)),
+        "expected loud backend failure, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("2291"),
+        "expected the ORA-02291 FK violation to surface, got {err:?}"
+    );
+
+    // The session is recycled: a fresh unit opens and commits, and neither
+    // staged row survived the rollback.
+    let tok2 = db.begin_unit().await.unwrap();
+    db.end_unit(tok2, true).await.unwrap();
+    let staged = db
+        .query_row(
+            None,
+            "SELECT COUNT(*) FROM rine WHERE name = :1",
+            vec![SqlValue::Str("live-unit-staged-fk".into())],
+        )
+        .await
+        .unwrap()
+        .map(|r| r.get_int(0).unwrap())
+        .unwrap_or(0);
+    assert_eq!(staged, 0, "staged rine row survived the failed commit");
+    let kids = db
+        .query_row(None, &format!("SELECT COUNT(*) FROM {child}"), vec![])
+        .await
+        .unwrap()
+        .map(|r| r.get_int(0).unwrap())
+        .unwrap_or(0);
+    assert_eq!(kids, 0, "staged child row survived the failed commit");
+
+    let _ = db
+        .execute(None, &format!("DROP TABLE {child}"), vec![])
+        .await;
+    let _ = db
+        .execute(None, &format!("DROP TABLE {parent}"), vec![])
+        .await;
+}

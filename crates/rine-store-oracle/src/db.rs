@@ -84,12 +84,29 @@ struct SessionPool {
     ping_after: Duration,
 }
 
+/// Parse the `RINE_POOL_MAX_SESSIONS` override: a positive integer wins,
+/// anything else (unset, unparsable, zero) keeps `default`. Pure for unit
+/// tests; the env read lives in [`SessionPool::new`].
+fn parse_pool_max_sessions(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default)
+}
+
 impl SessionPool {
     fn new(config: oracledb::Config) -> Self {
+        // Measurement knob for the wide-transaction tail (see the prefetch
+        // width knob): a sweep needs no rebuild. The default stays 16
+        // (small-XE friendly); a typo'd env falls back instead of wedging
+        // the pool at zero permits.
+        let max = parse_pool_max_sessions(
+            std::env::var("RINE_POOL_MAX_SESSIONS").ok().as_deref(),
+            POOL_MAX_SESSIONS,
+        );
         Self {
             config,
             idle: Mutex::new(VecDeque::new()),
-            permits: Arc::new(tokio::sync::Semaphore::new(POOL_MAX_SESSIONS)),
+            permits: Arc::new(tokio::sync::Semaphore::new(max)),
             ping_after: POOL_PING_AFTER_IDLE,
         }
     }
@@ -532,6 +549,18 @@ enum SnapshotAttempt {
 /// reuse-on-dirty-close.
 fn reuse_after_failed_read(session_dead: bool, close_ok: bool) -> bool {
     !session_dead && close_ok
+}
+
+/// Recycle decision for a session whose commit-unit `COMMIT` failed: reuse
+/// it only when the session is alive *and* the follow-up `ROLLBACK` closed
+/// the transaction cleanly. A failed rollback leaves the transaction state
+/// unknown, so the session — with its permit — drops instead of returning
+/// to the pool, exactly like the failed-read path. Pinned separately from
+/// [`reuse_after_failed_read`] so a future edit to one path cannot silently
+/// change the other's contract. The original commit error is always
+/// reported loudly; the rollback outcome only decides reuse, never success.
+fn reuse_after_failed_commit(session_dead: bool, rollback_ok: bool) -> bool {
+    !session_dead && rollback_ok
 }
 
 /// One read-only snapshot (blocking): `SET TRANSACTION READ ONLY`, then
@@ -1038,12 +1067,34 @@ impl SqlExecutor for OracleDb {
                 ));
             }
             if commit {
-                pinned.conn.commit().map_err(cvt_error)?;
+                match pinned.conn.commit() {
+                    Ok(()) => {
+                        pool.push_idle(pinned.conn, pinned.permit);
+                        Ok(())
+                    }
+                    Err(commit_db_err) => {
+                        // The commit did not land: roll back so a live
+                        // session returns to the pool in a reusable state
+                        // instead of holding the failed transaction open.
+                        // The dead flag comes from the driver error before
+                        // conversion (cvt_error drops the ORA code).
+                        let dead = is_session_dead(&commit_db_err);
+                        let commit_err = cvt_error(commit_db_err);
+                        let rollback_ok = pinned.conn.rollback().is_ok();
+                        if reuse_after_failed_commit(dead, rollback_ok) {
+                            pool.push_idle(pinned.conn, pinned.permit);
+                        }
+                        // Otherwise the session (with its permit) drops
+                        // here and the next checkout opens a fresh one.
+                        // Either way the original commit failure is loud.
+                        Err(commit_err)
+                    }
+                }
             } else {
                 pinned.conn.rollback().map_err(cvt_error)?;
+                pool.push_idle(pinned.conn, pinned.permit);
+                Ok(())
             }
-            pool.push_idle(pinned.conn, pinned.permit);
-            Ok(())
         })
         .await
         .map_err(|e| Error::Backend(e.into()))?
@@ -1134,6 +1185,32 @@ mod tests {
         }
         assert_eq!(snapshot_backoff(4), None);
         assert_eq!(snapshot_backoff(99), None);
+    }
+
+    #[test]
+    fn pool_max_sessions_override_parses_positive_ints_only() {
+        // The measurement knob: a positive integer wins, anything else
+        // keeps the default — a typo'd env must never wedge the pool at
+        // zero permits.
+        assert_eq!(parse_pool_max_sessions(None, 16), 16);
+        assert_eq!(parse_pool_max_sessions(Some("32"), 16), 32);
+        assert_eq!(parse_pool_max_sessions(Some("1"), 16), 1);
+        assert_eq!(parse_pool_max_sessions(Some("0"), 16), 16);
+        assert_eq!(parse_pool_max_sessions(Some("lots"), 16), 16);
+        assert_eq!(parse_pool_max_sessions(Some(""), 16), 16);
+    }
+
+    #[test]
+    fn failed_commit_session_reused_only_on_clean_rollback() {
+        // The recycle decision behind the failed-COMMIT path in `end_unit`:
+        // a live session whose follow-up ROLLBACK closed the transaction is
+        // the only reusable case. A failed rollback drops the session even
+        // when it looks alive — the regression pin for reuse-on-dirty-close
+        // after a failed commit (a dead session drops either way).
+        assert!(reuse_after_failed_commit(false, true));
+        assert!(!reuse_after_failed_commit(false, false));
+        assert!(!reuse_after_failed_commit(true, true));
+        assert!(!reuse_after_failed_commit(true, false));
     }
 
     #[test]
