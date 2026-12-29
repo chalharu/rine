@@ -125,6 +125,13 @@ jobs:
         run: |
           coverage run --append scripts/perf-compare-aggregate-guard-test.py
           coverage xml -o coverage/coverage-xe.xml
+      # Sweep aggregation guard (TASK-12 pins, no DB): the same
+      # in-process pattern, appended to the same report the Sonar
+      # Python sensor reads.
+      - name: perf-sweep aggregation guard (covered, no DB)
+        run: |
+          coverage run --append scripts/perf-sweep-aggregate-guard-test.py
+          coverage xml -o coverage/coverage-xe.xml
       - *install-llvm-cov
       - name: full workspace tests against live XE
         run: |

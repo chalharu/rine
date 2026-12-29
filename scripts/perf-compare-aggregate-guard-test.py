@@ -13,6 +13,9 @@ literal — phase names are constants, never formatted):
 4. Empty stdin, a missing head variant, an unknown variant or phase
    name, a malformed RUNS, and a partial ref each exit nonzero with a
    named error; an absent ref is fine.
+5. A blank-only skip reason, an unknown or structurally exempt
+   allowlist entry, and a non-integer, duplicate, or out-of-range
+   round number each exit nonzero with a named error.
 
 The helper is imported in-process (not spawned) so `coverage run`
 measures both this file and perf-compare-aggregate.py for the Sonar
@@ -168,6 +171,45 @@ def main() -> int:
     )
     check("reasonless allowlist exits nonzero", code != 0, f"(exit={code})")
     check("reasonless names the cause", "PERF_SKIP_REASON" in err, "")
+    # A blank-only reason states nothing: whitespace must not pass as a
+    # justification for skipping a phase.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(missing="MirrorSweep"),
+        {
+            "RUNS": "1",
+            "PERF_ALLOW_MISSING": "MirrorSweep",
+            "PERF_SKIP_REASON": "   ",
+        },
+    )
+    check("blank-only reason exits nonzero", code != 0, f"(exit={code})")
+    check("blank-only names the cause", "PERF_SKIP_REASON" in err, "")
+    # An allowlist entry naming no tabled phase is a typo, not an
+    # exemption: it fails even when every phase is present.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(),
+        {"RUNS": "1", "PERF_ALLOW_MISSING": "Bogus", "PERF_SKIP_REASON": "x"},
+    )
+    check("unknown allowlist exits nonzero", code != 0, f"(exit={code})")
+    check(
+        "unknown allowlist names it",
+        "unknown phase(s) in PERF_ALLOW_MISSING: Bogus" in err,
+        "",
+    )
+    # A structurally exempt phase needs no allowlist entry: listing it
+    # is the same typo shape, with its own guidance.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(),
+        {
+            "RUNS": "1",
+            "PERF_ALLOW_MISSING": "LeaseExpiry",
+            "PERF_SKIP_REASON": "x",
+        },
+    )
+    check("exempt allowlist exits nonzero", code != 0, f"(exit={code})")
+    check("exempt allowlist names it", "need no allowlist entry" in err, "")
     # Allowlisted but partial (1 of 2 runs): exit nonzero, never a
     # one-sample cell posing as a 2-run median.
     partial = make_tsv(rounds=2)
@@ -209,6 +251,43 @@ def main() -> int:
     code, _, err = run_helper(aggregate, make_tsv(), {"RUNS": "bogus"})
     check("malformed RUNS exits nonzero", code != 0, f"(exit={code})")
     check("malformed RUNS names it", "RUNS must be a positive integer" in err, "")
+    # Zero RUNS names the same contract: the range 1..0 is empty.
+    code, _, err = run_helper(aggregate, make_tsv(), {"RUNS": "0"})
+    check("zero RUNS exits nonzero", code != 0, f"(exit={code})")
+    check("zero RUNS names it", "RUNS must be a positive integer" in err, "")
+    # A duplicate round masking a missing one passes the count check
+    # (same total), so the round check must catch it loudly.
+    dup = "\n".join(
+        ln
+        for ln in make_tsv(rounds=2).splitlines()
+        if "base\t2\tPERFRESULT phase=Put " not in ln
+    )
+    dup += "\n" + line("base", 1, "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, dup, {"RUNS": "2"})
+    check("duplicate round exits nonzero", code != 0, f"(exit={code})")
+    check("duplicate round names dup", "duplicate: 1" in err, "")
+    check("duplicate round names missing", "missing: 2" in err, "")
+    # An out-of-range round silently shifts which runs the median
+    # covers: loud too, with the expected range named.
+    oor = "\n".join(
+        ln
+        for ln in make_tsv().splitlines()
+        if "base\t1\tPERFRESULT phase=Put " not in ln
+    )
+    oor += "\n" + line("base", 0, "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, oor, {"RUNS": "1"})
+    check("out-of-range round exits nonzero", code != 0, f"(exit={code})")
+    check("out-of-range round names it", "out-of-range: 0" in err, "")
+    # A non-integer round is malformed input, never a skippable line.
+    bad = "\n".join(
+        ln
+        for ln in make_tsv().splitlines()
+        if "base\t1\tPERFRESULT phase=Put " not in ln
+    )
+    bad += "\n" + line("base", "x", "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, bad, {"RUNS": "1"})
+    check("non-integer round exits nonzero", code != 0, f"(exit={code})")
+    check("non-integer round names it", 'invalid round "x"' in err, "")
     # Ref present but partial: the reference must be complete too.
     ref_partial = "\n".join(
         line

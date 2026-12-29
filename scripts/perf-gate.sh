@@ -25,7 +25,8 @@
 # - any Cargo.toml / Cargo.lock — dependency changes can shift codegen/perf
 # - .github/workflows/ — this gating and the harness must be exercised
 # - scripts/perf-compare.sh, scripts/perf-gate*.sh,
-#   scripts/perf-compare-guard.sh, scripts/perf-sweep-xe.sh,
+#   scripts/perf-compare-guard.sh, scripts/perf-compare-aggregate*.py,
+#   scripts/perf-sweep-xe.sh, scripts/perf-sweep-aggregate*.py,
 #   scripts/perf-sweep-gate.sh, scripts/perf-sweep-xe-test.sh,
 #   scripts/env-knob-guard-test.sh,
 #   scripts/xe-reset*.py — harness changes must be exercised by the harness
@@ -99,7 +100,8 @@ for f in "${FILES[@]}"; do
     .github/workflows/* | scripts/perf-compare.sh | scripts/perf-gate.sh | \
     scripts/perf-compare-guard.sh | scripts/perf-compare-aggregate.py | \
     scripts/perf-compare-aggregate-guard-test.py | \
-    scripts/perf-sweep-xe.sh | \
+    scripts/perf-sweep-xe.sh | scripts/perf-sweep-aggregate.py | \
+    scripts/perf-sweep-aggregate-guard-test.py | \
     scripts/perf-sweep-gate.sh | scripts/perf-sweep-xe-test.sh | \
     scripts/env-knob-guard-test.sh | \
     scripts/perf-gate-test.sh | scripts/xe-reset.py | scripts/xe-reset-guard-test.py)

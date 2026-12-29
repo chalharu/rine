@@ -187,16 +187,37 @@ stop_rine() {
 run_txnwide() {
   local point="$1" round="$2"
   SEQ=$((SEQ + 1))
-  local t0 log
+  local t0 log txnwide
   t0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   log="$WORKDIR/sweep-${point}-r${round}.log"
   echo "--- sweep: seq=$SEQ t0=$t0 width/pool $point round $round ---"
-  (
+  # A failed client run must leave its evidence in the job log: the
+  # per-run log lives in WORKDIR, which the EXIT trap removes, so dump
+  # the tail loudly here before failing instead of deleting it
+  # silently. (Without this, a crash showed only the seq line above
+  # and no cause.)
+  if ! (
     cd e2e
     ETCD_ENDPOINT="127.0.0.1:$RINE_PORT" ETCD_PERF=1 ETCD_PERF_PHASES=TxnWide \
       ETCD_PERF_TXNWIDE_KEYS="$TXNWIDE_KEYS" ETCD_PERF_TXNWIDE_WARMUP="$TXNWIDE_WARMUP" \
       go test -mod=readonly -count=1 -timeout=8m -run '^TestPerformance$' -v . >"$log" 2>&1
-  )
+  ); then
+    echo "ERROR: sweep run failed: seq=$SEQ $point round $round; last 60 lines of $log:" >&2
+    tail -n 60 "$log" >&2
+    return 1
+  fi
+  # Every sweep run executes exactly the TxnWide phase: anything else
+  # means the client ran the wrong shape, and zero lines means it
+  # produced nothing to aggregate. Fail on the run itself (naming
+  # point and round) instead of letting the aggregation render a
+  # median over the wrong sample set.
+  txnwide="$(grep -c 'PERFRESULT phase=TxnWide ' "$log" || true)"
+  echo "run seq=$SEQ $point round $round produced $txnwide TxnWide PERFRESULT line(s)"
+  if [[ $txnwide -ne 1 ]]; then
+    echo "ERROR: sweep run produced $txnwide TxnWide PERFRESULT lines, want exactly 1 (seq=$SEQ $point round $round; see $log, tail follows):" >&2
+    tail -n 60 "$log" >&2
+    return 1
+  fi
   grep -h 'PERFRESULT ' "$log" | sed "s/^/$SEQ\t$point\t$round\t$t0\t/" >>"$WORKDIR/results.tsv"
   echo "logged seq=$SEQ $point round $round"
 }
@@ -256,57 +277,15 @@ done
 echo "=== raw PERFRESULT lines (execution order) ==="
 cat "$WORKDIR/results.tsv"
 
-RUNS="$RUNS" python3 - "$WORKDIR/results.tsv" <<'EOF'
-import os, statistics, sys
-from collections import defaultdict
-runs = int(os.environ.get("RUNS", "4"))
-rows = []  # (seq, t0, point, round, kv) in execution order
-by_point = defaultdict(list)
-with open(sys.argv[1]) as f:
-    for line in f:
-        parts = line.split()
-        seq, point, rnd, t0 = parts[0], parts[1], parts[2], parts[3]
-        kv = dict(p.split('=', 1) for p in parts[4:] if '=' in p)
-        if kv.get('phase') == 'TxnWide':
-            rows.append((int(seq), t0, point, rnd, kv))
-            by_point[point].append(kv)
-
-def num(s):
-    if s.endswith('ms'): return float(s[:-2])
-    if s.endswith('us') or s.endswith('µs'): return float(s[:-2]) / 1000
-    if s.endswith('s'): return float(s[:-1]) * 1000
-    return float(s)
-
-def pts():
-    return sorted(by_point, key=lambda p: (int(p.split('x')[1]), int(p.split('x')[0])))
-
-print(f'\n### sweep median TxnWide ops/s ({runs} runs each, head release, same runner)')
-print('| point (widthxpool) | ops/s |')
-print('|---|---|')
-for point in pts():
-    rs = [float(k['rate']) for k in by_point[point]]
-    print(f'| {point} | {statistics.median(rs):.1f} |')
-
-print(f'\n### sweep median TxnWide latency ms ({runs} runs each)')
-print('| point (widthxpool) | p50 | p95 | p99 |')
-print('|---|---|---|---|')
-for point in pts():
-    p50 = statistics.median([num(k['p50']) for k in by_point[point]])
-    p95 = statistics.median([num(k['p95']) for k in by_point[point]])
-    p99 = statistics.median([num(k['p99']) for k in by_point[point]])
-    print(f'| {point} | {p50:.1f} | {p95:.1f} | {p99:.1f} |')
-
-print(f'\n### sweep per-round TxnWide p99 ms (weather check: within-point spread)')
-print('| point (widthxpool) | ' + ' | '.join(f'round {i+1}' for i in range(runs)) + ' |')
-print('|' + '|'.join(['---'] * (runs + 1)) + '|')
-for point in pts():
-    rs = [f"{num(k['p99']):.0f}" for k in by_point[point]]
-    print(f'| {point} | ' + ' | '.join(rs) + ' |')
-
-print(f'\n### sweep execution order (stall-position analysis: seq, wall-clock start, point, rate, p50, p99)')
-print('| seq | t0 (UTC) | point | round | ops/s | p50 | p99 |')
-print('|---|---|---|---|---|---|---|')
-for seq, t0, point, rnd, kv in sorted(rows):
-    print(f"| {seq} | {t0} | {point} | {rnd} | {float(kv['rate']):.1f} | {kv['p50']} | {kv['p99']} |")
-EOF
+# Aggregate medians via the shared helper: partial data (a short
+# point, bad rounds, a missing point) fails loudly (exit 1) instead of
+# rendering medians over the wrong sample set — see the helper's
+# docstring for the contract. The TSV travels on stdin (the helper
+# never opens an input path at all). A failed aggregation fails the
+# script explicitly: without the check, a zero-exit assumption would
+# let the job stay green on partial medians.
+if ! RUNS="$RUNS" SWEEP_POINTS="$SWEEP_POINTS" python3 "$(dirname "$0")/perf-sweep-aggregate.py" <"$WORKDIR/results.tsv"; then
+  echo "ERROR: perf-sweep aggregation failed; refusing to present partial medians" >&2
+  exit 1
+fi
 echo "=== perf-sweep-xe done ==="
