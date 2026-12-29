@@ -50,10 +50,17 @@ revision() {
     ectl endpoint status -w json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["Status"]["header"]["revision"])'
 }
 
-echo "== readiness: member list =="
-MEMBERS="$(ectl member list)"
-echo "$MEMBERS" | grep -q "127.0.0.1:2379" || fail "member list" "127.0.0.1:2379" "$MEMBERS"
-PASS=$((PASS + 1)); echo "ok: member list"
+echo "== readiness: member list + DB warmup =="
+# DB-touching readiness with bounded retries (e2e/readiness.sh): the
+# member list alone never touches the database, so without this warmup
+# the first conformance put pays for first connection, schema init,
+# and pool warmup — past etcdctl's 5s deadline on a slow runner or XE.
+# TLS_* may be plain shell variables here; export them explicitly so the
+# child probe honors the same TLS identity as the ectl calls below.
+ENDPOINT="$EP" ETCDCTL="$CTL" \
+  TLS_CA="${TLS_CA:-}" TLS_CERT="${TLS_CERT:-}" TLS_KEY="${TLS_KEY:-}" \
+  bash "$(dirname "$0")/readiness.sh"
+PASS=$((PASS + 1)); echo "ok: readiness (member list + DB warmup)"
 
 echo "== put/get =="
 ectl put foo bar >/dev/null
