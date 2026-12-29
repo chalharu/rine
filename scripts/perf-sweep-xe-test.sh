@@ -212,17 +212,32 @@ if command -v python3 >/dev/null 2>&1; then
   # Persistent stub listener on an OS-picked port (written to PORTFILE,
   # so there is no bind race): wait_port's probes connect here, so the
   # sweep reaches the crashing client run without Oracle or a binary.
+  # Fixture/probe budgets (TASK-21.2): the listener is a fixture and
+  # must outlive the probe timeout it serves — the probe owns the
+  # deadline, so a fixture that expires first turns slow runners into
+  # timeout FAILs that look like hangs. Fixed by extending the fixture
+  # (not by shortening the probe: an extremely slow runner needs the
+  # full probe budget, and a shorter deadline would trade the flake for
+  # false timeout failures).
+  SWEEP_PROBE_TIMEOUT=60
+  SWEEP_LISTENER_SECS=120
+  if ((SWEEP_LISTENER_SECS <= SWEEP_PROBE_TIMEOUT)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: stub listener lifetime (${SWEEP_LISTENER_SECS}s) must exceed the probe timeout (${SWEEP_PROBE_TIMEOUT}s)"
+  else
+    PASS=$((PASS + 1))
+  fi
   PORTFILE="$(mktemp)"
   "$PY3_REAL" -c 'import socket,sys,time
 s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(("127.0.0.1",0));s.listen(5);s.settimeout(5)
 open(sys.argv[1],"w").write(str(s.getsockname()[1]))
-end=time.time()+55
+end=time.time()+int(sys.argv[2])
 while time.time()<end:
     try:
         c,_=s.accept();c.close()
     except Exception:
-        pass' "$PORTFILE" &
+        pass' "$PORTFILE" "$SWEEP_LISTENER_SECS" &
   LISTENER_PID=$!
   for _ in $(seq 1 50); do
     if [[ -s $PORTFILE ]]; then break; fi
@@ -230,7 +245,7 @@ while time.time()<end:
   done
   RINE_PORT_PROBE="$(cat "$PORTFILE")"
   rm -f "$PORTFILE"
-  out="$(timeout 60 env PATH="$STUBS:$PATH" HEAD_RINE=/bin/true SWEEP_POINTS="4x16" RUNS=1 \
+  out="$(timeout "$SWEEP_PROBE_TIMEOUT" env PATH="$STUBS:$PATH" HEAD_RINE=/bin/true SWEEP_POINTS="4x16" RUNS=1 \
     TXNWIDE_KEYS=10 TXNWIDE_WARMUP=0 SWEEP_SEED=1 RINE_PORT="$RINE_PORT_PROBE" bash "$SWEEP" 2>&1)"
   status=$?
   kill "$LISTENER_PID" 2>/dev/null || true

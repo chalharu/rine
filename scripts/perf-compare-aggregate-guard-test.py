@@ -33,6 +33,7 @@ Usage: `coverage run --append
 scripts/perf-compare-aggregate-guard-test.py`.
 """
 
+import signal
 import sys
 import time
 from pathlib import Path
@@ -340,6 +341,33 @@ def main() -> int:
     code, _, err = run_main(HangingHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=2)
     check("hanging helper times out", code == 124, f"(exit={code})")
     check("timeout names the cause", "timed out after 2s" in err, "")
+
+    # A pre-existing caller alarm survives run_main with time left and
+    # its handler intact: the harness saves the ITIMER_REAL delay and
+    # the old handler and restores both, instead of dropping the
+    # caller's timer with a bare alarm(0). (Pre-fix the timer comes
+    # back cancelled, so the first pin fails.) POSIX-only like the
+    # harness timeout itself; the in-process timeout bounds the run.
+    if hasattr(signal, "SIGALRM"):
+        outer = []
+
+        def _outer(signum, frame):
+            outer.append(True)
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, _outer)
+        signal.setitimer(signal.ITIMER_REAL, 30.0)
+        code, _, _ = run_helper(aggregate, make_tsv(), {"RUNS": "1"})
+        delay, _ = signal.getitimer(signal.ITIMER_REAL)
+        handler_now = signal.getsignal(signal.SIGALRM)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        check(
+            "outer alarm survives run_main",
+            code == 0 and delay > 0,
+            f"(exit={code} delay={delay})",
+        )
+        check("outer handler restored", handler_now is _outer, "")
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)

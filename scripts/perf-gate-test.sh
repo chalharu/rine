@@ -550,6 +550,23 @@ fi
 # the output.
 COMPARE_SH="$(dirname "$0")/perf-compare.sh"
 if command -v python3 >/dev/null 2>&1; then
+  # Fixture/probe budgets (TASK-21.2): one stub listener serves both
+  # compare probes below, so its lifetime must exceed their combined
+  # timeout budget — the probes own the deadline, a fixture that
+  # expires first turns slow runners into timeout FAILs that look like
+  # hangs. Fixed by extending the fixture (not by shortening the
+  # probes: an extremely slow runner needs the full probe budget, and
+  # a shorter deadline would trade the flake for false timeout
+  # failures). (Pre-fix: 55s listener vs 2x60s probes.)
+  PC_PROBE_TIMEOUT=60
+  PC_PROBES=2
+  PC_LISTENER_SECS=180
+  if ((PC_LISTENER_SECS <= PC_PROBES * PC_PROBE_TIMEOUT)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: stub listener lifetime (${PC_LISTENER_SECS}s) must exceed the combined probe budget ($PC_PROBES x ${PC_PROBE_TIMEOUT}s)" >&2
+  else
+    PASS=$((PASS + 1))
+  fi
   PC_STUBS="$(mktemp -d)"
   PY3_REAL="$(command -v python3)"
   PC_PORTFILE="$(mktemp)"
@@ -557,12 +574,12 @@ if command -v python3 >/dev/null 2>&1; then
 s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 s.bind(("127.0.0.1",0));s.listen(5);s.settimeout(5)
 open(sys.argv[1],"w").write(str(s.getsockname()[1]))
-end=time.time()+55
+end=time.time()+int(sys.argv[2])
 while time.time()<end:
     try:
         c,_=s.accept();c.close()
     except Exception:
-        pass' "$PC_PORTFILE" &
+        pass' "$PC_PORTFILE" "$PC_LISTENER_SECS" &
   PC_LISTENER_PID=$!
   for _ in $(seq 1 50); do
     if [[ -s $PC_PORTFILE ]]; then break; fi
@@ -575,7 +592,7 @@ while time.time()<end:
   compare_probe() {
     local desc="$1" needle1="$2" needle2="$3"
     local out status
-    out="$(timeout 60 env PATH="$PC_STUBS:$PATH" BACKEND=sqlite \
+    out="$(timeout "$PC_PROBE_TIMEOUT" env PATH="$PC_STUBS:$PATH" BACKEND=sqlite \
       HEAD_RINE=/bin/true BASE_RINE=/bin/true REF_ETCD=/bin/true \
       WITH_REF=0 RUNS=1 RINE_PORT="$PC_RINE_PORT" \
       bash "$COMPARE_SH" 2>&1)"
@@ -606,6 +623,38 @@ while time.time()<end:
   # itself must fail with the tail, not the aggregation later.
   printf '#!/usr/bin/env bash\necho "fake-go: zero-row run marker" >&2\nexit 0\n' >"$PC_STUBS/go"
   compare_probe "zero-row run dumps the tail" "zero-row run marker" "produced 0 PERFRESULT lines"
+  # RINE_PORT validation pin (TASK-21.1): perf-compare.sh must reject a
+  # bad port fast and loudly, before burning the 120s wait_port budget
+  # per start (the pre-fix shape: invalid RINE_PORT waited 120s, loud
+  # but slow). Each probe runs under `timeout`: a validation
+  # regression must fail the test, never hang the job. No listener or
+  # stub is needed — validation precedes every start.
+  PC_PORT_MSG="RINE_PORT must be"
+  compare_fail() {
+    local desc="$1"
+    shift
+    local out status
+    out="$(timeout 10 env BACKEND=sqlite HEAD_RINE=/bin/true BASE_RINE=/bin/true \
+      REF_ETCD=/bin/true WITH_REF=0 RUNS=1 "$@" bash "$COMPARE_SH" 2>&1)"
+    status=$?
+    if [[ $status -eq 0 ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc should exit nonzero, exited 0 (out: $out)" >&2
+    elif [[ $status -eq 124 ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: invalid RINE_PORT must fail fast, never wait out wait_port" >&2
+    elif [[ $out != *"$PC_PORT_MSG"* ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc output should contain [$PC_PORT_MSG], got [$out] (status $status)" >&2
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  compare_fail "RINE_PORT=0 fails fast" RINE_PORT=0
+  compare_fail "RINE_PORT=99999 fails fast" RINE_PORT=99999
+  compare_fail "RINE_PORT empty fails fast" RINE_PORT=""
+  compare_fail "RINE_PORT garbage fails fast" RINE_PORT=lots
   kill "$PC_LISTENER_PID" 2>/dev/null || true
   wait "$PC_LISTENER_PID" 2>/dev/null || true
   rm -rf "$PC_STUBS"
