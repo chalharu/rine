@@ -1,0 +1,7 @@
+[run]
+# Measure only the benchmark-reset harness: the guard test imports
+# xe-reset.py in-process, so one `coverage run` covers both files.
+source = scripts
+# Write paths relative to the repository root so the Sonar Python
+# sensor can match them to project files.
+relative_files = True
