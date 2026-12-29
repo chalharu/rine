@@ -41,6 +41,10 @@ POINTS = ["2x16", "4x16", "8x16", "4x32"]
 # bare numbers), so every `num()` branch executes under coverage.
 P99_BY_INDEX = ["3ms", "1500us", "2500µs", "0.004s", "5"]
 
+# Shared needle (Sonar S1192: no duplicated string literals): the phase
+# token the drift/exemption pins rewrite.
+TXNWIDE_PHASE = "phase=TxnWide"
+
 
 def load_aggregate():
     """Import the helper by path (never by spawned process)."""
@@ -163,9 +167,7 @@ def main() -> int:
     # 9. An unexpected tabled phase: the sweep filter drifted, loud.
     drifted = (
         make_tsv()
-        + line(99, "4x16", 1, rate="1.0", p99="1ms").replace(
-            "phase=TxnWide", "phase=Get"
-        )
+        + line(99, "4x16", 1, rate="1.0", p99="1ms").replace(TXNWIDE_PHASE, "phase=Get")
         + "\n"
     )
     code, _, err = run_helper(aggregate, drifted, env)
@@ -176,7 +178,7 @@ def main() -> int:
     exempt = (
         make_tsv()
         + line(99, "4x16", 1, rate="2943.0", p99="0s").replace(
-            "phase=TxnWide", "phase=LeaseExpiry"
+            TXNWIDE_PHASE, "phase=LeaseExpiry"
         )
         + "\n"
     )
@@ -248,7 +250,7 @@ def main() -> int:
     shared = (
         make_tsv()
         + line(1, "2x16", 1, rate="2943.0", p99="0s").replace(
-            "phase=TxnWide", "phase=LeaseExpiry"
+            TXNWIDE_PHASE, "phase=LeaseExpiry"
         )
         + "\n"
     )
