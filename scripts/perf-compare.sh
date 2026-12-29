@@ -180,7 +180,7 @@ phases = ['Put', 'Txn', 'TxnWide', 'Overwrite1', 'Overwrite8',
           'OverwriteRW', 'GetRW', 'DeleteSeq',
           'DeleteCAS', 'GrownOverwrite', 'GrownDelete', 'MirrorSweep',
           'CAS', 'CASParallel', 'Get', 'Range',
-          'GetMixed', 'ListMixed', 'Watch', 'WatchFanout']
+          'GetMixed', 'ListMixed', 'MixedChurn', 'Watch', 'WatchFanout']
 variants = sorted({v for v, _ in vals}, key=lambda v: {'base': 0, 'head': 1, 'ref': 2}[v])
 
 print(f'\n### median ops/s ({runs} runs each, release builds, same runner)')
