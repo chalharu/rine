@@ -265,6 +265,7 @@ like apiserver's steady-state writes) and their conditions:
 | Get | 8 | 1 Get | none | point-read throughput |
 | Range | 1 | 1 prefix List (limit 100) | n/a | list pushdown latency |
 | GetMixed/ListMixed | 8 Get, 4 List | 1 each | shared server | mixed reads |
+| MixedChurn | 8 | 4 ops/seq (put/put/get/del x 1000 keys) | shared (heterogeneous) | churn sequences under mixed load |
 | Watch | 1 watcher | 200 sequential Puts | n/a | end-to-end event delivery |
 | WatchFanout | 5 watchers | 100 puts | n/a | fan-out + post-put drain delay |
 | LeaseExpiry | n/a | periodic count checks | n/a | 300-key expiry drain time |

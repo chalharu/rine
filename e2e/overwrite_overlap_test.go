@@ -103,6 +103,13 @@ func TestParsePerfPhases(t *testing.T) {
 	if !phaseEnabled(got, "TxnWide") || phaseEnabled(got, "Put") {
 		t.Fatalf("TxnWide-only filter must enable TxnWide and nothing else, got %v", got)
 	}
+	got, err = parsePerfPhases("MixedChurn")
+	if err != nil {
+		t.Fatalf("MixedChurn must parse, got error %v", err)
+	}
+	if !phaseEnabled(got, "MixedChurn") || phaseEnabled(got, "Get") {
+		t.Fatalf("MixedChurn-only filter must enable MixedChurn and nothing else, got %v", got)
+	}
 	got, err = parsePerfPhases("TxnWide, OverwriteRead")
 	if err != nil {
 		t.Fatalf("multi-phase filter must parse, got error %v", err)

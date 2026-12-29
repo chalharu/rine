@@ -957,6 +957,63 @@ func (f *perfFixture) mixedGetOp(rpc context.Context, key string) error {
 	return nil
 }
 
+// Concurrent heterogeneous churn: per key, fresh put, overwrite with a
+// distinct value, read-back asserting the overwrite is visible, delete
+// asserting one removal. Workers partition the keys, so each key's
+// sequence stays ordered on one worker (every assertion is
+// deterministic), while fresh inserts, overwrites, reads, and tombstones
+// from all workers contend and batch together server-side — the
+// mirror/update-storm shape no homogeneous phase produces, and the one
+// OverwriteRead (writes plus reads only) and the sequential Grown
+// phases (one worker, one op kind) do not cover. Throughput is
+// sequences/s (one sequence is four RPCs). A final prefix-emptiness
+// check fails loudly on any leaked churn key.
+func (f *perfFixture) mixedChurnPhase() {
+	f.t.Helper()
+	f.t.Run("MixedChurn", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const churnkeys = 1000
+		updated := strings.Repeat("y", 1024)
+		keys := make([]string, churnkeys)
+		for i := range keys {
+			keys[i] = f.p + "churn/" + strconv.Itoa(i)
+		}
+		p50, p95, p99, rate, err := measure(ctx, 8, keys, func(rpc context.Context, key string) error {
+			if _, err := f.c.Put(rpc, key, f.value); err != nil {
+				return err
+			}
+			if _, err := f.c.Put(rpc, key, updated); err != nil {
+				return err
+			}
+			r, err := f.c.Get(rpc, key)
+			if err != nil {
+				return err
+			}
+			if len(r.Kvs) != 1 || string(r.Kvs[0].Value) != updated {
+				return fmt.Errorf("incorrect mixed-churn Get result for %q", key)
+			}
+			d, err := f.c.Delete(rpc, key)
+			if err != nil {
+				return err
+			}
+			if d.Deleted != 1 {
+				return fmt.Errorf("mixed-churn delete of %q removed %d keys, want 1", key, d.Deleted)
+			}
+			return nil
+		}, f.budgets)
+		noError(t, err)
+		t.Logf("%d churn sequences (4 ops each, 8 workers): %.1f sequences/s (%.1f ops/s), p50=%v p95=%v p99=%v",
+			churnkeys, rate, rate*4, p50, p95, p99)
+		perfResult(t, "MixedChurn", float64(churnkeys), rate, p50, p95, p99)
+		r, err := f.c.Get(ctx, f.p+"churn/", clientv3.WithPrefix(), clientv3.WithCountOnly())
+		noError(t, err)
+		if r.Count != 0 {
+			t.Fatalf("%d mixed-churn keys remain under %q", r.Count, f.p+"churn/")
+		}
+	})
+}
+
 // One mixed-load prefix scan: 100 rows with the exact total. Split out
 // of getListPhase for the same reason.
 func (f *perfFixture) mixedListOp(listkeys int) func(context.Context, string) error {
@@ -1045,7 +1102,7 @@ var knownPerfPhases = []string{
 	"DeleteSeq", "DeleteCAS",
 	"GrownOverwrite", "GrownDelete", "MirrorSweep",
 	"CAS", "CASParallel",
-	"Get", "Range", "GetList",
+	"Get", "Range", "GetList", "MixedChurn",
 	"Watch", "WatchFanout", "LeaseExpiry",
 }
 
@@ -1153,6 +1210,7 @@ func TestPerformance(t *testing.T) {
 			{"Get", f.getPhase},
 			{"Range", f.rangePhase},
 			{"GetList", f.getListPhase},
+			{"MixedChurn", f.mixedChurnPhase},
 			{"Watch", f.watchPhase},
 			{"WatchFanout", f.watchFanoutPhase},
 			{"LeaseExpiry", f.leaseExpiryPhase},

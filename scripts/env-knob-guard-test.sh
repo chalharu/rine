@@ -13,6 +13,17 @@ RINE_BIN="${RINE_BIN:?set RINE_BIN to the rine binary under test}"
 PASS=0
 FAIL=0
 
+# Effective timeout for refusal probes: must be a positive integer.
+# `timeout 0` disables the deadline entirely, so 0/empty/non-numeric
+# values fall back to 60 instead of silently removing the hang guard.
+knob_timeout() {
+  local raw="${KNOB_TIMEOUT:-60}"
+  case "$raw" in
+  '' | *[!0-9]* | 0*) printf '60' ;;
+  *) printf '%s' "$raw" ;;
+  esac
+}
+
 # expect_refusal <needle> [ENV=val ...]: the server must exit nonzero
 # within the timeout with <needle> on combined output. A timeout (exit
 # 124) is an explicit FAIL: partial output may already contain the
@@ -22,7 +33,7 @@ expect_refusal() {
   local needle="$1"
   shift
   local out status
-  out="$(timeout "${KNOB_TIMEOUT:-60}" env "$@" "$RINE_BIN" 2>&1)"
+  out="$(timeout "$(knob_timeout)" env "$@" "$RINE_BIN" 2>&1)"
   status=$?
   if [[ $status -eq 124 ]]; then
     FAIL=$((FAIL + 1))
@@ -130,6 +141,33 @@ else
   FAIL=$((pin_fail_before + 1))
   PASS=$pin_pass_before
   echo "FAIL: hanging binary must fail on timeout (124), never pass"
+fi
+
+# Sanitize pin: KNOB_TIMEOUT=0 must not disable the deadline (`timeout 0`
+# means no deadline, so the hang guard would silently vanish). The
+# checks run in a `timeout`-bounded child (functions exported): 0/empty/
+# garbage must all fall back to 60 while a valid value passes through,
+# and a regression fails fast instead of hanging the job.
+sanitize_checks() {
+  local t
+  t="$(KNOB_TIMEOUT=0 knob_timeout)"
+  [[ $t == 60 ]] || return 1
+  t="$(KNOB_TIMEOUT='' knob_timeout)"
+  [[ $t == 60 ]] || return 1
+  t="$(KNOB_TIMEOUT=bogus knob_timeout)"
+  [[ $t == 60 ]] || return 1
+  t="$(KNOB_TIMEOUT=00 knob_timeout)"
+  [[ $t == 60 ]] || return 1
+  t="$(KNOB_TIMEOUT=7 knob_timeout)"
+  [[ $t == 7 ]] || return 1
+  return 0
+}
+export -f knob_timeout sanitize_checks
+if timeout 10 bash -c 'sanitize_checks'; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: KNOB_TIMEOUT=0/empty/garbage must fall back to 60, never disable the deadline"
 fi
 
 echo "env-knob-guard tests: $PASS passed, $FAIL failed"

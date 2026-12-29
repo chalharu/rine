@@ -250,24 +250,39 @@ sweep_decide RUN --labels "sweep" extra-positional
 # job (the sweep step keeps its own guard). The sweep_alone pair above
 # only pins the gate outputs — it cannot see the YAML — so a regression
 # to the old run-only condition would silently skip sweep-only PRs and
-# nothing above would fail. Pin the YAML text itself: the positive
-# asserts the combined condition is present, the negative replays the
-# old run-only line through the same matcher and requires no match.
-# Both run under `timeout`: a stuck grep must fail, never hang the job.
+# nothing above would fail. Pin the YAML text itself through one shared
+# matcher: the positive asserts the real file satisfies it, the
+# negative replays the old run-only line through the SAME matcher and
+# requires no match — so the negative has detection power instead of
+# asserting on a fixed string that could never match. The pattern is
+# anchored to the full `if:` line: comment residue or an appended
+# `&& false` no longer matches, and the step-level sweep guard (a
+# different `if:` shape) can never satisfy it. Both run under
+# `timeout`: a stuck grep must fail, never hang the job.
+# (Double quotes keep the YAML single quotes literal; `\\.` stays a
+# regex-escaped dot and `\$` the end anchor after quote removal.)
+COND_RE="^[[:space:]]*if: needs\\.perf-gate\\.outputs\\.run == 'true' \\|\\| needs\\.perf-gate\\.outputs\\.sweep == 'true'[[:space:]]*\$"
+job_condition_present() {
+  # job_condition_present <file>: succeeds iff <file> carries the
+  # combined job-level condition on its own `if:` line.
+  timeout 10 grep -qE "$COND_RE" "$1"
+}
 CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
-JOB_COND="needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'"
-if timeout 10 grep -qF "$JOB_COND" "$CI_YML"; then
+if job_condition_present "$CI_YML"; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1))
-  echo "FAIL: ci.yml perf-compare job must run on [$JOB_COND]"
+  echo "FAIL: ci.yml perf-compare job must run on its own if: line [run == 'true' || sweep == 'true']"
 fi
-if printf '%s\n' "    if: needs.perf-gate.outputs.run == 'true'" | timeout 10 grep -qF "$JOB_COND"; then
+OLD_YML="$(mktemp)"
+printf '%s\n' "    if: needs.perf-gate.outputs.run == 'true'" >"$OLD_YML"
+if job_condition_present "$OLD_YML"; then
   FAIL=$((FAIL + 1))
-  echo "FAIL: old run-only job condition must not match the combined-condition pin"
+  echo "FAIL: old run-only job condition must not satisfy the combined-condition matcher"
 else
   PASS=$((PASS + 1))
 fi
+rm -f "$OLD_YML"
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
