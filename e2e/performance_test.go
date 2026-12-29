@@ -957,6 +957,34 @@ func (f *perfFixture) mixedGetOp(rpc context.Context, key string) error {
 	return nil
 }
 
+// One churn sequence: fresh put, overwrite with a distinct value,
+// read-back asserting the overwrite is visible, delete asserting one
+// removal. Split out of mixedChurnPhase to keep that method's nesting
+// within the project's cognitive-complexity budget.
+func (f *perfFixture) mixedChurnOp(rpc context.Context, key, updated string) error {
+	if _, err := f.c.Put(rpc, key, f.value); err != nil {
+		return err
+	}
+	if _, err := f.c.Put(rpc, key, updated); err != nil {
+		return err
+	}
+	r, err := f.c.Get(rpc, key)
+	if err != nil {
+		return err
+	}
+	if len(r.Kvs) != 1 || string(r.Kvs[0].Value) != updated {
+		return fmt.Errorf("incorrect mixed-churn Get result for %q", key)
+	}
+	d, err := f.c.Delete(rpc, key)
+	if err != nil {
+		return err
+	}
+	if d.Deleted != 1 {
+		return fmt.Errorf("mixed-churn delete of %q removed %d keys, want 1", key, d.Deleted)
+	}
+	return nil
+}
+
 // Concurrent heterogeneous churn: per key, fresh put, overwrite with a
 // distinct value, read-back asserting the overwrite is visible, delete
 // asserting one removal. Workers partition the keys, so each key's
@@ -980,27 +1008,7 @@ func (f *perfFixture) mixedChurnPhase() {
 			keys[i] = f.p + "churn/" + strconv.Itoa(i)
 		}
 		p50, p95, p99, rate, err := measure(ctx, 8, keys, func(rpc context.Context, key string) error {
-			if _, err := f.c.Put(rpc, key, f.value); err != nil {
-				return err
-			}
-			if _, err := f.c.Put(rpc, key, updated); err != nil {
-				return err
-			}
-			r, err := f.c.Get(rpc, key)
-			if err != nil {
-				return err
-			}
-			if len(r.Kvs) != 1 || string(r.Kvs[0].Value) != updated {
-				return fmt.Errorf("incorrect mixed-churn Get result for %q", key)
-			}
-			d, err := f.c.Delete(rpc, key)
-			if err != nil {
-				return err
-			}
-			if d.Deleted != 1 {
-				return fmt.Errorf("mixed-churn delete of %q removed %d keys, want 1", key, d.Deleted)
-			}
-			return nil
+			return f.mixedChurnOp(rpc, key, updated)
 		}, f.budgets)
 		noError(t, err)
 		t.Logf("%d churn sequences (4 ops each, 8 workers): %.1f sequences/s (%.1f ops/s), p50=%v p95=%v p99=%v",

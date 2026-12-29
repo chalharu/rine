@@ -265,7 +265,8 @@ COND_RE="^[[:space:]]*if: needs\\.perf-gate\\.outputs\\.run == 'true' \\|\\| nee
 job_condition_present() {
   # job_condition_present <file>: succeeds iff <file> carries the
   # combined job-level condition on its own `if:` line.
-  timeout 10 grep -qE "$COND_RE" "$1"
+  local target="$1"
+  timeout 10 grep -qE "$COND_RE" "$target"
 }
 CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
 if job_condition_present "$CI_YML"; then
