@@ -13,24 +13,28 @@ literal — phase names are constants, never formatted):
 4. Empty stdin, a missing head variant, an unknown variant or phase
    name, a malformed RUNS, and a partial ref each exit nonzero with a
    named error; an absent ref is fine.
+5. A blank-only skip reason, an unknown or structurally exempt
+   allowlist entry, and a non-integer, duplicate, or out-of-range
+   round number each exit nonzero with a named error.
 
 The helper is imported in-process (not spawned) so `coverage run`
-measures both this file and perf-compare-aggregate.py for the Sonar
-Python coverage report; exit codes are main() return values, stdin and
-environ are swapped per case. Needs no database: the CI oracle-xe job
-runs it only because that job owns the coverage report.
+measures this file, perf-compare-aggregate.py, the shared
+perf_aggregate_common module, and the perf_aggregate_harness for the
+Sonar Python coverage report; exit codes are main() return values,
+stdin and environ are swapped per case. Needs no database: the CI
+oracle-xe job runs it only because that job owns the coverage report.
 Usage: `coverage run --append
 scripts/perf-compare-aggregate-guard-test.py`.
 """
 
-import contextlib
-import importlib.util
-import io
-import os
 import sys
 from pathlib import Path
 
-AGGREGATE_PY = str(Path(__file__).with_name("perf-compare-aggregate.py"))
+sys.path.insert(0, str(Path(__file__).parent))
+from perf_aggregate_harness import load_helper, make_checker, run_main
+
+HELPER_PY = "perf-compare-aggregate.py"
+ENV_KEYS = ("RUNS", "PERF_ALLOW_MISSING", "PERF_SKIP_REASON")
 
 PHASES = [
     "Put",
@@ -63,10 +67,7 @@ P99_BY_INDEX = ["3ms", "1500us", "2500µs", "0.004s", "5"]
 
 def load_aggregate():
     """Import the helper by path (never by spawned process)."""
-    spec = importlib.util.spec_from_file_location("perf_aggregate", AGGREGATE_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_helper(HELPER_PY)
 
 
 def line(variant, rnd, phase, p99):
@@ -95,34 +96,13 @@ def make_tsv(rounds=1, missing="", variants=("base", "head", "ref")):
 
 def run_helper(aggregate, tsv, env):
     """Run main() with swapped stdin/environ; return (code, out, err)."""
-    old_stdin, old_environ = sys.stdin, dict(os.environ)
-    sys.stdin = io.StringIO(tsv)
-    os.environ.update(env)
-    for key in ("RUNS", "PERF_ALLOW_MISSING", "PERF_SKIP_REASON"):
-        if key not in env:
-            os.environ.pop(key, None)
-    buf_out, buf_err = io.StringIO(), io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            code = aggregate.main()
-    finally:
-        sys.stdin = old_stdin
-        os.environ.clear()
-        os.environ.update(old_environ)
-    return code, buf_out.getvalue(), buf_err.getvalue()
+    return run_main(aggregate, tsv, env, ENV_KEYS)
 
 
 def main() -> int:
     """Drive every pin; 0 only when all assertions hold."""
     aggregate = load_aggregate()
-    failures = []
-
-    def check(name, cond, detail=""):
-        print(
-            f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True
-        )
-        if not cond:
-            failures.append(name)
+    check, failures = make_checker()
 
     # 1. Complete TSV: exit zero, tables present, no `n/a`.
     code, out, _ = run_helper(aggregate, make_tsv(), {"RUNS": "1"})
@@ -168,6 +148,45 @@ def main() -> int:
     )
     check("reasonless allowlist exits nonzero", code != 0, f"(exit={code})")
     check("reasonless names the cause", "PERF_SKIP_REASON" in err, "")
+    # A blank-only reason states nothing: whitespace must not pass as a
+    # justification for skipping a phase.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(missing="MirrorSweep"),
+        {
+            "RUNS": "1",
+            "PERF_ALLOW_MISSING": "MirrorSweep",
+            "PERF_SKIP_REASON": "   ",
+        },
+    )
+    check("blank-only reason exits nonzero", code != 0, f"(exit={code})")
+    check("blank-only names the cause", "PERF_SKIP_REASON" in err, "")
+    # An allowlist entry naming no tabled phase is a typo, not an
+    # exemption: it fails even when every phase is present.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(),
+        {"RUNS": "1", "PERF_ALLOW_MISSING": "Bogus", "PERF_SKIP_REASON": "x"},
+    )
+    check("unknown allowlist exits nonzero", code != 0, f"(exit={code})")
+    check(
+        "unknown allowlist names it",
+        "unknown phase(s) in PERF_ALLOW_MISSING: Bogus" in err,
+        "",
+    )
+    # A structurally exempt phase needs no allowlist entry: listing it
+    # is the same typo shape, with its own guidance.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(),
+        {
+            "RUNS": "1",
+            "PERF_ALLOW_MISSING": "LeaseExpiry",
+            "PERF_SKIP_REASON": "x",
+        },
+    )
+    check("exempt allowlist exits nonzero", code != 0, f"(exit={code})")
+    check("exempt allowlist names it", "need no allowlist entry" in err, "")
     # Allowlisted but partial (1 of 2 runs): exit nonzero, never a
     # one-sample cell posing as a 2-run median.
     partial = make_tsv(rounds=2)
@@ -209,6 +228,43 @@ def main() -> int:
     code, _, err = run_helper(aggregate, make_tsv(), {"RUNS": "bogus"})
     check("malformed RUNS exits nonzero", code != 0, f"(exit={code})")
     check("malformed RUNS names it", "RUNS must be a positive integer" in err, "")
+    # Zero RUNS names the same contract: the range 1..0 is empty.
+    code, _, err = run_helper(aggregate, make_tsv(), {"RUNS": "0"})
+    check("zero RUNS exits nonzero", code != 0, f"(exit={code})")
+    check("zero RUNS names it", "RUNS must be a positive integer" in err, "")
+    # A duplicate round masking a missing one passes the count check
+    # (same total), so the round check must catch it loudly.
+    dup = "\n".join(
+        ln
+        for ln in make_tsv(rounds=2).splitlines()
+        if "base\t2\tPERFRESULT phase=Put " not in ln
+    )
+    dup += "\n" + line("base", 1, "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, dup, {"RUNS": "2"})
+    check("duplicate round exits nonzero", code != 0, f"(exit={code})")
+    check("duplicate round names dup", "duplicate: 1" in err, "")
+    check("duplicate round names missing", "missing: 2" in err, "")
+    # An out-of-range round silently shifts which runs the median
+    # covers: loud too, with the expected range named.
+    oor = "\n".join(
+        ln
+        for ln in make_tsv().splitlines()
+        if "base\t1\tPERFRESULT phase=Put " not in ln
+    )
+    oor += "\n" + line("base", 0, "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, oor, {"RUNS": "1"})
+    check("out-of-range round exits nonzero", code != 0, f"(exit={code})")
+    check("out-of-range round names it", "out-of-range: 0" in err, "")
+    # A non-integer round is malformed input, never a skippable line.
+    bad = "\n".join(
+        ln
+        for ln in make_tsv().splitlines()
+        if "base\t1\tPERFRESULT phase=Put " not in ln
+    )
+    bad += "\n" + line("base", "x", "Put", "3ms") + "\n"
+    code, _, err = run_helper(aggregate, bad, {"RUNS": "1"})
+    check("non-integer round exits nonzero", code != 0, f"(exit={code})")
+    check("non-integer round names it", 'invalid round "x"' in err, "")
     # Ref present but partial: the reference must be complete too.
     ref_partial = "\n".join(
         line

@@ -85,6 +85,10 @@ decide "" RUN scripts/perf-compare-aggregate.py
 decide "" RUN scripts/perf-compare-aggregate-guard-test.py
 decide "" RUN scripts/perf-compare-guard.sh
 decide "" RUN scripts/perf-sweep-xe.sh
+decide "" RUN scripts/perf-sweep-aggregate.py
+decide "" RUN scripts/perf-sweep-aggregate-guard-test.py
+decide "" RUN scripts/perf_aggregate_common.py
+decide "" RUN scripts/perf_aggregate_harness.py
 decide "" RUN scripts/perf-sweep-gate.sh
 decide "" RUN scripts/perf-sweep-xe-test.sh
 decide "" RUN scripts/env-knob-guard-test.sh
@@ -391,6 +395,9 @@ rm -f "$DUP_YML"
 # job. FAIL lines go to stderr (shell S7677: error text belongs on
 # stderr, not stdout).
 AGGREGATOR="$(dirname "$0")/perf-compare-aggregate.py"
+# Shared dropped-phase name for the aggregation pins below (Sonar S1192:
+# one constant, not a repeated literal).
+AGG_DROP="MirrorSweep"
 PHASES="Put Txn TxnWide Overwrite1 Overwrite8 OverwriteRW GetRW DeleteSeq DeleteCAS GrownOverwrite GrownDelete MirrorSweep CAS CASParallel Get Range GetMixed ListMixed MixedChurn Watch WatchFanout"
 make_tsv() {
   # make_tsv <out> <variants> <rounds> [missing_phase] [extra_line]:
@@ -443,7 +450,7 @@ fi
 make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 agg_case "runs-2 headers its count" 0 "(2 runs each, release builds" RUNS=2
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
-make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "MirrorSweep"
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "$AGG_DROP"
 agg_case "missing MirrorSweep fails" 1 "ERROR: missing PERFRESULT for variant=base phase=MirrorSweep" RUNS=1
 agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head phase=MirrorSweep" RUNS=1
 # Intentional skip: the same gap with PERF_ALLOW_MISSING + reason
@@ -451,17 +458,29 @@ agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head 
 # failure above and this explicit skip are different paths, never the
 # same silent `n/a`.
 agg_case "allowlisted skip aggregates" 0 "skipped phases (intentional: sweep-only filter): MirrorSweep" \
-  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter"
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="sweep-only filter"
 # Same gap without a reason: exit nonzero.
 agg_case "reasonless allowlist fails" 1 "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON" \
-  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep"
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP"
+# A blank-only reason states nothing: whitespace must not pass as a
+# justification for skipping a phase.
+agg_case "blank-only reason fails" 1 "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON" \
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="   "
+# An allowlist entry that names no tabled phase is a typo, not an
+# exemption: it must fail even when every phase is present.
+agg_case "unknown allowlist phase fails" 1 "unknown phase(s) in PERF_ALLOW_MISSING: Bogus" \
+  RUNS=1 PERF_ALLOW_MISSING="Bogus" PERF_SKIP_REASON="x"
+# A structurally exempt phase needs no allowlist entry: listing it is
+# the same typo shape and fails with its own guidance.
+agg_case "exempt phase in allowlist fails" 1 "need no allowlist entry" \
+  RUNS=1 PERF_ALLOW_MISSING="LeaseExpiry" PERF_SKIP_REASON="x"
 # Allowlisted but partial (RUNS=2, one round present): exit nonzero, so
 # a one-sample cell can never pose as a 2-run median.
 make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 grep -v '^base	2	PERFRESULT phase=MirrorSweep ' "$AGG_TSV" >"$AGG_TSV.part"
 mv "$AGG_TSV.part" "$AGG_TSV"
 agg_case "partial allowlisted fails" 1 "expected 2 runs, got 1" \
-  RUNS=2 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="x"
+  RUNS=2 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="x"
 # Structural gaps, each with its named error.
 : >"$AGG_TSV"
 agg_case "empty stdin fails" 1 "no PERFRESULT lines on stdin" RUNS=1
@@ -473,6 +492,28 @@ make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "" "$(printf 'base\t1\tPERFRESULT phase=Bogus
 agg_case "unknown phase fails" 1 "unknown phase(s): Bogus" RUNS=1
 make_tsv "$AGG_TSV" "$BASE_HEAD" 1
 agg_case "malformed RUNS fails" 1 "RUNS must be a positive integer" RUNS=bogus
+agg_case "zero RUNS fails" 1 "RUNS must be a positive integer" RUNS=0
+# Round integrity: a duplicate round masking a missing one passes the
+# count check (same total), so the round check must catch it loudly.
+make_tsv "$AGG_TSV" "$BASE_HEAD" 2
+grep -v $'^base\t2\tPERFRESULT phase=Put ' "$AGG_TSV" >"$AGG_TSV.part"
+mv "$AGG_TSV.part" "$AGG_TSV"
+printf 'base\t1\tPERFRESULT phase=Put ops=200 rate=100.0 p50=1ms p95=2ms p99=3ms\n' >>"$AGG_TSV"
+agg_case "duplicate round fails" 1 "duplicate: 1" RUNS=2
+agg_case "duplicate names the missing round" 1 "missing: 2" RUNS=2
+# An out-of-range round (0 here) silently shifts which runs the median
+# covers: loud too, with the expected range named.
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
+grep -v $'^base\t1\tPERFRESULT phase=Put ' "$AGG_TSV" >"$AGG_TSV.part"
+mv "$AGG_TSV.part" "$AGG_TSV"
+printf 'base\t0\tPERFRESULT phase=Put ops=200 rate=100.0 p50=1ms p95=2ms p99=3ms\n' >>"$AGG_TSV"
+agg_case "out-of-range round fails" 1 "out-of-range: 0" RUNS=1
+# A non-integer round is malformed input, never a skippable line.
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
+grep -v $'^base\t1\tPERFRESULT phase=Put ' "$AGG_TSV" >"$AGG_TSV.part"
+mv "$AGG_TSV.part" "$AGG_TSV"
+printf 'base\tx\tPERFRESULT phase=Put ops=200 rate=100.0 p50=1ms p95=2ms p99=3ms\n' >>"$AGG_TSV"
+agg_case "non-integer round fails" 1 'invalid round "x"' RUNS=1
 # Ref present but partial: the reference must be complete too.
 make_tsv "$AGG_TSV" "base head ref" 1
 grep -vE '^ref	1	PERFRESULT phase=Get(RW|Mixed)? ' "$AGG_TSV" >"$AGG_TSV.part"

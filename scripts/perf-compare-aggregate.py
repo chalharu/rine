@@ -11,20 +11,23 @@ audit, so this helper takes no drains input.
 
 Missing data fails loudly (exit 1, `ERROR:` on stderr, never a
 traceback) instead of rendering `n/a`: empty stdin, a missing base or
-head variant, an unknown variant or phase name, and any (variant,
-phase) shortfall each fail with a named error. Every present variant
-(base, head, and ref when WITH_REF=1 runs it — the client runs the same
-suite for each) must carry exactly RUNS samples per table phase, and
-the tables only ever show full RUNS-sample medians, so a displayed
-median always matches its `(runs each)` header.
+head variant, an unknown variant or phase name, an unknown allowlist
+entry, a blank-only skip reason, and any (variant, phase) shortfall
+each fail with a named error. Every present variant (base, head, and
+ref when WITH_REF=1 runs it — the client runs the same suite for
+each) must carry exactly RUNS samples per table phase, and the samples
+must be exactly rounds 1..RUNS (a duplicate round masking a missing
+one still fails), so a displayed median always matches its `(runs
+each)` header.
 
 Intentional skips are allowlisted, never silent: phases named in the
 `PERF_ALLOW_MISSING` env (comma-separated) may be absent, but only
-with `PERF_SKIP_REASON` stating why, and the exemption covers absence
-only (`got == 0` renders `skipped`): a partial run still fails, and a
-fully present allowlisted phase renders its data. The default (env
-unset) allows no skips, so the CI perf-compare run — which exercises
-every phase — fails on any gap.
+with a non-blank `PERF_SKIP_REASON` stating why, only for tabled
+phase names (an unknown entry is a typo, never an exemption), and the
+exemption covers absence only (`got == 0` renders `skipped`): a
+partial run still fails, and a fully present allowlisted phase renders
+its data. The default (env unset) allows no skips, so the CI
+perf-compare run — which exercises every phase — fails on any gap.
 
 `LeaseExpiry` is explicitly exempt (EXEMPT_PHASES with its reason):
 its raw PERFRESULT lines stay auditable in the log, but it never enters
@@ -42,6 +45,20 @@ import os
 import statistics
 import sys
 from collections import defaultdict
+
+# Shared contracts live in perf_aggregate_common (underscore name, so
+# it is importable — unlike the hyphenated script names). The helpers
+# run as `python3 scripts/<helper>.py` and are imported in-process by
+# the guard tests from the repository root; in both cases this file's
+# directory is the entry point, but belt-and-braces keeps the import
+# working no matter the caller's working directory.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from perf_aggregate_common import (
+    AggregationError,
+    describe_round_gap,
+    num,
+    parse_runs,
+)
 
 PHASES = [
     "Put",
@@ -80,25 +97,28 @@ EXEMPT_PHASES = {
 }
 
 
-def num(s):
-    """Latency token to milliseconds (Go duration rendering)."""
-    if s.endswith("ms"):
-        return float(s[:-2])
-    if s.endswith(("us", "µs")):
-        return float(s[:-2]) / 1000
-    if s.endswith("s"):
-        return float(s[:-1]) * 1000
-    return float(s)
-
-
 def parse_results(lines):
-    """TSV lines to {(variant, phase): [result dicts]}."""
+    """TSV lines to ({(variant, phase): [result dicts]}, {(variant, phase): [rounds]}).
+
+    The round column must be an integer: a non-integer round is
+    malformed input, never a skippable line, so it fails loudly here
+    instead of silently shifting the medians. Range and uniqueness are
+    checked later by `round_errors`, once RUNS is known.
+    """
     vals = defaultdict(list)
-    for line in lines:
+    rounds = defaultdict(list)
+    for lineno, line in enumerate(lines, 1):
         parts = line.split()
         if len(parts) < 3:
             continue
         variant = parts[0]
+        try:
+            rnd = int(parts[1])
+        except ValueError:
+            raise AggregationError(
+                f'invalid round "{parts[1]}" for variant={variant} '
+                f"(line {lineno}: rounds must be integers 1..RUNS)"
+            ) from None
         kv = {}
         for p in parts[2:]:
             if "=" in p:
@@ -107,12 +127,8 @@ def parse_results(lines):
         if "phase" not in kv:
             continue
         vals[(variant, kv["phase"])].append(kv)
-    return vals
-
-
-class AggregationError(Exception):
-    """Loud, single-line failure (no traceback): the comparison is
-    incomplete or the invocation is malformed."""
+        rounds[(variant, kv["phase"])].append(rnd)
+    return vals, rounds
 
 
 def missing_errors(vals, runs, allow):
@@ -195,6 +211,52 @@ def check_phases(vals):
         )
 
 
+def check_allowlist(allow):
+    """Reject allowlist entries that can never exempt anything.
+
+    An unknown name is a typo that would otherwise pass silently while
+    the intended phase still fails the comparison; a structurally
+    exempt phase (`LeaseExpiry`) needs no allowlist entry by design, so
+    listing it is the same typo shape. Both fail loudly here instead of
+    passing as a no-op exemption.
+    """
+    unknown = sorted(set(allow) - set(PHASES) - set(EXEMPT_PHASES))
+    if unknown:
+        raise AggregationError(
+            f"unknown phase(s) in PERF_ALLOW_MISSING: {', '.join(unknown)} "
+            f"(allowlist only tabled phases: {', '.join(PHASES)})"
+        )
+    exempt = sorted(set(allow) & set(EXEMPT_PHASES))
+    if exempt:
+        raise AggregationError(
+            f"exempt phase(s) in PERF_ALLOW_MISSING: {', '.join(exempt)} "
+            "(structurally exempt phases need no allowlist entry; remove them)"
+        )
+
+
+def round_errors(rounds, runs):
+    """Loud gap descriptions, one per (variant, phase) with bad rounds.
+
+    Every tabled cell must hold exactly rounds 1..RUNS; exempt phases
+    never reach the tables, so they carry no round contract. The
+    defect wording is shared with the sweep helper through
+    `describe_round_gap`.
+    """
+    errors = []
+    for variant, phase in sorted(rounds):
+        if phase not in PHASES:
+            continue
+        got = rounds[(variant, phase)]
+        suffix = describe_round_gap(got, runs)
+        if suffix:
+            errors.append(
+                f"bad rounds for variant={variant} phase={phase} "
+                f"(got [{', '.join(map(str, sorted(got)))}], "
+                f"expected exactly rounds 1..{runs}{suffix})"
+            )
+    return errors
+
+
 def render_tables(vals, runs, allow, skip_reason):
     """Median ops/s and p99 tables; allowlisted gaps render as `skipped`."""
     variants = sorted({pair[0] for pair in vals}, key=lambda v: VARIANT_ORDER[v])
@@ -233,19 +295,6 @@ def render_tables(vals, runs, allow, skip_reason):
     return "\n".join(out)
 
 
-def parse_runs(raw):
-    """RUNS env to a positive int; malformed values fail loudly."""
-    try:
-        runs = int(raw)
-    except (TypeError, ValueError):
-        raise AggregationError(
-            f'RUNS must be a positive integer, got "{raw}"'
-        ) from None
-    if runs < 1:
-        raise AggregationError(f'RUNS must be a positive integer, got "{raw}"')
-    return runs
-
-
 def run():
     """Aggregate stdin; 0 on complete tables, 1 naming every gap."""
     runs = parse_runs(os.environ.get("RUNS", "3"))
@@ -254,15 +303,19 @@ def run():
         for name in os.environ.get("PERF_ALLOW_MISSING", "").split(",")
         if name.strip()
     }
-    skip_reason = os.environ.get("PERF_SKIP_REASON", "")
+    # A blank-only reason states nothing: strip first so whitespace
+    # cannot pass as a justification for skipping a phase.
+    skip_reason = os.environ.get("PERF_SKIP_REASON", "").strip()
     if allow and not skip_reason:
         raise AggregationError(
             "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON (state the reason)"
         )
-    vals = parse_results(sys.stdin)
+    vals, rounds = parse_results(sys.stdin)
     check_variants(vals)
     check_phases(vals)
+    check_allowlist(allow)
     errors = missing_errors(vals, runs, allow)
+    errors.extend(round_errors(rounds, runs))
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)

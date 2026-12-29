@@ -112,12 +112,23 @@ stop_ref() {
 run_perf() {
   local variant="$1" endpoint="$2" round="$3"
   local log="$WORKDIR/${variant}-r${round}.log"
+  local lines
   echo "--- run: $variant round $round ($endpoint) ---"
-  (
+  # A failed client run must leave its evidence in the job log: the
+  # per-run log lives in WORKDIR, which the EXIT trap removes, so dump
+  # the tail loudly here before failing instead of deleting it
+  # silently.
+  if ! (
     cd e2e
     ETCD_ENDPOINT="$endpoint" ETCD_PERF=1 \
       go test -mod=readonly -count=1 -timeout=8m -run '^TestPerformance$' -v . >"$log" 2>&1
-  )
+  ); then
+    echo "ERROR: perf-compare run failed: $variant round $round; last 60 lines of $log:" >&2
+    tail -n 60 "$log" >&2
+    return 1
+  fi
+  lines="$(grep -c 'PERFRESULT ' "$log" || true)"
+  echo "run $variant round $round produced $lines PERFRESULT line(s)"
   grep -h 'PERFRESULT ' "$log" | sed "s/^/$variant\t$round\t/" >>"$WORKDIR/results.tsv"
   grep -h 'PERFRESULT_DRAIN ' "$log" | sed "s/^/$variant\t$round\t/" >>"$WORKDIR/drains.tsv" || true
   echo "logged ${variant} round ${round}"
