@@ -13,7 +13,9 @@ Only TxnWide rows enter the tables: the sweep client runs with
 ETCD_PERF_PHASES=TxnWide, so any other tabled phase in the input means
 the filter drifted and fails loudly. `LeaseExpiry` is explicitly
 exempt (it never enters sweep tables by design, same as the
-perf-compare helper).
+perf-compare helper): exempt rows skip before the seq duplicate
+check, because run_txnwide tags every PERFRESULT line of one run
+with the same SEQ.
 
 Counts fail loudly (exit 1, `ERROR:` on stderr, never a traceback)
 instead of rendering medians over partial data: every point named in
@@ -43,6 +45,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perf_aggregate_common import (
     AggregationError,
     describe_round_gap,
+    metric_ms,
+    metric_rate,
     num,
     parse_runs,
 )
@@ -73,10 +77,27 @@ def parse_row(parts, lineno, seen_seqs):
 
     Blank/short lines and phaseless lines carry no result and are
     skipped; anything else malformed (bad seq, duplicate seq, bad
-    point, bad round, unexpected phase) fails loudly with the line
-    number. Only TxnWide rows are returned.
+    point, bad round, unexpected phase, non-finite or negative
+    metrics) fails loudly with the line number. Only TxnWide rows
+    are returned.
+
+    The LeaseExpiry skip precedes the seq duplicate check on
+    purpose: run_txnwide tags every PERFRESULT line of one run with
+    the run's own SEQ, so a LeaseExpiry line from a real run shares
+    its TxnWide row's seq. Checking duplicates first would make the
+    exemption unreachable in exactly the producer shape that could
+    trigger it. Phaseless handling is untouched (out-of-band seqs in
+    practice; changing it is out of scope).
     """
     if len(parts) < 6:
+        return None
+    kv = {}
+    for p in parts[4:]:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            kv[k] = v
+    phase = kv.get("phase")
+    if phase == "LeaseExpiry":
         return None
     try:
         seq = int(parts[0])
@@ -97,13 +118,7 @@ def parse_row(parts, lineno, seen_seqs):
             f'invalid round "{parts[2]}" (line {lineno}: rounds must be '
             "integers 1..RUNS)"
         ) from None
-    kv = {}
-    for p in parts[4:]:
-        if "=" in p:
-            k, v = p.split("=", 1)
-            kv[k] = v
-    phase = kv.get("phase")
-    if phase is None or phase == "LeaseExpiry":
+    if phase is None:
         return None
     if phase != "TxnWide":
         raise AggregationError(
@@ -111,6 +126,10 @@ def parse_row(parts, lineno, seen_seqs):
             "TxnWide only; any other tabled phase means the "
             "ETCD_PERF_PHASES filter drifted)"
         )
+    where = f"seq={seq} point={width}x{pool} round={rnd} (line {lineno})"
+    metric_rate(kv.get("rate"), f"rate {where}")
+    for name in ("p50", "p95", "p99"):
+        metric_ms(kv.get(name), f"{name} {where}")
     return seq, parts[3], f"{width}x{pool}", rnd, kv
 
 

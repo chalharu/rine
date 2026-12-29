@@ -37,7 +37,7 @@ BASE_RINE="${BASE_RINE:?set BASE_RINE to the release rine binary (base)}"
 REF_ETCD="${REF_ETCD:?set REF_ETCD to the release etcd binary}"
 WITH_REF="${WITH_REF:-0}"
 
-RINE_PORT=2379
+RINE_PORT="${RINE_PORT-2379}"
 REF_PORT=12379
 RUNS="${RUNS:-3}"
 
@@ -129,6 +129,16 @@ run_perf() {
   fi
   lines="$(grep -c 'PERFRESULT ' "$log" || true)"
   echo "run $variant round $round produced $lines PERFRESULT line(s)"
+  # Zero PERFRESULT lines means the client ran the wrong shape (or
+  # printed nothing to aggregate): fail on the run itself — naming
+  # variant and round and dumping the tail — instead of letting the
+  # aggregation fail later with no per-run evidence.
+  if [[ $lines -eq 0 ]]; then
+    echo "ERROR: perf-compare run produced 0 PERFRESULT lines, want >0" >&2
+    echo "($variant round $round; see $log, tail follows):" >&2
+    tail -n 60 "$log" >&2
+    return 1
+  fi
   grep -h 'PERFRESULT ' "$log" | sed "s/^/$variant\t$round\t/" >>"$WORKDIR/results.tsv"
   grep -h 'PERFRESULT_DRAIN ' "$log" | sed "s/^/$variant\t$round\t/" >>"$WORKDIR/drains.tsv" || true
   echo "logged ${variant} round ${round}"

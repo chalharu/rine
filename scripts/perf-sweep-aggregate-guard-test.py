@@ -11,6 +11,10 @@ and literal — point names are constants, never formatted):
    seq, a non-integer or duplicate or out-of-range round, an
    unexpected phase, and empty input each exit nonzero with a named
    error.
+3. A LeaseExpiry row sharing its run's seq (the real producer shape)
+   aggregates fine, while a non-finite or negative rate or p99, or
+   a missing rate or p99 token, exits nonzero naming the metric
+   (never an exit-0 table or a traceback).
 
 The helper is imported in-process (not spawned) so `coverage run`
 measures this file, perf-sweep-aggregate.py, the shared
@@ -236,6 +240,55 @@ def main() -> int:
     code, _, err = run_helper(aggregate, tainted, {"RUNS": "1", "SWEEP_POINTS": "4x16"})
     check("non-integer seq exits nonzero", code != 0, f"(exit={code})")
     check("non-integer seq names it", 'invalid seq "x"' in err, "")
+
+    # 16. LeaseExpiry sharing its run's seq (the real producer shape:
+    # run_txnwide tags every PERFRESULT line of one run with the same
+    # SEQ): the exemption precedes the seq duplicate check, so this
+    # aggregates fine instead of failing on the shared seq.
+    shared = (
+        make_tsv()
+        + line(1, "2x16", 1, rate="2943.0", p99="0s").replace(
+            "phase=TxnWide", "phase=LeaseExpiry"
+        )
+        + "\n"
+    )
+    code, out, _ = run_helper(aggregate, shared, env)
+    check("shared-seq LeaseExpiry exits zero", code == 0, f"(exit={code})")
+    check("shared-seq LeaseExpiry never surfaces", "LeaseExpiry" not in out, "")
+
+    # 17. Non-finite or negative metrics fail loudly, never as exit-0
+    # tables: each bad value below rendered a median row before.
+    for bad_rate in ("nan", "inf", "-1.0", "bogus"):
+        tainted = make_tsv(rounds=1, points=["4x16"]).replace(
+            "rate=100.0", f"rate={bad_rate}"
+        )
+        code, _, err = run_helper(
+            aggregate, tainted, {"RUNS": "1", "SWEEP_POINTS": "4x16"}
+        )
+        check(f"bad rate {bad_rate} exits nonzero", code != 0, f"(exit={code})")
+        check(f"bad rate {bad_rate} names rate", "invalid rate" in err, "")
+    for bad_p99 in ("nan", "inf", "-1ms", "bogus"):
+        tainted = make_tsv(rounds=1, points=["4x16"]).replace(
+            "p99=1500us", f"p99={bad_p99}"
+        )
+        code, _, err = run_helper(
+            aggregate, tainted, {"RUNS": "1", "SWEEP_POINTS": "4x16"}
+        )
+        check(f"bad p99 {bad_p99} exits nonzero", code != 0, f"(exit={code})")
+        check(f"bad p99 {bad_p99} names latency", "invalid latency" in err, "")
+
+    # 18. Missing metric tokens fail loudly with the metric named, never
+    # as a traceback (both escaped as KeyError before).
+    no_rate = make_tsv(rounds=1, points=["4x16"]).replace(" rate=100.0", "")
+    code, _, err = run_helper(aggregate, no_rate, {"RUNS": "1", "SWEEP_POINTS": "4x16"})
+    check("missing rate exits nonzero", code != 0, f"(exit={code})")
+    check("missing rate names rate", "invalid rate (missing)" in err, "")
+    check("missing rate has no traceback", "Traceback" not in err, "")
+    no_p99 = make_tsv(rounds=1, points=["4x16"]).replace(" p99=1500us", "")
+    code, _, err = run_helper(aggregate, no_p99, {"RUNS": "1", "SWEEP_POINTS": "4x16"})
+    check("missing p99 exits nonzero", code != 0, f"(exit={code})")
+    check("missing p99 names latency", "invalid latency (missing)" in err, "")
+    check("missing p99 has no traceback", "Traceback" not in err, "")
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)

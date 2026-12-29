@@ -56,6 +56,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from perf_aggregate_common import (
     AggregationError,
     describe_round_gap,
+    metric_ms,
+    metric_rate,
     num,
     parse_runs,
 )
@@ -104,6 +106,14 @@ def parse_results(lines):
     malformed input, never a skippable line, so it fails loudly here
     instead of silently shifting the medians. Range and uniqueness are
     checked later by `round_errors`, once RUNS is known.
+
+    Tabled phases also validate their rendered metrics here (rate and
+    p99 — the only metrics the tables carry): `float()`/`num()` alone
+    would pass `nan`/`inf`/negatives through to an exit-0 table, and
+    a missing token would escape as a traceback, so both fail loudly
+    with the metric named. Structurally exempt phases skip validation
+    entirely (not even partial LeaseExpiry data can fail the run);
+    unknown phases stay for `check_phases` to name.
     """
     vals = defaultdict(list)
     rounds = defaultdict(list)
@@ -126,8 +136,13 @@ def parse_results(lines):
                 kv[k] = v
         if "phase" not in kv:
             continue
-        vals[(variant, kv["phase"])].append(kv)
-        rounds[(variant, kv["phase"])].append(rnd)
+        phase = kv["phase"]
+        if phase in PHASES:
+            where = f"variant={variant} phase={phase} round={rnd} (line {lineno})"
+            metric_rate(kv.get("rate"), f"rate {where}")
+            metric_ms(kv.get("p99"), f"p99 {where}")
+        vals[(variant, phase)].append(kv)
+        rounds[(variant, phase)].append(rnd)
     return vals, rounds
 
 
