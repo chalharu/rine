@@ -46,6 +46,20 @@ import statistics
 import sys
 from collections import defaultdict
 
+# Shared contracts live in perf_aggregate_common (underscore name, so
+# it is importable — unlike the hyphenated script names). The helpers
+# run as `python3 scripts/<helper>.py` and are imported in-process by
+# the guard tests from the repository root; in both cases this file's
+# directory is the entry point, but belt-and-braces keeps the import
+# working no matter the caller's working directory.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from perf_aggregate_common import (
+    AggregationError,
+    describe_round_gap,
+    num,
+    parse_runs,
+)
+
 PHASES = [
     "Put",
     "Txn",
@@ -83,17 +97,6 @@ EXEMPT_PHASES = {
 }
 
 
-def num(s):
-    """Latency token to milliseconds (Go duration rendering)."""
-    if s.endswith("ms"):
-        return float(s[:-2])
-    if s.endswith(("us", "µs")):
-        return float(s[:-2]) / 1000
-    if s.endswith("s"):
-        return float(s[:-1]) * 1000
-    return float(s)
-
-
 def parse_results(lines):
     """TSV lines to ({(variant, phase): [result dicts]}, {(variant, phase): [rounds]}).
 
@@ -126,11 +129,6 @@ def parse_results(lines):
         vals[(variant, kv["phase"])].append(kv)
         rounds[(variant, kv["phase"])].append(rnd)
     return vals, rounds
-
-
-class AggregationError(Exception):
-    """Loud, single-line failure (no traceback): the comparison is
-    incomplete or the invocation is malformed."""
 
 
 def missing_errors(vals, runs, allow):
@@ -239,31 +237,18 @@ def check_allowlist(allow):
 def round_errors(rounds, runs):
     """Loud gap descriptions, one per (variant, phase) with bad rounds.
 
-    Counts alone cannot prove round integrity: a duplicate round
-    masking a missing one passes the count check with the wrong
-    samples, and an out-of-range round (0, or past RUNS) silently
-    shifts which runs the median covers. Every tabled cell must hold
-    exactly rounds 1..RUNS; exempt phases never reach the tables, so
-    they carry no round contract.
+    Every tabled cell must hold exactly rounds 1..RUNS; exempt phases
+    never reach the tables, so they carry no round contract. The
+    defect wording is shared with the sweep helper through
+    `describe_round_gap`.
     """
     errors = []
     for variant, phase in sorted(rounds):
         if phase not in PHASES:
             continue
         got = rounds[(variant, phase)]
-        want = list(range(1, runs + 1))
-        if sorted(got) != want:
-            details = []
-            dups = sorted({r for r in got if got.count(r) > 1})
-            if dups:
-                details.append(f"duplicate: {', '.join(map(str, dups))}")
-            missing = [r for r in want if r not in got]
-            if missing:
-                details.append(f"missing: {', '.join(map(str, missing))}")
-            extra = sorted({r for r in got if r < 1 or r > runs})
-            if extra:
-                details.append(f"out-of-range: {', '.join(map(str, extra))}")
-            suffix = f" ({'; '.join(details)})" if details else ""
+        suffix = describe_round_gap(got, runs)
+        if suffix:
             errors.append(
                 f"bad rounds for variant={variant} phase={phase} "
                 f"(got [{', '.join(map(str, sorted(got)))}], "
@@ -308,19 +293,6 @@ def render_tables(vals, runs, allow, skip_reason):
         )
     )
     return "\n".join(out)
-
-
-def parse_runs(raw):
-    """RUNS env to a positive int; malformed values fail loudly."""
-    try:
-        runs = int(raw)
-    except (TypeError, ValueError):
-        raise AggregationError(
-            f'RUNS must be a positive integer, got "{raw}"'
-        ) from None
-    if runs < 1:
-        raise AggregationError(f'RUNS must be a positive integer, got "{raw}"')
-    return runs
 
 
 def run():

@@ -26,6 +26,7 @@
 # - .github/workflows/ — this gating and the harness must be exercised
 # - scripts/perf-compare.sh, scripts/perf-gate*.sh,
 #   scripts/perf-compare-guard.sh, scripts/perf-compare-aggregate*.py,
+#   scripts/perf_aggregate_*.py (shared helper/harness),
 #   scripts/perf-sweep-xe.sh, scripts/perf-sweep-aggregate*.py,
 #   scripts/perf-sweep-gate.sh, scripts/perf-sweep-xe-test.sh,
 #   scripts/env-knob-guard-test.sh,
@@ -100,6 +101,7 @@ for f in "${FILES[@]}"; do
     .github/workflows/* | scripts/perf-compare.sh | scripts/perf-gate.sh | \
     scripts/perf-compare-guard.sh | scripts/perf-compare-aggregate.py | \
     scripts/perf-compare-aggregate-guard-test.py | \
+    scripts/perf_aggregate_common.py | scripts/perf_aggregate_harness.py | \
     scripts/perf-sweep-xe.sh | scripts/perf-sweep-aggregate.py | \
     scripts/perf-sweep-aggregate-guard-test.py | \
     scripts/perf-sweep-gate.sh | scripts/perf-sweep-xe-test.sh | \

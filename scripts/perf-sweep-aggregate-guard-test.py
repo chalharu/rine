@@ -13,22 +13,23 @@ and literal — point names are constants, never formatted):
    error.
 
 The helper is imported in-process (not spawned) so `coverage run`
-measures both this file and perf-sweep-aggregate.py for the Sonar
-Python coverage report; exit codes are main() return values, stdin and
-environ are swapped per case. Needs no database: the CI oracle-xe job
-runs it only because that job owns the coverage report.
+measures this file, perf-sweep-aggregate.py, the shared
+perf_aggregate_common module, and the perf_aggregate_harness for the
+Sonar Python coverage report; exit codes are main() return values,
+stdin and environ are swapped per case. Needs no database: the CI
+oracle-xe job runs it only because that job owns the coverage report.
 Usage: `coverage run --append
 scripts/perf-sweep-aggregate-guard-test.py`.
 """
 
-import contextlib
-import importlib.util
-import io
-import os
 import sys
 from pathlib import Path
 
-AGGREGATE_PY = str(Path(__file__).with_name("perf-sweep-aggregate.py"))
+sys.path.insert(0, str(Path(__file__).parent))
+from perf_aggregate_harness import load_helper, make_checker, run_main
+
+HELPER_PY = "perf-sweep-aggregate.py"
+ENV_KEYS = ("RUNS", "SWEEP_POINTS")
 
 POINTS = ["2x16", "4x16", "8x16", "4x32"]
 
@@ -39,10 +40,7 @@ P99_BY_INDEX = ["3ms", "1500us", "2500µs", "0.004s", "5"]
 
 def load_aggregate():
     """Import the helper by path (never by spawned process)."""
-    spec = importlib.util.spec_from_file_location("sweep_aggregate", AGGREGATE_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_helper(HELPER_PY)
 
 
 def line(seq, point, rnd, rate="100.0", p99="3ms"):
@@ -59,10 +57,7 @@ def make_tsv(rounds=2, drop_point="", drop_round="", points=POINTS):
     # The phaseless line carries an out-of-band seq (999) so it can
     # never collide with a real run's seq: it proves phaseless lines
     # are skipped without tripping the duplicate-seq pin.
-    phaseless = (
-        "999\t4x16\t1\t2026-01-01T00:00:00Z\t"
-        "PERFRESULT rate=1.0 p99=1ms"
-    )
+    phaseless = "999\t4x16\t1\t2026-01-01T00:00:00Z\tPERFRESULT rate=1.0 p99=1ms"
     data = [phaseless]
     seq = 0
     for rnd in range(1, rounds + 1):
@@ -70,40 +65,21 @@ def make_tsv(rounds=2, drop_point="", drop_round="", points=POINTS):
             if point == drop_point and (not drop_round or str(rnd) == drop_round):
                 continue
             seq += 1
-            data.append(line(seq, point, rnd, p99=P99_BY_INDEX[seq % len(P99_BY_INDEX)]))
+            data.append(
+                line(seq, point, rnd, p99=P99_BY_INDEX[seq % len(P99_BY_INDEX)])
+            )
     return "\n".join(["", "short"] + data) + "\n"
 
 
 def run_helper(aggregate, tsv, env):
     """Run main() with swapped stdin/environ; return (code, out, err)."""
-    old_stdin, old_environ = sys.stdin, dict(os.environ)
-    sys.stdin = io.StringIO(tsv)
-    os.environ.update(env)
-    for key in ("RUNS", "SWEEP_POINTS"):
-        if key not in env:
-            os.environ.pop(key, None)
-    buf_out, buf_err = io.StringIO(), io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            code = aggregate.main()
-    finally:
-        sys.stdin = old_stdin
-        os.environ.clear()
-        os.environ.update(old_environ)
-    return code, buf_out.getvalue(), buf_err.getvalue()
+    return run_main(aggregate, tsv, env, ENV_KEYS)
 
 
 def main() -> int:
     """Drive every pin; 0 only when all assertions hold."""
     aggregate = load_aggregate()
-    failures = []
-
-    def check(name, cond, detail=""):
-        print(
-            f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True
-        )
-        if not cond:
-            failures.append(name)
+    check, failures = make_checker()
 
     env = {"RUNS": "2", "SWEEP_POINTS": " ".join(POINTS)}
 
@@ -163,9 +139,7 @@ def main() -> int:
         if not ln.startswith("1\t")
     )
     oor += "\n" + line(99, "4x16", 0) + "\n"
-    code, _, err = run_helper(
-        aggregate, oor, {"RUNS": "1", "SWEEP_POINTS": "4x16"}
-    )
+    code, _, err = run_helper(aggregate, oor, {"RUNS": "1", "SWEEP_POINTS": "4x16"})
     check("out-of-range round exits nonzero", code != 0, f"(exit={code})")
     check("out-of-range round names it", "out-of-range: 0" in err, "")
 
@@ -183,17 +157,25 @@ def main() -> int:
     check("non-integer round names it", 'invalid round "x"' in err, "")
 
     # 9. An unexpected tabled phase: the sweep filter drifted, loud.
-    drifted = make_tsv() + line(99, "4x16", 1, rate="1.0", p99="1ms").replace(
-        "phase=TxnWide", "phase=Get"
-    ) + "\n"
+    drifted = (
+        make_tsv()
+        + line(99, "4x16", 1, rate="1.0", p99="1ms").replace(
+            "phase=TxnWide", "phase=Get"
+        )
+        + "\n"
+    )
     code, _, err = run_helper(aggregate, drifted, env)
     check("unexpected phase exits nonzero", code != 0, f"(exit={code})")
     check("unexpected phase names it", 'unexpected phase "Get"' in err, "")
 
     # 10. LeaseExpiry stays exempt: extra lopsided rows aggregate fine.
-    exempt = make_tsv() + line(99, "4x16", 1, rate="2943.0", p99="0s").replace(
-        "phase=TxnWide", "phase=LeaseExpiry"
-    ) + "\n"
+    exempt = (
+        make_tsv()
+        + line(99, "4x16", 1, rate="2943.0", p99="0s").replace(
+            "phase=TxnWide", "phase=LeaseExpiry"
+        )
+        + "\n"
+    )
     code, out, _ = run_helper(aggregate, exempt, env)
     check("exempt LeaseExpiry exits zero", code == 0, f"(exit={code})")
     check("exempt LeaseExpiry never surfaces", "LeaseExpiry" not in out, "")
@@ -249,9 +231,7 @@ def main() -> int:
         check(f"bad cell {bad_cell} exits nonzero", code != 0, f"(exit={code})")
         check(f"bad cell {bad_cell} names it", needle in err, "")
     tainted = make_tsv(rounds=1, points=["4x16"])
-    tainted = "\n".join(
-        ln for ln in tainted.splitlines() if not ln.startswith("1\t")
-    )
+    tainted = "\n".join(ln for ln in tainted.splitlines() if not ln.startswith("1\t"))
     tainted += "\n" + line("x", "4x16", 1) + "\n"
     code, _, err = run_helper(aggregate, tainted, {"RUNS": "1", "SWEEP_POINTS": "4x16"})
     check("non-integer seq exits nonzero", code != 0, f"(exit={code})")

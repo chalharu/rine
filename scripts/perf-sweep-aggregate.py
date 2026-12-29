@@ -36,21 +36,16 @@ import statistics
 import sys
 from collections import defaultdict
 
-
-class AggregationError(Exception):
-    """Loud, single-line failure (no traceback): the sweep output is
-    incomplete or the invocation is malformed."""
-
-
-def num(s):
-    """Latency token to milliseconds (Go duration rendering)."""
-    if s.endswith("ms"):
-        return float(s[:-2])
-    if s.endswith(("us", "µs")):
-        return float(s[:-2]) / 1000
-    if s.endswith("s"):
-        return float(s[:-1]) * 1000
-    return float(s)
+# Shared contracts live in perf_aggregate_common (underscore name, so
+# it is importable — unlike the hyphenated script names); see
+# perf-compare-aggregate.py for the import rationale.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from perf_aggregate_common import (
+    AggregationError,
+    describe_round_gap,
+    num,
+    parse_runs,
+)
 
 
 def parse_point(raw, lineno):
@@ -73,6 +68,52 @@ def parse_point(raw, lineno):
     return width, pool
 
 
+def parse_row(parts, lineno, seen_seqs):
+    """One TSV line to (seq, t0, point, round, kv), or None to skip.
+
+    Blank/short lines and phaseless lines carry no result and are
+    skipped; anything else malformed (bad seq, duplicate seq, bad
+    point, bad round, unexpected phase) fails loudly with the line
+    number. Only TxnWide rows are returned.
+    """
+    if len(parts) < 6:
+        return None
+    try:
+        seq = int(parts[0])
+    except ValueError:
+        raise AggregationError(
+            f'invalid seq "{parts[0]}" (line {lineno}: seq must be an integer)'
+        ) from None
+    if seq in seen_seqs:
+        raise AggregationError(
+            f"duplicate seq {seq} (line {lineno}: each run must be logged once)"
+        )
+    seen_seqs.add(seq)
+    width, pool = parse_point(parts[1], lineno)
+    try:
+        rnd = int(parts[2])
+    except ValueError:
+        raise AggregationError(
+            f'invalid round "{parts[2]}" (line {lineno}: rounds must be '
+            "integers 1..RUNS)"
+        ) from None
+    kv = {}
+    for p in parts[4:]:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            kv[k] = v
+    phase = kv.get("phase")
+    if phase is None or phase == "LeaseExpiry":
+        return None
+    if phase != "TxnWide":
+        raise AggregationError(
+            f'unexpected phase "{phase}" (line {lineno}: the sweep runs '
+            "TxnWide only; any other tabled phase means the "
+            "ETCD_PERF_PHASES filter drifted)"
+        )
+    return seq, parts[3], f"{width}x{pool}", rnd, kv
+
+
 def parse_results(lines):
     """Stdin TSV to (rows, by_point): rows are (seq, t0, point, round,
     kv) in input order; by_point maps normalized "WxP" to [(round,
@@ -83,61 +124,13 @@ def parse_results(lines):
     by_point = defaultdict(list)
     seen_seqs = set()
     for lineno, line in enumerate(lines, 1):
-        parts = line.split()
-        if len(parts) < 6:
+        row = parse_row(line.split(), lineno, seen_seqs)
+        if row is None:
             continue
-        try:
-            seq = int(parts[0])
-        except ValueError:
-            raise AggregationError(
-                f'invalid seq "{parts[0]}" (line {lineno}: seq must be an integer)'
-            ) from None
-        if seq in seen_seqs:
-            raise AggregationError(
-                f"duplicate seq {seq} (line {lineno}: each run must be logged once)"
-            )
-        seen_seqs.add(seq)
-        width, pool = parse_point(parts[1], lineno)
-        try:
-            rnd = int(parts[2])
-        except ValueError:
-            raise AggregationError(
-                f'invalid round "{parts[2]}" (line {lineno}: rounds must be '
-                "integers 1..RUNS)"
-            ) from None
-        kv = {}
-        for p in parts[4:]:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                kv[k] = v
-        phase = kv.get("phase")
-        if phase is None:
-            continue
-        if phase == "LeaseExpiry":
-            continue
-        if phase != "TxnWide":
-            raise AggregationError(
-                f'unexpected phase "{phase}" (line {lineno}: the sweep runs '
-                "TxnWide only; any other tabled phase means the "
-                "ETCD_PERF_PHASES filter drifted)"
-            )
-        point = f"{width}x{pool}"
-        rows.append((seq, parts[3], point, rnd, kv))
+        _, _, point, rnd, kv = row
+        rows.append(row)
         by_point[point].append((rnd, kv))
     return rows, by_point
-
-
-def parse_runs(raw):
-    """RUNS env to a positive int; malformed values fail loudly."""
-    try:
-        runs = int(raw)
-    except (TypeError, ValueError):
-        raise AggregationError(
-            f'RUNS must be a positive integer, got "{raw}"'
-        ) from None
-    if runs < 1:
-        raise AggregationError(f'RUNS must be a positive integer, got "{raw}"')
-    return runs
 
 
 def parse_expected_points(raw):
@@ -167,6 +160,29 @@ def parse_expected_points(raw):
     return points
 
 
+def point_gap_error(point, cell, runs):
+    """One point's count/round diagnosis, or "" when it is complete.
+
+    A short point and a duplicate-masked shortfall both fail here
+    instead of rendering a median over the wrong sample set. The
+    round-set wording is shared with the compare helper through
+    `describe_round_gap`.
+    """
+    if len(cell) != runs:
+        return (
+            f"missing results for point={point} (expected {runs} runs, got {len(cell)})"
+        )
+    got = sorted(r for r, _ in cell)
+    suffix = describe_round_gap(got, runs)
+    if suffix:
+        return (
+            f"bad rounds for point={point} "
+            f"(got [{', '.join(map(str, got))}], "
+            f"expected exactly rounds 1..{runs}{suffix})"
+        )
+    return ""
+
+
 def count_errors(by_point, expected, runs):
     """Loud gap descriptions: missing/extra points and, per point,
     shortfalls or bad round sets. A whole missing point and a
@@ -183,49 +199,27 @@ def count_errors(by_point, expected, runs):
             f"(SWEEP_POINTS expects it {runs}x, got 0 runs)"
         )
     for pair in sorted(observed - expected):
-        errors.append(
-            f"unexpected point {pair[0]}x{pair[1]} (not in SWEEP_POINTS)"
-        )
+        errors.append(f"unexpected point {pair[0]}x{pair[1]} (not in SWEEP_POINTS)")
     for point in sorted(by_point):
-        cell = by_point[point]
-        if len(cell) != runs:
-            errors.append(
-                f"missing results for point={point} "
-                f"(expected {runs} runs, got {len(cell)})"
-            )
-            continue
-        got = sorted(r for r, _ in cell)
-        want = list(range(1, runs + 1))
-        if got != want:
-            details = []
-            dups = sorted({r for r in got if got.count(r) > 1})
-            if dups:
-                details.append(f"duplicate: {', '.join(map(str, dups))}")
-            missing = [r for r in want if r not in got]
-            if missing:
-                details.append(f"missing: {', '.join(map(str, missing))}")
-            extra = sorted({r for r in got if r < 1 or r > runs})
-            if extra:
-                details.append(f"out-of-range: {', '.join(map(str, extra))}")
-            suffix = f" ({'; '.join(details)})" if details else ""
-            errors.append(
-                f"bad rounds for point={point} "
-                f"(got [{', '.join(map(str, got))}], "
-                f"expected exactly rounds 1..{runs}{suffix})"
-            )
+        gap = point_gap_error(point, by_point[point], runs)
+        if gap:
+            errors.append(gap)
     return errors
 
 
 def render_tables(rows, by_point, runs):
     """Median ops/s, median latency, per-round p99, execution order."""
+
     def pts():
         return sorted(
             by_point, key=lambda p: (int(p.split("x")[1]), int(p.split("x")[0]))
         )
 
     out = [
-        "\n### sweep median TxnWide ops/s "
-        f"({runs} runs each, head release, same runner)",
+        (
+            "\n### sweep median TxnWide ops/s "
+            f"({runs} runs each, head release, same runner)"
+        ),
         "| point (widthxpool) | ops/s |",
         "|---|---|",
     ]
@@ -254,13 +248,15 @@ def render_tables(rows, by_point, runs):
         ]
     )
     for point in pts():
-        by_round = {r: kv for r, kv in by_point[point]}
+        by_round = dict(by_point[point])
         rs = [f"{num(by_round[i + 1]['p99']):.0f}" for i in range(runs)]
         out.append(f"| {point} | " + " | ".join(rs) + " |")
     out.extend(
         [
-            "\n### sweep execution order (stall-position analysis: "
-            "seq, wall-clock start, point, rate, p50, p99)",
+            (
+                "\n### sweep execution order (stall-position analysis: "
+                "seq, wall-clock start, point, rate, p50, p99)"
+            ),
             "| seq | t0 (UTC) | point | round | ops/s | p50 | p99 |",
             "|---|---|---|---|---|---|---|",
         ]

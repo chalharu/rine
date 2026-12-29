@@ -18,22 +18,23 @@ literal — phase names are constants, never formatted):
    round number each exit nonzero with a named error.
 
 The helper is imported in-process (not spawned) so `coverage run`
-measures both this file and perf-compare-aggregate.py for the Sonar
-Python coverage report; exit codes are main() return values, stdin and
-environ are swapped per case. Needs no database: the CI oracle-xe job
-runs it only because that job owns the coverage report.
+measures this file, perf-compare-aggregate.py, the shared
+perf_aggregate_common module, and the perf_aggregate_harness for the
+Sonar Python coverage report; exit codes are main() return values,
+stdin and environ are swapped per case. Needs no database: the CI
+oracle-xe job runs it only because that job owns the coverage report.
 Usage: `coverage run --append
 scripts/perf-compare-aggregate-guard-test.py`.
 """
 
-import contextlib
-import importlib.util
-import io
-import os
 import sys
 from pathlib import Path
 
-AGGREGATE_PY = str(Path(__file__).with_name("perf-compare-aggregate.py"))
+sys.path.insert(0, str(Path(__file__).parent))
+from perf_aggregate_harness import load_helper, make_checker, run_main
+
+HELPER_PY = "perf-compare-aggregate.py"
+ENV_KEYS = ("RUNS", "PERF_ALLOW_MISSING", "PERF_SKIP_REASON")
 
 PHASES = [
     "Put",
@@ -66,10 +67,7 @@ P99_BY_INDEX = ["3ms", "1500us", "2500µs", "0.004s", "5"]
 
 def load_aggregate():
     """Import the helper by path (never by spawned process)."""
-    spec = importlib.util.spec_from_file_location("perf_aggregate", AGGREGATE_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_helper(HELPER_PY)
 
 
 def line(variant, rnd, phase, p99):
@@ -98,34 +96,13 @@ def make_tsv(rounds=1, missing="", variants=("base", "head", "ref")):
 
 def run_helper(aggregate, tsv, env):
     """Run main() with swapped stdin/environ; return (code, out, err)."""
-    old_stdin, old_environ = sys.stdin, dict(os.environ)
-    sys.stdin = io.StringIO(tsv)
-    os.environ.update(env)
-    for key in ("RUNS", "PERF_ALLOW_MISSING", "PERF_SKIP_REASON"):
-        if key not in env:
-            os.environ.pop(key, None)
-    buf_out, buf_err = io.StringIO(), io.StringIO()
-    try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            code = aggregate.main()
-    finally:
-        sys.stdin = old_stdin
-        os.environ.clear()
-        os.environ.update(old_environ)
-    return code, buf_out.getvalue(), buf_err.getvalue()
+    return run_main(aggregate, tsv, env, ENV_KEYS)
 
 
 def main() -> int:
     """Drive every pin; 0 only when all assertions hold."""
     aggregate = load_aggregate()
-    failures = []
-
-    def check(name, cond, detail=""):
-        print(
-            f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True
-        )
-        if not cond:
-            failures.append(name)
+    check, failures = make_checker()
 
     # 1. Complete TSV: exit zero, tables present, no `n/a`.
     code, out, _ = run_helper(aggregate, make_tsv(), {"RUNS": "1"})

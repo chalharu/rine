@@ -87,6 +87,8 @@ decide "" RUN scripts/perf-compare-guard.sh
 decide "" RUN scripts/perf-sweep-xe.sh
 decide "" RUN scripts/perf-sweep-aggregate.py
 decide "" RUN scripts/perf-sweep-aggregate-guard-test.py
+decide "" RUN scripts/perf_aggregate_common.py
+decide "" RUN scripts/perf_aggregate_harness.py
 decide "" RUN scripts/perf-sweep-gate.sh
 decide "" RUN scripts/perf-sweep-xe-test.sh
 decide "" RUN scripts/env-knob-guard-test.sh
@@ -393,6 +395,9 @@ rm -f "$DUP_YML"
 # job. FAIL lines go to stderr (shell S7677: error text belongs on
 # stderr, not stdout).
 AGGREGATOR="$(dirname "$0")/perf-compare-aggregate.py"
+# Shared dropped-phase name for the aggregation pins below (Sonar S1192:
+# one constant, not a repeated literal).
+AGG_DROP="MirrorSweep"
 PHASES="Put Txn TxnWide Overwrite1 Overwrite8 OverwriteRW GetRW DeleteSeq DeleteCAS GrownOverwrite GrownDelete MirrorSweep CAS CASParallel Get Range GetMixed ListMixed MixedChurn Watch WatchFanout"
 make_tsv() {
   # make_tsv <out> <variants> <rounds> [missing_phase] [extra_line]:
@@ -445,7 +450,7 @@ fi
 make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 agg_case "runs-2 headers its count" 0 "(2 runs each, release builds" RUNS=2
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
-make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "MirrorSweep"
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "$AGG_DROP"
 agg_case "missing MirrorSweep fails" 1 "ERROR: missing PERFRESULT for variant=base phase=MirrorSweep" RUNS=1
 agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head phase=MirrorSweep" RUNS=1
 # Intentional skip: the same gap with PERF_ALLOW_MISSING + reason
@@ -453,14 +458,14 @@ agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head 
 # failure above and this explicit skip are different paths, never the
 # same silent `n/a`.
 agg_case "allowlisted skip aggregates" 0 "skipped phases (intentional: sweep-only filter): MirrorSweep" \
-  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter"
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="sweep-only filter"
 # Same gap without a reason: exit nonzero.
 agg_case "reasonless allowlist fails" 1 "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON" \
-  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep"
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP"
 # A blank-only reason states nothing: whitespace must not pass as a
 # justification for skipping a phase.
 agg_case "blank-only reason fails" 1 "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON" \
-  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="   "
+  RUNS=1 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="   "
 # An allowlist entry that names no tabled phase is a typo, not an
 # exemption: it must fail even when every phase is present.
 agg_case "unknown allowlist phase fails" 1 "unknown phase(s) in PERF_ALLOW_MISSING: Bogus" \
@@ -475,7 +480,7 @@ make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 grep -v '^base	2	PERFRESULT phase=MirrorSweep ' "$AGG_TSV" >"$AGG_TSV.part"
 mv "$AGG_TSV.part" "$AGG_TSV"
 agg_case "partial allowlisted fails" 1 "expected 2 runs, got 1" \
-  RUNS=2 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="x"
+  RUNS=2 PERF_ALLOW_MISSING="$AGG_DROP" PERF_SKIP_REASON="x"
 # Structural gaps, each with its named error.
 : >"$AGG_TSV"
 agg_case "empty stdin fails" 1 "no PERFRESULT lines on stdin" RUNS=1
