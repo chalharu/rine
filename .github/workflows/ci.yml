@@ -117,6 +117,14 @@ jobs:
           coverage run scripts/xe-reset-guard-test.py
           mkdir -p coverage
           coverage xml -o coverage/coverage-xe.xml
+      # Aggregation guard (TASK-18.2 pins, no DB): the helper is imported
+      # in-process, so this appends its coverage to the same report the
+      # Sonar Python sensor reads — the established xe-reset pattern, not
+      # a separate report or an exclusion.
+      - name: perf-compare aggregation guard (covered, no DB)
+        run: |
+          coverage run --append scripts/perf-compare-aggregate-guard-test.py
+          coverage xml -o coverage/coverage-xe.xml
       - *install-llvm-cov
       - name: full workspace tests against live XE
         run: |
@@ -576,6 +584,9 @@ jobs:
           WITH_REF: "1"
           GOTOOLCHAIN: auto
         run: |
+          # pipefail: without it, `tee` (exit 0) would mask a failing
+          # perf-compare.sh and the job would stay green on partial data.
+          set -o pipefail
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-sqlite.log
           { echo "## perf-compare (SQLite, release)"; sed -n '/### median/,$p' /tmp/perf-sqlite.log; } >> "$GITHUB_STEP_SUMMARY"
       - name: compare on Oracle XE
@@ -588,6 +599,9 @@ jobs:
           WITH_REF: "0"
           GOTOOLCHAIN: auto
         run: |
+          # pipefail: without it, `tee` (exit 0) would mask a failing
+          # perf-compare.sh and the job would stay green on partial data.
+          set -o pipefail
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-oracle.log
           { echo "## perf-compare (Oracle XE, release)"; sed -n '/### median/,$p' /tmp/perf-oracle.log; } >> "$GITHUB_STEP_SUMMARY"
       # TASK-4 tail sweep (head release only, knobs vary): TxnWide p50/p95/p99
