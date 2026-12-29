@@ -106,7 +106,9 @@ def main() -> int:
     failures = []
 
     def check(name, cond, detail=""):
-        print(f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True)
+        print(
+            f"guard: {'ok' if cond else 'FAIL'}: {name} {detail}".rstrip(), flush=True
+        )
         if not cond:
             failures.append(name)
 
@@ -121,7 +123,8 @@ def main() -> int:
     check("missing exits nonzero", code != 0, f"(exit={code})")
     check(
         "missing names variant and phase",
-        "variant=base phase=MirrorSweep" in err and "variant=head phase=MirrorSweep" in err,
+        "variant=base phase=MirrorSweep" in err
+        and "variant=head phase=MirrorSweep" in err,
         "",
     )
 

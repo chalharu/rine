@@ -33,6 +33,7 @@ imports `main` in-process so `coverage run` measures both files, the
 same pattern as `xe-reset-guard-test.py`): `main()` returns the exit
 code, and only the `__main__` block calls `sys.exit`.
 """
+
 import os
 import statistics
 import sys
@@ -115,6 +116,31 @@ def missing_errors(vals, runs, allow):
     return errors
 
 
+def cell_value(vals, variant, phase, allow, extract, fmt):
+    """One table cell: `skipped` for allowlisted gaps, else the median."""
+    if phase in allow and not vals.get((variant, phase)):
+        return "skipped"
+    samples = [extract(k) for k in vals.get((variant, phase), [])]
+    if not samples:
+        return "skipped"
+    return fmt(statistics.median(samples))
+
+
+def render_one_table(vals, variants, runs, allow, title, extract, fmt):
+    """One median table: header plus one row per phase."""
+    lines = [
+        f"\n### {title} ({runs} runs each, release builds, same runner)",
+        "| phase | " + " | ".join(variants) + " |",
+        "|" + "|".join(["---"] * (len(variants) + 1)) + "|",
+    ]
+    for ph in PHASES:
+        row = [ph]
+        for v in variants:
+            row.append(cell_value(vals, v, ph, allow, extract, fmt))
+        lines.append("| " + " | ".join(row) + " |")
+    return lines
+
+
 def render_tables(vals, runs, allow, skip_reason):
     """Median ops/s and p99 tables; allowlisted gaps render as `skipped`."""
     # Unknown variants raise KeyError loudly instead of silently
@@ -124,30 +150,28 @@ def render_tables(vals, runs, allow, skip_reason):
     if allow:
         reason = f": {skip_reason}" if skip_reason else ""
         out.append(f"skipped phases (intentional{reason}): {', '.join(sorted(allow))}")
-    out.append(f"\n### median ops/s ({runs} runs each, release builds, same runner)")
-    out.append("| phase | " + " | ".join(variants) + " |")
-    out.append("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
-    for ph in PHASES:
-        row = [ph]
-        for v in variants:
-            if ph in allow and not vals.get((v, ph)):
-                row.append("skipped")
-                continue
-            rs = [float(k["rate"]) for k in vals.get((v, ph), [])]
-            row.append(f"{statistics.median(rs):.1f}" if rs else "skipped")
-        out.append("| " + " | ".join(row) + " |")
-    out.append(f"\n### median p99 latency ms ({runs} runs each)")
-    out.append("| phase | " + " | ".join(variants) + " |")
-    out.append("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
-    for ph in PHASES:
-        row = [ph]
-        for v in variants:
-            if ph in allow and not vals.get((v, ph)):
-                row.append("skipped")
-                continue
-            rs = [num(k["p99"]) for k in vals.get((v, ph), [])]
-            row.append(f"{statistics.median(rs):.2f}" if rs else "skipped")
-        out.append("| " + " | ".join(row) + " |")
+    out.extend(
+        render_one_table(
+            vals,
+            variants,
+            runs,
+            allow,
+            "median ops/s",
+            lambda k: float(k["rate"]),
+            lambda m: f"{m:.1f}",
+        )
+    )
+    out.extend(
+        render_one_table(
+            vals,
+            variants,
+            runs,
+            allow,
+            "median p99 latency ms",
+            lambda k: num(k["p99"]),
+            lambda m: f"{m:.2f}",
+        )
+    )
     return "\n".join(out)
 
 
