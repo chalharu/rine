@@ -42,11 +42,12 @@ expect_refusal "RINE_PREFETCH_WIDTH" \
   RINE_BACKEND=sqlite RINE_SQLITE_PATH="$TMPDIR_TEST/knob.db" \
   RINE_LISTEN="127.0.0.1:0" RINE_PREFETCH_WIDTH=1000000
 
-# Over-ceiling pool size refuses before connecting: the DB here is
-# unreachable (TEST-NET-1, nothing listens), so naming the knob proves
+# Over-ceiling pool size refuses before connecting: the DB here is a
+# closed localhost port (refuses fast on every runner — TEST-NET-1 can
+# blackhole SYN on some networks and stall), so naming the knob proves
 # validation precedes the first round trip.
 expect_refusal "RINE_POOL_MAX_SESSIONS" \
-  RINE_BACKEND=oracle RINE_ORACLE_CONNECT="192.0.2.1:1/XE" \
+  RINE_BACKEND=oracle RINE_ORACLE_CONNECT="127.0.0.1:1/XE" \
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
   RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=1000000
 
@@ -55,7 +56,7 @@ expect_refusal "RINE_POOL_MAX_SESSIONS" \
 # error (anyhow `Error:`, no knob name), never a knob refusal. This is
 # the pool-side positive — the sqlite boot below cannot cover it, since
 # sqlite never reads the pool knob.
-pool_out="$(timeout 60 env RINE_BACKEND=oracle RINE_ORACLE_CONNECT="192.0.2.1:1/XE" \
+pool_out="$(timeout 30 env RINE_BACKEND=oracle RINE_ORACLE_CONNECT="127.0.0.1:1/XE" \
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
   RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=32 "$RINE_BIN" 2>&1)"
 pool_status=$?
