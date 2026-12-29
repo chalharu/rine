@@ -149,9 +149,9 @@ probe "dead database is not success" 1 "failed after 3 attempt" \
 # dead-database stub — the evidence that TCP/member-list readiness
 # cannot gate the database. (Always passes; it documents the hole the
 # pin above closes, and guards this file's own stub assumption.)
-if timeout 10 env STUB_STATE="$STUB_STATE" STUB_MODE=put-fail \
-  "$STUBS/etcdctl" --endpoints=127.0.0.1:2379 member list 2>/dev/null \
-  | grep -q "127.0.0.1:2379"; then
+hole_out="$(timeout 10 env STUB_STATE="$STUB_STATE" STUB_MODE=put-fail \
+  "$STUBS/etcdctl" --endpoints=127.0.0.1:2379 member list 2>/dev/null)"
+if grep -q "127.0.0.1:2379" <<<"$hole_out"; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1))
