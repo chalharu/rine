@@ -98,6 +98,7 @@ for f in "${FILES[@]}"; do
     Cargo.toml | Cargo.lock | */Cargo.toml | */Cargo.lock | \
     .github/workflows/* | scripts/perf-compare.sh | scripts/perf-gate.sh | \
     scripts/perf-compare-guard.sh | scripts/perf-compare-aggregate.py | \
+    scripts/perf-compare-aggregate-guard-test.py | \
     scripts/perf-sweep-xe.sh | \
     scripts/perf-sweep-gate.sh | scripts/perf-sweep-xe-test.sh | \
     scripts/env-knob-guard-test.sh | \

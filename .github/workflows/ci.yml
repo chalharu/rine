@@ -117,6 +117,14 @@ jobs:
           coverage run scripts/xe-reset-guard-test.py
           mkdir -p coverage
           coverage xml -o coverage/coverage-xe.xml
+      # Aggregation guard (TASK-18.2 pins, no DB): the helper is imported
+      # in-process, so this appends its coverage to the same report the
+      # Sonar Python sensor reads — the established xe-reset pattern, not
+      # a separate report or an exclusion.
+      - name: perf-compare aggregation guard (covered, no DB)
+        run: |
+          coverage run --append scripts/perf-compare-aggregate-guard-test.py
+          coverage xml -o coverage/coverage-xe.xml
       - *install-llvm-cov
       - name: full workspace tests against live XE
         run: |

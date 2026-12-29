@@ -27,42 +27,18 @@ noise: it measures the expiry poller, not a comparable operation): its
 raw PERFRESULT lines stay auditable in the log, but it never enters the
 median tables. That exclusion is by table design, not a skip, so it
 needs no allowlist entry.
+
+Importable for the guard test (`perf-compare-aggregate-guard-test.py`
+imports `main` in-process so `coverage run` measures both files, the
+same pattern as `xe-reset-guard-test.py`): `main()` returns the exit
+code, and only the `__main__` block calls `sys.exit`.
 """
 import os
 import statistics
 import sys
 from collections import defaultdict
 
-runs = int(os.environ.get("RUNS", "3"))
-allow = {
-    name.strip()
-    for name in os.environ.get("PERF_ALLOW_MISSING", "").split(",")
-    if name.strip()
-}
-skip_reason = os.environ.get("PERF_SKIP_REASON", "")
-vals = defaultdict(list)  # (variant, phase) -> list of dicts
-for line in sys.stdin:
-    parts = line.split()
-    if len(parts) < 3:
-        continue
-    variant, rnd = parts[0], parts[1]
-    kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
-    if "phase" not in kv:
-        continue
-    vals[(variant, kv["phase"])].append(kv)
-
-
-def num(s):
-    if s.endswith("ms"):
-        return float(s[:-2])
-    if s.endswith(("us", "µs")):
-        return float(s[:-2]) / 1000
-    if s.endswith("s"):
-        return float(s[:-1]) * 1000
-    return float(s)
-
-
-phases = [
+PHASES = [
     "Put",
     "Txn",
     "TxnWide",
@@ -85,54 +61,114 @@ phases = [
     "Watch",
     "WatchFanout",
 ]
-variants = sorted(
-    {v for v, _ in vals}, key=lambda v: {"base": 0, "head": 1, "ref": 2}[v]
-)
 
-errors = []
-for v in variants:
-    if v == "ref":
-        continue
-    for ph in phases:
-        if ph in allow:
+# Variant order for the table columns (must stay sortable: unknown
+# variants would raise KeyError loudly instead of silently misordering).
+VARIANT_ORDER = {"base": 0, "head": 1, "ref": 2}
+
+
+def num(s):
+    """Latency token to milliseconds (Go duration rendering)."""
+    if s.endswith("ms"):
+        return float(s[:-2])
+    if s.endswith(("us", "µs")):
+        return float(s[:-2]) / 1000
+    if s.endswith("s"):
+        return float(s[:-1]) * 1000
+    return float(s)
+
+
+def parse_results(lines):
+    """TSV lines to {(variant, phase): [result dicts]}."""
+    vals = defaultdict(list)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
             continue
-        got = len(vals.get((v, ph), []))
-        if got != runs:
-            errors.append(
-                f"missing PERFRESULT for variant={v} phase={ph} "
-                f"(expected {runs} runs, got {got})"
-            )
-if errors:
-    for e in errors:
-        print(f"ERROR: {e}", file=sys.stderr)
-    sys.exit(1)
-
-if allow:
-    reason = f": {skip_reason}" if skip_reason else ""
-    print(f"skipped phases (intentional{reason}): {', '.join(sorted(allow))}")
-
-print(f"\n### median ops/s ({runs} runs each, release builds, same runner)")
-print("| phase | " + " | ".join(variants) + " |")
-print("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
-for ph in phases:
-    row = [ph]
-    for v in variants:
-        if ph in allow and not vals.get((v, ph)):
-            row.append("skipped")
+        variant = parts[0]
+        kv = {}
+        for p in parts[2:]:
+            if "=" in p:
+                k, v = p.split("=", 1)
+                kv[k] = v
+        if "phase" not in kv:
             continue
-        rs = [float(k["rate"]) for k in vals.get((v, ph), [])]
-        row.append(f"{statistics.median(rs):.1f}" if rs else "skipped")
-    print("| " + " | ".join(row) + " |")
+        vals[(variant, kv["phase"])].append(kv)
+    return vals
 
-print(f"\n### median p99 latency ms ({runs} runs each)")
-print("| phase | " + " | ".join(variants) + " |")
-print("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
-for ph in phases:
-    row = [ph]
-    for v in variants:
-        if ph in allow and not vals.get((v, ph)):
-            row.append("skipped")
+
+def missing_errors(vals, runs, allow):
+    """Loud gap descriptions, one per (compared variant, phase) shortfall."""
+    errors = []
+    for variant in sorted({pair[0] for pair in vals}):
+        if variant == "ref":
             continue
-        rs = [num(k["p99"]) for k in vals.get((v, ph), [])]
-        row.append(f"{statistics.median(rs):.2f}" if rs else "skipped")
-    print("| " + " | ".join(row) + " |")
+        for ph in PHASES:
+            if ph in allow:
+                continue
+            got = len(vals.get((variant, ph), []))
+            if got != runs:
+                errors.append(
+                    f"missing PERFRESULT for variant={variant} phase={ph} "
+                    f"(expected {runs} runs, got {got})"
+                )
+    return errors
+
+
+def render_tables(vals, runs, allow, skip_reason):
+    """Median ops/s and p99 tables; allowlisted gaps render as `skipped`."""
+    # Unknown variants raise KeyError loudly instead of silently
+    # misordering the columns.
+    variants = sorted({pair[0] for pair in vals}, key=lambda v: VARIANT_ORDER[v])
+    out = []
+    if allow:
+        reason = f": {skip_reason}" if skip_reason else ""
+        out.append(f"skipped phases (intentional{reason}): {', '.join(sorted(allow))}")
+    out.append(f"\n### median ops/s ({runs} runs each, release builds, same runner)")
+    out.append("| phase | " + " | ".join(variants) + " |")
+    out.append("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
+    for ph in PHASES:
+        row = [ph]
+        for v in variants:
+            if ph in allow and not vals.get((v, ph)):
+                row.append("skipped")
+                continue
+            rs = [float(k["rate"]) for k in vals.get((v, ph), [])]
+            row.append(f"{statistics.median(rs):.1f}" if rs else "skipped")
+        out.append("| " + " | ".join(row) + " |")
+    out.append(f"\n### median p99 latency ms ({runs} runs each)")
+    out.append("| phase | " + " | ".join(variants) + " |")
+    out.append("|" + "|".join(["---"] * (len(variants) + 1)) + "|")
+    for ph in PHASES:
+        row = [ph]
+        for v in variants:
+            if ph in allow and not vals.get((v, ph)):
+                row.append("skipped")
+                continue
+            rs = [num(k["p99"]) for k in vals.get((v, ph), [])]
+            row.append(f"{statistics.median(rs):.2f}" if rs else "skipped")
+        out.append("| " + " | ".join(row) + " |")
+    return "\n".join(out)
+
+
+def main():
+    """Aggregate stdin; 0 on complete tables, 1 naming every gap."""
+    runs = int(os.environ.get("RUNS", "3"))
+    allow = {
+        name.strip()
+        for name in os.environ.get("PERF_ALLOW_MISSING", "").split(",")
+        if name.strip()
+    }
+    skip_reason = os.environ.get("PERF_SKIP_REASON", "")
+    vals = parse_results(sys.stdin)
+    errors = missing_errors(vals, runs, allow)
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    print(render_tables(vals, runs, allow, skip_reason))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -82,6 +82,7 @@ decide "" RUN crates/rine-store-sqlite/Cargo.toml
 decide "" RUN .github/workflows/ci.yml
 decide "" RUN scripts/perf-compare.sh
 decide "" RUN scripts/perf-compare-aggregate.py
+decide "" RUN scripts/perf-compare-aggregate-guard-test.py
 decide "" RUN scripts/perf-compare-guard.sh
 decide "" RUN scripts/perf-sweep-xe.sh
 decide "" RUN scripts/perf-sweep-gate.sh
@@ -355,7 +356,8 @@ rm -f "$ANDFALSE_YML"
 # Intentional skips stay explicit via PERF_ALLOW_MISSING + reason. Each
 # probe runs under `timeout`: a stuck aggregator must fail, never hang
 # the job. Synthetic TSVs carry one line per (variant, round, phase)
-# with RUNS=1, so one missing line is one missing phase.
+# with RUNS=1, so one missing line is one missing phase. FAIL lines go
+# to stderr (shell S7677: error text belongs on stderr, not stdout).
 AGGREGATOR="$(dirname "$0")/perf-compare-aggregate.py"
 PHASES="Put Txn TxnWide Overwrite1 Overwrite8 OverwriteRW GetRW DeleteSeq DeleteCAS GrownOverwrite GrownDelete MirrorSweep CAS CASParallel Get Range GetMixed ListMixed MixedChurn Watch WatchFanout"
 make_tsv() {
@@ -377,27 +379,27 @@ make_tsv "$AGG_TSV"
 if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
   if grep -q 'n/a' "$AGG_TSV.out"; then
     FAIL=$((FAIL + 1))
-    echo "FAIL: complete phases must not render n/a"
+    echo "FAIL: complete phases must not render n/a" >&2
   else
     PASS=$((PASS + 1))
   fi
 else
   FAIL=$((FAIL + 1))
-  echo "FAIL: complete phases must aggregate successfully"
+  echo "FAIL: complete phases must aggregate successfully" >&2
   cat "$AGG_TSV.out"
 fi
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
 make_tsv "$AGG_TSV" "MirrorSweep"
 if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
   FAIL=$((FAIL + 1))
-  echo "FAIL: missing MirrorSweep must fail loudly, but aggregated successfully"
+  echo "FAIL: missing MirrorSweep must fail loudly, but aggregated successfully" >&2
   cat "$AGG_TSV.out"
 else
   if grep -q 'ERROR: missing PERFRESULT for variant=.* phase=MirrorSweep' "$AGG_TSV.out"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: missing-phase error must name variant and phase"
+    echo "FAIL: missing-phase error must name variant and phase" >&2
     cat "$AGG_TSV.out"
   fi
 fi
@@ -412,12 +414,12 @@ if timeout 10 env RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="swee
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: intentional skip must render skipped with its reason"
+    echo "FAIL: intentional skip must render skipped with its reason" >&2
     cat "$AGG_TSV.out"
   fi
 else
   FAIL=$((FAIL + 1))
-  echo "FAIL: allowlisted MirrorSweep must aggregate successfully"
+  echo "FAIL: allowlisted MirrorSweep must aggregate successfully" >&2
   cat "$AGG_TSV.out"
 fi
 rm -f "$AGG_TSV" "$AGG_TSV.out"
