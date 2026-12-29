@@ -374,7 +374,7 @@ make_tsv() {
 AGG_TSV="$(mktemp)"
 # Positive: a complete TSV aggregates (no `n/a`, exit 0).
 make_tsv "$AGG_TSV"
-if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
   if grep -q 'n/a' "$AGG_TSV.out"; then
     FAIL=$((FAIL + 1))
     echo "FAIL: complete phases must not render n/a"
@@ -388,7 +388,7 @@ else
 fi
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
 make_tsv "$AGG_TSV" "MirrorSweep"
-if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
   FAIL=$((FAIL + 1))
   echo "FAIL: missing MirrorSweep must fail loudly, but aggregated successfully"
   cat "$AGG_TSV.out"
@@ -405,8 +405,8 @@ fi
 # aggregates, rendering `skipped` with the reason shown — the loud
 # failure above and this explicit skip are different paths, never the
 # same silent `n/a`.
-if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter" \
-  python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter" \
+  python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
   if grep -q 'skipped phases (intentional: sweep-only filter): MirrorSweep' "$AGG_TSV.out" \
     && grep -q 'skipped' "$AGG_TSV.out"; then
     PASS=$((PASS + 1))

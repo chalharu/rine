@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Aggregate perf-compare PERFRESULT lines into median tables.
 
-Reads the results TSV written by scripts/perf-compare.sh (each line:
-`<variant>\\t<round>\\tPERFRESULT phase=... rate=... p50=... p95=... p99=...`;
-path via `PERF_RESULTS_TSV`) and prints the median ops/s and median p99
-tables on stdout. The drains TSV stays out of the medians entirely: the
-caller echoes it raw for audit, so this helper takes no drains input.
+Reads the results TSV written by scripts/perf-compare.sh on stdin (each
+line: `<variant>\\t<round>\\tPERFRESULT phase=... rate=... p50=...
+p95=... p99=...`) and prints the median ops/s and median p99 tables on
+stdout. Stdin keeps file input out of the open sink entirely: no input
+path ever reaches `open`, so no traversal is constructible. The drains
+TSV stays out of the medians entirely: the caller echoes it raw for
+audit, so this helper takes no drains input.
 
 Missing data fails loudly (exit 1, `ERROR:` on stderr) instead of
 rendering `n/a`: a phase that ran zero times in any compared variant
@@ -38,22 +40,16 @@ allow = {
     if name.strip()
 }
 skip_reason = os.environ.get("PERF_SKIP_REASON", "")
-# Input paths arrive via env (the repo's harness convention, like RUNS
-# above), never via argv: the callers pass fixed workdir paths, and env
-# keeps command-line input out of the file-open sink.
-results_tsv = os.environ["PERF_RESULTS_TSV"]
-
 vals = defaultdict(list)  # (variant, phase) -> list of dicts
-with open(results_tsv) as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        variant, rnd = parts[0], parts[1]
-        kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
-        if "phase" not in kv:
-            continue
-        vals[(variant, kv["phase"])].append(kv)
+for line in sys.stdin:
+    parts = line.split()
+    if len(parts) < 3:
+        continue
+    variant, rnd = parts[0], parts[1]
+    kv = dict(p.split("=", 1) for p in parts[2:] if "=" in p)
+    if "phase" not in kv:
+        continue
+    vals[(variant, kv["phase"])].append(kv)
 
 
 def num(s):
