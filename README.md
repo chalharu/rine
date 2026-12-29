@@ -290,9 +290,11 @@ until the writes finish, so neither side ever runs alone.
 `RINE_PREFETCH_WIDTH` (default 4) and `RINE_POOL_MAX_SESSIONS` (default
 16) are sweep knobs, not tuning: values above 64 refuse the server
 startup. `ETCD_PERF_TXNWIDE_KEYS` (default 200) and
-`ETCD_PERF_TXNWIDE_WARMUP` (default 0, discarded) shape the TxnWide
+`ETCD_PERF_TXNWIDE_WARMUP` (default 0, discarded; sequential, so it
+does not warm concurrent pool establishment) shape the TxnWide
 run; the CI tail sweep overrides both and runs only on the `sweep`
-label, in shuffled order per round.
+label, in shuffled order per round (a sweep-only change still runs the
+job, so the perf-compare proof stays on the run too).
 Set `ETCD_PERF_MAX_P99` (a Go duration, e.g. `50ms`) and/or
 `ETCD_PERF_MIN_OPS_PER_SEC` (e.g. `200`) to enforce budgets for each
 phase. Slow backends (e.g. cloud Oracle over WAN) can raise

@@ -417,22 +417,26 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
           echo "gate: run=$run ($reason)"
       # The TxnWide tail sweep is opt-in via the `sweep` label: it no
-      # longer rides along every perf-compare run. An unreadable label
-      # list fails open to RUN (same gate semantics as above); the
+      # longer rides along every perf-compare run. Any failure to decide
+      # (unreadable label list, gate script error) fails open to RUN —
+      # the step itself never fails — so an undeterminable input runs,
+      # never silently skips (same gate semantics as above). The
       # perf-compare proof itself is untouched and always stays on PRs.
       - name: decide whether the tail sweep must run
         id: sweep
         run: |
+          run=true
+          reason="label list unreadable; failing open to RUN"
+          labels="(unknown)"
           if labels="$(jq -r '[.pull_request.labels[]?.name] | join(",")' "$GITHUB_EVENT_PATH")"; then
-            out="$(bash scripts/perf-sweep-gate.sh --labels "$labels")"
-            decision="$(sed -n 1p <<<"$out")"
-            reason="$(sed -n 2p <<<"$out")"
-            run=false
-            [[ $decision == RUN ]] && run=true
-          else
-            run=true
-            reason="label list unreadable; failing open to RUN"
-            labels="(unknown)"
+            if out="$(bash scripts/perf-sweep-gate.sh --labels "$labels")"; then
+              decision="$(sed -n 1p <<<"$out")"
+              reason="$(sed -n 2p <<<"$out")"
+              run=false
+              [[ $decision == RUN ]] && run=true
+            else
+              reason="sweep gate error; failing open to RUN"
+            fi
           fi
           echo "run=$run" >>"$GITHUB_OUTPUT"
           {
@@ -447,8 +451,13 @@ jobs:
     name: base/head release benchmark comparison
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # Either gate can start this job: perf-compare on `run`, the tail
+    # sweep on `sweep` (a sweep-only PR has no perf paths but must still
+    # run the job, otherwise the sweep step would skip silently). Each
+    # step keeps its own guard, so a sweep-only run still compares too —
+    # the proof never moves off PR runs.
     needs: [perf-gate]
-    if: needs.perf-gate.outputs.run == 'true'
+    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'
     permissions:
       contents: read
     services:

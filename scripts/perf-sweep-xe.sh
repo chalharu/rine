@@ -10,7 +10,10 @@
 # required half/default/double widths at the default pool plus the doubled
 # pool at the default width. Override with e.g.
 #   SWEEP_POINTS="2x16 4x16 8x16 4x32"
-# Each point runs RUNS times (default 4). The point order is shuffled per
+# Each entry must be WIDTHxPOOL with each side 1..64 (the server ceilings;
+# over-long digits are rejected before arithmetic), normalized for
+# duplicates ("04x16" is "4x16"). Each point runs RUNS times (default 4,
+# capped at 64). The point order is shuffled per
 # round (Fisher-Yates over $RANDOM, seeded by SWEEP_SEED and logged with
 # the resulting order), and the Oracle tables are truncated before every
 # run, so a slow drift or a time-periodic stall in the shared XE container
@@ -22,10 +25,13 @@
 # RINE_POOL_MAX_SESSIONS vary, so the comparison isolates the knobs.
 #
 # Measurement shape: ETCD_PERF_TXNWIDE_KEYS measured txns per run (default
-# 500, so p99 is the 6th-slowest op rather than a single outlier) after
-# ETCD_PERF_TXNWIDE_WARMUP discarded warmup txns (default 50, absorbing
-# cold-pool session establishment and XE first-touch costs — every run
-# restarts the server, so every run starts cold without it).
+# 500, capped at 100000; p99 over 500 is the 6th-slowest op rather than a
+# single outlier) after ETCD_PERF_TXNWIDE_WARMUP discarded warmup txns
+# (default 50, capped at 100000). The warmup runs sequentially: it absorbs
+# XE first-touch costs but does NOT warm concurrent pool establishment
+# (the measured phase still grows the pool from 8 warm sessions), so a
+# warmup-shaped comparison stays honest about startup costs.
+# Every run restarts the server, so every run starts cold without it.
 #
 # Output: the per-round point order (seed + sequence, auditable), raw
 # PERFRESULT lines tagged with sequence/point/round/wall-clock start
@@ -39,22 +45,41 @@ set -euo pipefail
 if [[ "${1:-}" == "--validate-only" ]]; then
   VALIDATE_ONLY=1
   shift
-elif [[ "${1:-}" == -* ]]; then
-  echo "ERROR: unknown option $1 (only --validate-only is supported)" >&2
+fi
+# Any remaining argument is malformed: extra words are typos, not ignored
+# comments. Options other than --validate-only name themselves.
+if [[ $# -gt 0 ]]; then
+  if [[ $1 == -* ]]; then
+    echo "ERROR: unknown option $1 (only --validate-only is supported)" >&2
+  else
+    echo "ERROR: unexpected argument $1 (usage: [ENV=val ...] $(basename "$0") [--validate-only])" >&2
+  fi
   exit 2
 fi
 
-HEAD_RINE="${HEAD_RINE:?set HEAD_RINE to the release rine binary (head)}"
-RINE_PORT="${RINE_PORT:-2379}"
-RUNS="${RUNS:-4}"
-SWEEP_POINTS="${SWEEP_POINTS:-2x16 4x16 8x16 4x32}"
-TXNWIDE_KEYS="${TXNWIDE_KEYS:-500}"
-TXNWIDE_WARMUP="${TXNWIDE_WARMUP:-50}"
-SWEEP_SEED="${SWEEP_SEED:-$RANDOM}"
+# Set-but-empty is malformed, never the default: the no-colon ${VAR-default}
+# form keeps an explicit empty for the validator to reject loudly, instead
+# of silently substituting the default for a typo'd empty export.
+SWEEP_POINTS="${SWEEP_POINTS-2x16 4x16 8x16 4x32}"
+RUNS="${RUNS-4}"
+TXNWIDE_KEYS="${TXNWIDE_KEYS-500}"
+TXNWIDE_WARMUP="${TXNWIDE_WARMUP-50}"
+SWEEP_SEED="${SWEEP_SEED-$RANDOM}"
+RINE_PORT="${RINE_PORT-2379}"
 
 fail() {
   echo "ERROR: $1" >&2
   exit 1
+}
+
+# canonical_num <raw>: strip leading zeros so "04" and "4" are the same
+# point and "" / "00" become "0". Prints the canonical digits.
+canonical_num() {
+  local d="$1"
+  while [[ $d == 0* && ${#d} -gt 1 ]]; do
+    d="${d#0}"
+  done
+  printf '%s' "$d"
 }
 
 # validate_env: every knob that shapes the sweep must be loud on typos. A
@@ -66,36 +91,48 @@ validate_env() {
   # default under a "0x.." label, and anything above 64 exceeds the
   # RINE_PREFETCH_WIDTH / RINE_POOL_MAX_SESSIONS ceilings the server
   # refuses at startup (mirrors MAX_PREFETCH_WIDTH / MAX_POOL_SESSIONS).
+  # Length is checked before arithmetic: a 20-digit value would otherwise
+  # wrap bash's 64-bit arithmetic (e.g. 2^64+4 reads back as 4) and pass.
   local point width pool seen=""
   # shellcheck disable=SC2086
   for point in $SWEEP_POINTS; do
     if [[ ! $point =~ ^[0-9]+x[0-9]+$ ]]; then
       fail "bad SWEEP_POINTS entry: $point (want WIDTHxPOOL, e.g. 4x16)"
     fi
-    width="${point%x*}"
-    pool="${point#*x}"
+    width="$(canonical_num "${point%x*}")"
+    pool="$(canonical_num "${point#*x}")"
+    if [[ ${#width} -gt 2 || ${#pool} -gt 2 ]]; then
+      fail "bad SWEEP_POINTS entry: $point (width and pool must be 1..64: over-long digits wrap shell arithmetic, never trust them)"
+    fi
     if ((10#$width < 1 || 10#$width > 64)); then
       fail "bad SWEEP_POINTS entry: $point (width must be 1..64, the RINE_PREFETCH_WIDTH ceiling)"
     fi
     if ((10#$pool < 1 || 10#$pool > 64)); then
       fail "bad SWEEP_POINTS entry: $point (pool must be 1..64, the RINE_POOL_MAX_SESSIONS ceiling)"
     fi
-    if [[ " $seen " == *" $point "* ]]; then
-      fail "duplicate SWEEP_POINTS entry: $point (each point must appear once; use RUNS for repeats)"
+    norm="$width"x"$pool"
+    if [[ " $seen " == *" $norm "* ]]; then
+      fail "duplicate SWEEP_POINTS entry: $point (same as an earlier point after leading-zero normalization; each point must appear once, use RUNS for repeats)"
     fi
-    seen="$seen $point"
+    seen="$seen $norm "
   done
   if [[ -z ${SWEEP_POINTS//[[:space:]]/} ]]; then
     fail "SWEEP_POINTS is empty (want e.g. \"2x16 4x16 8x16 4x32\")"
   fi
-  if [[ ! $RUNS =~ ^[0-9]+$ ]] || ((10#$RUNS < 1)); then
-    fail "RUNS must be a positive integer, got $RUNS"
+  if [[ ! $RUNS =~ ^[0-9]+$ ]] || [[ ${#RUNS} -gt 3 ]] || ((10#$RUNS < 1 || 10#$RUNS > 64)); then
+    fail "RUNS must be 1..64, got $RUNS"
   fi
-  if [[ ! $TXNWIDE_KEYS =~ ^[0-9]+$ ]] || ((10#$TXNWIDE_KEYS < 1)); then
-    fail "TXNWIDE_KEYS must be a positive integer, got $TXNWIDE_KEYS"
+  if [[ ! $TXNWIDE_KEYS =~ ^[0-9]+$ ]] || [[ ${#TXNWIDE_KEYS} -gt 6 ]] || ((10#$TXNWIDE_KEYS < 1 || 10#$TXNWIDE_KEYS > 100000)); then
+    fail "TXNWIDE_KEYS must be 1..100000, got $TXNWIDE_KEYS"
   fi
-  if [[ ! $TXNWIDE_WARMUP =~ ^[0-9]+$ ]]; then
-    fail "TXNWIDE_WARMUP must be a non-negative integer, got $TXNWIDE_WARMUP"
+  if [[ ! $TXNWIDE_WARMUP =~ ^[0-9]+$ ]] || [[ ${#TXNWIDE_WARMUP} -gt 6 ]] || ((10#$TXNWIDE_WARMUP > 100000)); then
+    fail "TXNWIDE_WARMUP must be 0..100000, got $TXNWIDE_WARMUP"
+  fi
+  if [[ ! $SWEEP_SEED =~ ^[0-9]+$ ]] || [[ ${#SWEEP_SEED} -gt 5 ]]; then
+    fail "SWEEP_SEED must be a non-negative integer of at most 5 digits, got $SWEEP_SEED"
+  fi
+  if [[ ! $RINE_PORT =~ ^[0-9]+$ ]] || [[ ${#RINE_PORT} -gt 5 ]] || ((10#$RINE_PORT < 1 || 10#$RINE_PORT > 65535)); then
+    fail "RINE_PORT must be 1..65535, got $RINE_PORT"
   fi
 }
 
@@ -104,6 +141,7 @@ if [[ "${VALIDATE_ONLY:-0}" == "1" ]]; then
   echo "sweep env OK: points: $SWEEP_POINTS (${RUNS}x each, keys=$TXNWIDE_KEYS warmup=$TXNWIDE_WARMUP)"
   exit 0
 fi
+HEAD_RINE="${HEAD_RINE:?set HEAD_RINE to the release rine binary (head)}"
 
 WORKDIR="$(mktemp -d)"
 trap 'kill "$RINEPID" 2>/dev/null || true; rm -rf "$WORKDIR"' EXIT
@@ -184,19 +222,33 @@ echo "=== perf-sweep-xe: points: $SWEEP_POINTS (${RUNS}x each, keys=$TXNWIDE_KEY
 RANDOM="$SWEEP_SEED"
 echo "order seed: SWEEP_SEED=$SWEEP_SEED"
 round=0
+prev_order=""
 for _ in $(seq 1 "$RUNS"); do
   round=$((round + 1))
   # Random order per round: a time-periodic stall (the alternating
   # signature of the round-robin sweep) lands on random points instead of
-  # tracking one parity, so order effects and knob effects separate.
+  # tracking one parity, so order effects and knob effects separate. A
+  # redraw that repeats the previous round's order is drawn again
+  # (bounded): consecutive identical orders halve the order variation the
+  # design exists for.
   # shellcheck disable=SC2086,SC2207
   order=($(shuffle $SWEEP_POINTS))
+  tries=1
+  while [[ "${order[*]}" == "$prev_order" && $tries -lt 10 ]]; do
+    # shellcheck disable=SC2086,SC2207
+    order=($(shuffle $SWEEP_POINTS))
+    tries=$((tries + 1))
+  done
+  prev_order="${order[*]}"
+  if ((tries > 1)); then
+    echo "round $round order re-drawn $((tries - 1))x (avoid consecutive repeat)"
+  fi
   echo "round $round order: ${order[*]}"
   for point in "${order[@]}"; do
-    width="${point%x*}"
-    pool="${point#*x}"
+    width="$(canonical_num "${point%x*}")"
+    pool="$(canonical_num "${point#*x}")"
     start_rine "$width" "$pool"
-    run_txnwide "$point" "$round"
+    run_txnwide "$width"x"$pool" "$round"
     stop_rine
   done
 done

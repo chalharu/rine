@@ -151,13 +151,18 @@ guard_reason "failing open" --base abc123 --head def456 extra-positional
 # consuming the flag, so the while loop never advances.)
 expect_fail() {
   # expect_fail <needle> <command...>: fails loudly unless the command
-  # exits nonzero with <needle> on stderr.
+  # exits nonzero with <needle> on stderr. Wrapped in `timeout`: a
+  # validation regression must fail the test, never hang the job (the
+  # pre-fix missing-value bug looped forever on an unshifted argument).
   local needle="$1"
   shift
   local out status
-  out="$("$@" 2>&1)"
+  out="$(timeout 10 "$@" 2>&1)"
   status=$?
-  if [[ $status -eq 0 ]]; then
+  if [[ $status -eq 124 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: [$*] timed out: malformed invocations must fail fast, never hang"
+  elif [[ $status -eq 0 ]]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: [$*] should exit nonzero on a missing option value, exited 0 (out: $out)"
   elif [[ $out != *"$needle"* ]]; then
@@ -214,6 +219,31 @@ else
 fi
 # A flag without its value is malformed: loud error, never a hang.
 expect_fail "--labels needs a value" "$SWEEP_GATE" --labels
+
+# "sweep alone" (TASK-13.4): the `sweep` label without perf paths must
+# still run the benchmark job via the sweep output, even though the
+# perf-compare gate skips on the same input. This pair pins the reason
+# the job-level condition is `run || sweep`: gate SKIP + sweep RUN.
+sweep_alone() {
+  local gate_out sweep_out gate_first sweep_first
+  gate_out="$(printf '%s\n' "$@" | timeout 10 "$GATE" --labels "sweep")"
+  gate_first="${gate_out%%$'\n'*}"
+  sweep_out="$(timeout 10 "$SWEEP_GATE" --labels "sweep")"
+  sweep_first="${sweep_out%%$'\n'*}"
+  if [[ $gate_first == "SKIP" && $sweep_first == "RUN" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: sweep-alone [$*] needs gate SKIP + sweep RUN, got gate [$gate_first] sweep [$sweep_first]"
+  fi
+  return 0
+}
+sweep_alone README.md
+sweep_alone README.md rine-docs/guide.md
+
+# Undeterminable sweep inputs fail open to RUN even with the sweep label
+# present: a stray positional must never become a silent skip.
+sweep_decide RUN --labels "sweep" extra-positional
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

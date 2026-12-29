@@ -50,9 +50,32 @@ expect_refusal "RINE_POOL_MAX_SESSIONS" \
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
   RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=1000000
 
+# A valid non-default pool size passes validation and reaches the
+# network: with the same unreachable DB the failure must be a connect
+# error (anyhow `Error:`, no knob name), never a knob refusal. This is
+# the pool-side positive — the sqlite boot below cannot cover it, since
+# sqlite never reads the pool knob.
+pool_out="$(timeout 60 env RINE_BACKEND=oracle RINE_ORACLE_CONNECT="192.0.2.1:1/XE" \
+  RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
+  RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=32 "$RINE_BIN" 2>&1)"
+pool_status=$?
+if [[ $pool_status -eq 0 ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: unreachable DB should exit nonzero, exited 0"
+elif [[ $pool_out == *"RINE_POOL_MAX_SESSIONS"* ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: valid pool size must pass validation, got knob refusal: [$pool_out]"
+elif [[ $pool_out == *"Error:"* ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: valid pool size should fail at connect, got [$pool_out] (status $pool_status)"
+fi
+
 # Valid non-default knobs boot and serve health on sqlite (no false
-# positive from the new validation).
-PORT=23979
+# positive from the new validation). The port is picked free at runtime
+# so a fixed test port can never collide with a parallel run.
+PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 RINE_BACKEND=sqlite RINE_SQLITE_PATH="$TMPDIR_TEST/ok.db" \
   RINE_LISTEN="127.0.0.1:$PORT" RINE_PREFETCH_WIDTH=8 \
   RINE_POOL_MAX_SESSIONS=32 \
