@@ -535,6 +535,84 @@ if [[ $LE_OUT == *"LeaseExpiry"* ]]; then
 else
   PASS=$((PASS + 1))
 fi
+
+# Failure-evidence pins for perf-compare.sh itself (TASK-20.2): a
+# client run that crashes, and a client run that exits 0 with zero
+# PERFRESULT lines, must each fail on the run itself with the run-log
+# tail in the output — never sail through to a context-free
+# aggregation error. Stubs keep this binary-free: a fake `go` (the
+# client), HEAD/BASE_RINE=/bin/true, and a one-shot TCP listener so
+# wait_port succeeds instantly (run_perf does `cd e2e`, so this runs
+# from the repo root like the rest of this file). Every probe runs
+# under `timeout`: a stuck compare must fail, never hang the job.
+# Pre-fix the zero-row probe fails: run_perf accepted the empty run
+# and only the aggregation complained, so the marker never reached
+# the output.
+COMPARE_SH="$(dirname "$0")/perf-compare.sh"
+if command -v python3 >/dev/null 2>&1; then
+  PC_STUBS="$(mktemp -d)"
+  PY3_REAL="$(command -v python3)"
+  PC_PORTFILE="$(mktemp)"
+  "$PY3_REAL" -c 'import socket,sys,time
+s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("127.0.0.1",0));s.listen(5);s.settimeout(5)
+open(sys.argv[1],"w").write(str(s.getsockname()[1]))
+end=time.time()+55
+while time.time()<end:
+    try:
+        c,_=s.accept();c.close()
+    except Exception:
+        pass' "$PC_PORTFILE" &
+  PC_LISTENER_PID=$!
+  for _ in $(seq 1 50); do
+    if [[ -s $PC_PORTFILE ]]; then break; fi
+    sleep 0.2
+  done
+  PC_RINE_PORT="$(cat "$PC_PORTFILE")"
+  rm -f "$PC_PORTFILE"
+  # compare_probe <desc> <needle1> <needle2>: perf-compare.sh must
+  # exit nonzero (never via timeout) with both needles in the output.
+  compare_probe() {
+    local desc="$1" needle1="$2" needle2="$3"
+    local out status
+    out="$(timeout 60 env PATH="$PC_STUBS:$PATH" BACKEND=sqlite \
+      HEAD_RINE=/bin/true BASE_RINE=/bin/true REF_ETCD=/bin/true \
+      WITH_REF=0 RUNS=1 RINE_PORT="$PC_RINE_PORT" \
+      bash "$COMPARE_SH" 2>&1)"
+    status=$?
+    if [[ $status -eq 0 ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc should exit nonzero, exited 0 (out: $out)" >&2
+    elif [[ $status -eq 124 ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: failure must be fast, never hang" >&2
+    elif [[ $out != *"$needle1"* ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc output should contain [$needle1], got [$out] (status $status)" >&2
+    elif [[ $out != *"$needle2"* ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc output should contain [$needle2], got [$out] (status $status)" >&2
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  # Crash: the client fails after printing a marker — the tail must
+  # reach the output with the failed run named.
+  printf '#!/usr/bin/env bash\necho "fake-go: simulated client crash marker" >&2\nexit 1\n' >"$PC_STUBS/go"
+  chmod +x "$PC_STUBS/go"
+  compare_probe "crashing client run dumps the tail" "simulated client crash marker" "perf-compare run failed"
+  # Zero rows: the client exits 0 but prints no PERFRESULT — the run
+  # itself must fail with the tail, not the aggregation later.
+  printf '#!/usr/bin/env bash\necho "fake-go: zero-row run marker" >&2\nexit 0\n' >"$PC_STUBS/go"
+  compare_probe "zero-row run dumps the tail" "zero-row run marker" "produced 0 PERFRESULT lines"
+  kill "$PC_LISTENER_PID" 2>/dev/null || true
+  wait "$PC_LISTENER_PID" 2>/dev/null || true
+  rm -rf "$PC_STUBS"
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: python3 missing, cannot run the perf-compare failure-evidence probes" >&2
+fi
 rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_TSV.part"
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"

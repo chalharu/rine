@@ -15,6 +15,8 @@ tests measure it through the same in-process `coverage run` as the
 helpers.
 """
 
+import math
+
 
 class AggregationError(Exception):
     """Loud, single-line failure (no traceback): the comparison is
@@ -43,6 +45,60 @@ def parse_runs(raw):
     if runs < 1:
         raise AggregationError(f'RUNS must be a positive integer, got "{raw}"')
     return runs
+
+
+def metric_rate(raw, where):
+    """PERFRESULT rate token to a finite non-negative float.
+
+    `float()` alone accepts `nan`/`inf` and negatives, which would
+    render as `nan`/`inf`/-numbers with exit 0: reject them loudly
+    here instead. A missing token is malformed input, never zero, so
+    it fails too (a KeyError traceback would otherwise escape the
+    loud single-line contract).
+    """
+
+    def fail(why):
+        raise AggregationError(
+            f"invalid rate {why} ({where}: want a finite non-negative number)"
+        )
+
+    if raw is None:
+        return fail("(missing)")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return fail(f'"{raw}"')
+    if not math.isfinite(value):
+        return fail(f'"{raw}" (non-finite)')
+    if value < 0:
+        return fail(f'"{raw}" (negative)')
+    return value
+
+
+def metric_ms(raw, where):
+    """Go-duration latency token to finite non-negative milliseconds.
+
+    Same loudness contract as `metric_rate`: `num()` alone passes
+    `nan`/`inf`/negatives through, and a missing token would escape
+    as a traceback, so both fail here with the metric named.
+    """
+
+    def fail(why):
+        raise AggregationError(
+            f"invalid latency {why} ({where}: want a finite non-negative duration)"
+        )
+
+    if raw is None:
+        return fail("(missing)")
+    try:
+        value = num(raw)
+    except (AttributeError, TypeError, ValueError):
+        return fail(f'"{raw}"')
+    if not math.isfinite(value):
+        return fail(f'"{raw}" (non-finite)')
+    if value < 0:
+        return fail(f'"{raw}" (negative)')
+    return value
 
 
 def describe_round_gap(got, runs):

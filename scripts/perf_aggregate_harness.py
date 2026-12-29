@@ -3,19 +3,25 @@
 
 Both aggregation guard tests (`perf-compare-aggregate-guard-test.py`
 and `perf-sweep-aggregate-guard-test.py`) drive their helper
-in-process — stdin and environ swapped per case — so one `coverage
-run` measures helper, harness, and test. The mechanics are written
-once here; the TSV builders and the pins stay in the test files. The
-underscore name is deliberate: test files import this module, and
-hyphens are not importable.
+in-process — stdin and environ swapped per case, each run bounded by
+an in-process timeout — so one `coverage run` measures helper,
+harness, and test. The mechanics are written once here; the TSV
+builders and the pins stay in the test files. The underscore name is
+deliberate: test files import this module, and hyphens are not
+importable.
 """
 
 import contextlib
 import importlib.util
 import io
 import os
+import signal
 import sys
 from pathlib import Path
+
+
+class HelperTimeout(Exception):
+    """In-process guard timeout: the helper hung instead of failing."""
 
 
 def load_helper(filename):
@@ -27,12 +33,19 @@ def load_helper(filename):
     return module
 
 
-def run_main(helper, tsv, env, clear_keys):
+def run_main(helper, tsv, env, clear_keys, timeout=10):
     """Run helper.main() with swapped stdin/environ.
 
     Returns (exit code, stdout, stderr). `clear_keys` names the env
     vars each case fully controls, so a leftover from an earlier case
     can never leak into the next one.
+
+    `timeout` bounds each in-process run in seconds: a helper that
+    hangs returns 124 (the `timeout(1)` convention the shell tests
+    already use) with the hang named on stderr, instead of hanging
+    the guard test and the CI job. POSIX-only (`SIGALRM`): where the
+    signal is unavailable the run is unbounded, as before — the CI
+    runners are Linux, so the pin always holds there.
     """
     old_stdin, old_environ = sys.stdin, dict(os.environ)
     sys.stdin = io.StringIO(tsv)
@@ -41,10 +54,30 @@ def run_main(helper, tsv, env, clear_keys):
         if key not in env:
             os.environ.pop(key, None)
     buf_out, buf_err = io.StringIO(), io.StringIO()
+    use_alarm = hasattr(signal, "SIGALRM")
+    if use_alarm:
+
+        def _on_alarm(signum, frame):
+            raise HelperTimeout(
+                f"helper timed out after {timeout}s (hung instead of failing loudly)"
+            )
+
+        old_handler = signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(timeout)
     try:
-        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-            code = helper.main()
+        try:
+            with (
+                contextlib.redirect_stdout(buf_out),
+                contextlib.redirect_stderr(buf_err),
+            ):
+                code = helper.main()
+        except HelperTimeout as e:
+            buf_err.write(f"ERROR: {e}\n")
+            code = 124
     finally:
+        if use_alarm:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old_handler)
         sys.stdin = old_stdin
         os.environ.clear()
         os.environ.update(old_environ)

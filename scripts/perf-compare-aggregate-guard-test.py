@@ -2,7 +2,8 @@
 """Negative/positive test for scripts/perf-compare-aggregate.py.
 
 Proves the aggregation contract (all TSV lines below are fixed and
-literal — phase names are constants, never formatted):
+literal — phase names are constants, never formatted; bad metric
+values below replace one token of an otherwise complete TSV):
 
 1. A complete TSV (every table phase exactly RUNS times per variant)
    exits zero with no `n/a` cell; a RUNS=2 TSV headers `(2 runs each)`.
@@ -16,6 +17,11 @@ literal — phase names are constants, never formatted):
 5. A blank-only skip reason, an unknown or structurally exempt
    allowlist entry, and a non-integer, duplicate, or out-of-range
    round number each exit nonzero with a named error.
+6. A non-finite or negative rate or p99, or a missing rate or p99
+   token, exits nonzero naming the metric (never an exit-0 table or
+   a traceback).
+7. A hanging helper returns 124 naming the timeout instead of hanging
+   the test (the harness in-process timeout pin).
 
 The helper is imported in-process (not spawned) so `coverage run`
 measures this file, perf-compare-aggregate.py, the shared
@@ -28,6 +34,7 @@ scripts/perf-compare-aggregate-guard-test.py`.
 """
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -97,6 +104,15 @@ def make_tsv(rounds=1, missing="", variants=("base", "head", "ref")):
 def run_helper(aggregate, tsv, env):
     """Run main() with swapped stdin/environ; return (code, out, err)."""
     return run_main(aggregate, tsv, env, ENV_KEYS)
+
+
+class HangingHelper:
+    """Stub whose main() outlasts the harness timeout (30s sleep)."""
+
+    @staticmethod
+    def main():
+        time.sleep(30)
+        return 0
 
 
 def main() -> int:
@@ -289,6 +305,41 @@ def main() -> int:
     code, out, _ = run_helper(aggregate, exempt, {"RUNS": "1"})
     check("exempt LeaseExpiry exits zero", code == 0, f"(exit={code})")
     check("exempt LeaseExpiry never surfaces", "LeaseExpiry" not in out, "")
+
+    # Non-finite or negative metrics fail loudly, never as exit-0
+    # tables: each bad value below rendered a median row before. Only
+    # the first token is replaced, so the error names the first
+    # offending cell.
+    for bad_rate in ("nan", "inf", "-1.0", "bogus"):
+        tainted = make_tsv().replace("rate=100.0", f"rate={bad_rate}", 1)
+        code, _, err = run_helper(aggregate, tainted, {"RUNS": "1"})
+        check(f"bad rate {bad_rate} exits nonzero", code != 0, f"(exit={code})")
+        check(f"bad rate {bad_rate} names rate", "invalid rate" in err, "")
+    for bad_p99 in ("nan", "inf", "-1ms", "bogus"):
+        tainted = make_tsv().replace("p99=3ms", f"p99={bad_p99}", 1)
+        code, _, err = run_helper(aggregate, tainted, {"RUNS": "1"})
+        check(f"bad p99 {bad_p99} exits nonzero", code != 0, f"(exit={code})")
+        check(f"bad p99 {bad_p99} names latency", "invalid latency" in err, "")
+
+    # Missing metric tokens fail loudly with the metric named, never
+    # as a traceback (both escaped as KeyError before).
+    no_rate = make_tsv().replace(" rate=100.0", "", 1)
+    code, _, err = run_helper(aggregate, no_rate, {"RUNS": "1"})
+    check("missing rate exits nonzero", code != 0, f"(exit={code})")
+    check("missing rate names rate", "invalid rate (missing)" in err, "")
+    check("missing rate has no traceback", "Traceback" not in err, "")
+    no_p99 = make_tsv().replace(" p99=3ms", "", 1)
+    code, _, err = run_helper(aggregate, no_p99, {"RUNS": "1"})
+    check("missing p99 exits nonzero", code != 0, f"(exit={code})")
+    check("missing p99 names latency", "invalid latency (missing)" in err, "")
+    check("missing p99 has no traceback", "Traceback" not in err, "")
+
+    # A hanging helper fails fast with the 124 convention instead of
+    # hanging the guard test: the stub sleeps longer than the harness
+    # timeout, so the alarm must fire first.
+    code, _, err = run_main(HangingHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=2)
+    check("hanging helper times out", code == 124, f"(exit={code})")
+    check("timeout names the cause", "timed out after 2s" in err, "")
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)
