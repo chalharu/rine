@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Negative/positive test for scripts/perf-compare-aggregate.py.
 
-Proves three behaviors of the median aggregation (all TSV lines below
-are fixed and literal — phase names are constants, never formatted):
+Proves the aggregation contract (all TSV lines below are fixed and
+literal — phase names are constants, never formatted):
 
 1. A complete TSV (every table phase exactly RUNS times per variant)
-   exits zero with no `n/a` cell.
+   exits zero with no `n/a` cell; a RUNS=2 TSV headers `(2 runs each)`.
 2. A TSV missing one phase exits nonzero naming the variant and phase.
 3. The same gap with PERF_ALLOW_MISSING exits zero rendering `skipped`
-   with its reason.
+   with its reason; without a reason, or with only a partial run, it
+   exits nonzero.
+4. Empty stdin, a missing head variant, an unknown variant or phase
+   name, a malformed RUNS, and a partial ref each exit nonzero with a
+   named error; an absent ref is fine.
 
 The helper is imported in-process (not spawned) so `coverage run`
 measures both this file and perf-compare-aggregate.py for the Sonar
@@ -65,19 +69,27 @@ def load_aggregate():
     return module
 
 
-def make_tsv(missing=""):
-    """Full 3-variant TSV minus the optional missing phase (plus a blank
-    line, a short line, and a phaseless line the parser must skip)."""
+def line(variant, rnd, phase, p99):
+    """One synthetic PERFRESULT line."""
+    return (
+        f"{variant}\t{rnd}\tPERFRESULT phase={phase} ops=200 "
+        f"rate=100.0 p50=1ms p95=2ms p99={p99}"
+    )
+
+
+def make_tsv(rounds=1, missing="", variants=("base", "head", "ref")):
+    """Full TSV minus the optional missing phase (both variants lose it,
+    like a crashed subtest truncating every round's log tail), plus a
+    blank line, a short line, and a phaseless line the parser skips."""
     lines = ["", "short", "base\t1\tPERFRESULT rate=1.0 p99=1ms"]
-    for variant in ("base", "head", "ref"):
-        for i, ph in enumerate(PHASES):
-            if ph == missing:
-                continue
-            p99 = P99_BY_INDEX[i % len(P99_BY_INDEX)]
-            lines.append(
-                f"{variant}\t1\tPERFRESULT phase={ph} ops=200 "
-                f"rate=100.0 p50=1ms p95=2ms p99={p99}"
-            )
+    for rnd in range(1, rounds + 1):
+        for variant in variants:
+            for i, ph in enumerate(PHASES):
+                if ph == missing:
+                    continue
+                lines.append(
+                    line(variant, rnd, ph, P99_BY_INDEX[i % len(P99_BY_INDEX)])
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -101,7 +113,7 @@ def run_helper(aggregate, tsv, env):
 
 
 def main() -> int:
-    """Drive the three pins; 0 only when every assertion holds."""
+    """Drive every pin; 0 only when all assertions hold."""
     aggregate = load_aggregate()
     failures = []
 
@@ -117,9 +129,15 @@ def main() -> int:
     check("complete exits zero", code == 0, f"(exit={code})")
     check("complete renders medians", "### median ops/s" in out, "")
     check("complete has no n/a", "n/a" not in out, "")
+    # RUNS=2 TSV headers its own run count (median/run-count match).
+    code, out, _ = run_helper(aggregate, make_tsv(rounds=2), {"RUNS": "2"})
+    check("runs-2 exits zero", code == 0, f"(exit={code})")
+    check("runs-2 headers its count", "(2 runs each, release builds" in out, "")
 
     # 2. Missing MirrorSweep: exit nonzero naming variant and phase.
-    code, out, err = run_helper(aggregate, make_tsv("MirrorSweep"), {"RUNS": "1"})
+    code, out, err = run_helper(
+        aggregate, make_tsv(missing="MirrorSweep"), {"RUNS": "1"}
+    )
     check("missing exits nonzero", code != 0, f"(exit={code})")
     check(
         "missing names variant and phase",
@@ -129,15 +147,12 @@ def main() -> int:
     )
 
     # 3. Allowlisted gap: exit zero, `skipped` with its reason.
-    code, out, _ = run_helper(
-        aggregate,
-        make_tsv("MirrorSweep"),
-        {
-            "RUNS": "1",
-            "PERF_ALLOW_MISSING": "MirrorSweep",
-            "PERF_SKIP_REASON": "sweep-only filter",
-        },
-    )
+    allow = {
+        "RUNS": "1",
+        "PERF_ALLOW_MISSING": "MirrorSweep",
+        "PERF_SKIP_REASON": "sweep-only filter",
+    }
+    code, out, _ = run_helper(aggregate, make_tsv(missing="MirrorSweep"), allow)
     check("allowlisted exits zero", code == 0, f"(exit={code})")
     check(
         "allowlisted shows reason",
@@ -145,6 +160,70 @@ def main() -> int:
         "",
     )
     check("allowlisted renders skipped", "skipped" in out, "")
+    # Same gap without a reason: exit nonzero.
+    code, _, err = run_helper(
+        aggregate,
+        make_tsv(missing="MirrorSweep"),
+        {"RUNS": "1", "PERF_ALLOW_MISSING": "MirrorSweep"},
+    )
+    check("reasonless allowlist exits nonzero", code != 0, f"(exit={code})")
+    check("reasonless names the cause", "PERF_SKIP_REASON" in err, "")
+    # Allowlisted but partial (1 of 2 runs): exit nonzero, never a
+    # one-sample cell posing as a 2-run median.
+    partial = make_tsv(rounds=2)
+    partial = "\n".join(
+        line
+        for line in partial.splitlines()
+        if "base\t2\tPERFRESULT phase=MirrorSweep" not in line
+    )
+    code, _, err = run_helper(
+        aggregate,
+        partial,
+        {
+            "RUNS": "2",
+            "PERF_ALLOW_MISSING": "MirrorSweep",
+            "PERF_SKIP_REASON": "sweep-only filter",
+        },
+    )
+    check("partial allowlisted exits nonzero", code != 0, f"(exit={code})")
+    check("partial names the shortfall", "expected 2 runs, got 1" in err, "")
+
+    # 4. Structural gaps: each exits nonzero with a named error.
+    code, _, err = run_helper(aggregate, "", {"RUNS": "1"})
+    check("empty stdin exits nonzero", code != 0, f"(exit={code})")
+    check("empty names the cause", "no PERFRESULT" in err, "")
+    code, _, err = run_helper(
+        aggregate, make_tsv(variants=("base", "ref")), {"RUNS": "1"}
+    )
+    check("missing head exits nonzero", code != 0, f"(exit={code})")
+    check("missing head names head", "missing variant(s): head" in err, "")
+    code, _, err = run_helper(
+        aggregate, make_tsv(variants=("base", "head", "staging")), {"RUNS": "1"}
+    )
+    check("unknown variant exits nonzero", code != 0, f"(exit={code})")
+    check("unknown variant names it", "unknown variant(s): staging" in err, "")
+    bogus = make_tsv() + line("base", 1, "Bogus", "1ms") + "\n"
+    code, _, err = run_helper(aggregate, bogus, {"RUNS": "1"})
+    check("unknown phase exits nonzero", code != 0, f"(exit={code})")
+    check("unknown phase names it", "unknown phase(s): Bogus" in err, "")
+    code, _, err = run_helper(aggregate, make_tsv(), {"RUNS": "bogus"})
+    check("malformed RUNS exits nonzero", code != 0, f"(exit={code})")
+    check("malformed RUNS names it", "RUNS must be a positive integer" in err, "")
+    # Ref present but partial: the reference must be complete too.
+    ref_partial = "\n".join(
+        line
+        for line in make_tsv().splitlines()
+        if "ref\t1\tPERFRESULT phase=Get " not in line
+    )
+    code, _, err = run_helper(aggregate, ref_partial, {"RUNS": "1"})
+    check("partial ref exits nonzero", code != 0, f"(exit={code})")
+    check("partial ref names ref", "variant=ref phase=Get " in err, "")
+    # Ref absent entirely: fine (reference runs only with WITH_REF=1).
+    code, out, _ = run_helper(
+        aggregate, make_tsv(variants=("base", "head")), {"RUNS": "1"}
+    )
+    check("absent ref exits zero", code == 0, f"(exit={code})")
+    check("absent ref still tables base/head", "| base | head |" in out, "")
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)

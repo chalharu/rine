@@ -9,16 +9,20 @@ path ever reaches `open`, so no traversal is constructible. The drains
 TSV stays out of the medians entirely: the caller echoes it raw for
 audit, so this helper takes no drains input.
 
-Missing data fails loudly (exit 1, `ERROR:` on stderr) instead of
-rendering `n/a`: a phase that ran zero times in any compared variant
-means the comparison is incomplete (a crashed subtest, a truncated log,
-a grep miss), and a silent `n/a` cell would let it pass as a result.
-Every listed phase must appear exactly RUNS times per compared variant.
+Missing data fails loudly (exit 1, `ERROR:` on stderr, never a
+traceback) instead of rendering `n/a`: empty stdin, a missing base or
+head variant, an unknown variant or phase name, and any (variant,
+phase) shortfall each fail with a named error. Every present variant
+(base, head, and ref when WITH_REF=1 runs it — the client runs the same
+suite for each) must carry exactly RUNS samples per table phase, and
+the tables only ever show full RUNS-sample medians, so a displayed
+median always matches its `(runs each)` header.
 
 Intentional skips are allowlisted, never silent: phases named in the
-`PERF_ALLOW_MISSING` env (comma-separated) may be absent, and the
-tables render them as `skipped` with the reason from `PERF_SKIP_REASON`
-echoed to stdout. Anything else missing is an error. The default (env
+`PERF_ALLOW_MISSING` env (comma-separated) may be absent, but only
+with `PERF_SKIP_REASON` stating why, and the exemption covers absence
+only (`got == 0` renders `skipped`): a partial run still fails, and a
+fully present allowlisted phase renders its data. The default (env
 unset) allows no skips, so the CI perf-compare run — which exercises
 every phase — fails on any gap.
 
@@ -98,16 +102,27 @@ def parse_results(lines):
     return vals
 
 
+class AggregationError(Exception):
+    """Loud, single-line failure (no traceback): the comparison is
+    incomplete or the invocation is malformed."""
+
+
 def missing_errors(vals, runs, allow):
-    """Loud gap descriptions, one per (compared variant, phase) shortfall."""
+    """Loud gap descriptions, one per (variant, phase) shortfall.
+
+    Every present variant (base, head, and ref when WITH_REF=1) must
+    carry exactly `runs` samples per table phase: the client runs the
+    same suite for each, so a shortfall is a broken comparison, never
+    a quieter signal. The allowlist exempts absence only (`got == 0`):
+    a partial run still fails, otherwise a one-sample cell would pose
+    as a `runs`-sample median.
+    """
     errors = []
     for variant in sorted({pair[0] for pair in vals}):
-        if variant == "ref":
-            continue
         for ph in PHASES:
-            if ph in allow:
-                continue
             got = len(vals.get((variant, ph), []))
+            if ph in allow and got == 0:
+                continue
             if got != runs:
                 errors.append(
                     f"missing PERFRESULT for variant={variant} phase={ph} "
@@ -141,15 +156,48 @@ def render_one_table(vals, variants, runs, allow, title, extract, fmt):
     return lines
 
 
+def check_variants(vals):
+    """Reject empty input, unknown variants, and a missing base/head."""
+    if not vals:
+        raise AggregationError(
+            "no PERFRESULT lines on stdin (empty input cannot aggregate)"
+        )
+    present = {pair[0] for pair in vals}
+    unknown = sorted(present - set(VARIANT_ORDER))
+    if unknown:
+        raise AggregationError(
+            f"unknown variant(s): {', '.join(unknown)} (expected base, head, ref)"
+        )
+    missing = [v for v in ("base", "head") if v not in present]
+    if missing:
+        raise AggregationError(
+            f"missing variant(s): {', '.join(missing)} (comparison needs base and head)"
+        )
+
+
+def check_phases(vals):
+    """Reject phase names outside the table list (a renamed or brand-new
+    phase must extend PHASES explicitly, never slip past silently)."""
+    observed = {pair[1] for pair in vals} - set(PHASES)
+    if observed:
+        raise AggregationError(
+            f"unknown phase(s): {', '.join(sorted(observed))} (extend PHASES to table them)"
+        )
+
+
 def render_tables(vals, runs, allow, skip_reason):
     """Median ops/s and p99 tables; allowlisted gaps render as `skipped`."""
-    # Unknown variants raise KeyError loudly instead of silently
-    # misordering the columns.
     variants = sorted({pair[0] for pair in vals}, key=lambda v: VARIANT_ORDER[v])
+    # The header names only the phases actually rendered as `skipped`
+    # (allowlisted AND absent in at least one variant): a fully present
+    # allowlisted phase shows its data, so it must not pose as skipped.
+    skipped = sorted(
+        {ph for ph in allow if any(not vals.get((v, ph)) for v in variants)}
+    )
     out = []
-    if allow:
+    if skipped:
         reason = f": {skip_reason}" if skip_reason else ""
-        out.append(f"skipped phases (intentional{reason}): {', '.join(sorted(allow))}")
+        out.append(f"skipped phases (intentional{reason}): {', '.join(skipped)}")
     out.extend(
         render_one_table(
             vals,
@@ -175,16 +223,35 @@ def render_tables(vals, runs, allow, skip_reason):
     return "\n".join(out)
 
 
-def main():
+def parse_runs(raw):
+    """RUNS env to a positive int; malformed values fail loudly."""
+    try:
+        runs = int(raw)
+    except (TypeError, ValueError):
+        raise AggregationError(
+            f'RUNS must be a positive integer, got "{raw}"'
+        ) from None
+    if runs < 1:
+        raise AggregationError(f'RUNS must be a positive integer, got "{raw}"')
+    return runs
+
+
+def run():
     """Aggregate stdin; 0 on complete tables, 1 naming every gap."""
-    runs = int(os.environ.get("RUNS", "3"))
+    runs = parse_runs(os.environ.get("RUNS", "3"))
     allow = {
         name.strip()
         for name in os.environ.get("PERF_ALLOW_MISSING", "").split(",")
         if name.strip()
     }
     skip_reason = os.environ.get("PERF_SKIP_REASON", "")
+    if allow and not skip_reason:
+        raise AggregationError(
+            "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON (state the reason)"
+        )
     vals = parse_results(sys.stdin)
+    check_variants(vals)
+    check_phases(vals)
     errors = missing_errors(vals, runs, allow)
     if errors:
         for e in errors:
@@ -192,6 +259,15 @@ def main():
         return 1
     print(render_tables(vals, runs, allow, skip_reason))
     return 0
+
+
+def main():
+    """Exit-code wrapper: loud single-line errors, never a traceback."""
+    try:
+        return run()
+    except AggregationError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

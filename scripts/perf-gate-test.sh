@@ -266,8 +266,11 @@ sweep_decide RUN --labels "sweep" extra-positional
 # `&& false` — none of which may start the job. All probes run under
 # `timeout`: a stuck read must fail, never hang the job.
 job_condition_present() {
-  # job_condition_present <file>: succeeds iff <file> carries the
-  # combined condition on the perf-compare job's own `if:` line.
+  # job_condition_present <file>: succeeds iff the perf-compare job
+  # carries exactly one 4-space `if:` line and it equals the combined
+  # condition. The exactly-one rule closes the duplicate-key hole: a
+  # file with the correct line plus a second (`&& false`-appended) copy
+  # must not pass on the first match, since YAML would honor the last.
   local target="$1"
   timeout 10 env PERF_GATE_TARGET="$target" python3 <<'EOF'
 import os
@@ -275,6 +278,7 @@ import sys
 path = os.environ["PERF_GATE_TARGET"]
 expected = "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'"
 job = None
+found = []
 with open(path) as f:
     for raw in f:
         line = raw.rstrip("\n")
@@ -283,12 +287,12 @@ with open(path) as f:
         indent = len(line) - len(line.lstrip(" "))
         if indent == 2 and line.strip().endswith(":"):
             job = line.strip()[:-1]
-        # Only the perf-compare job's own 4-space `if:` counts; an
-        # 8-space step-level copy lives under a different indent and
+        # Only 4-space `if:` lines inside the perf-compare job count;
+        # an 8-space step-level copy lives under a different indent and
         # never matches, even with identical condition text.
-        if job == "perf-compare" and line.rstrip() == expected.rstrip():
-            sys.exit(0)
-sys.exit(1)
+        if job == "perf-compare" and indent == 4 and line.strip().startswith("if:"):
+            found.append(line.rstrip())
+sys.exit(0 if found == [expected] else 1)
 EOF
 }
 CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
@@ -299,11 +303,19 @@ else
   echo "FAIL: ci.yml perf-compare job must run on its own if: line [run == 'true' || sweep == 'true']"
 fi
 # Each negative replays one TASK-18 lookalike through the SAME matcher:
-# old run-only text, a step-level copy (8-space indent, the shape a
-# misplaced guard would take), trailing comment residue, and an
-# appended `&& false`. All must fail to match.
+# old run-only text (with the job header, so it fails on the condition
+# text itself — proving the TEXT pin has detection power, not just the
+# job-context tracking), a step-level copy (8-space indent, the shape a
+# misplaced guard would take), trailing comment residue, an appended
+# `&& false`, and a duplicate-key file (correct line plus a second copy:
+# YAML would honor the last, so first-match acceptance must not pass).
+# All must fail to match.
 OLD_YML="$(mktemp)"
-printf '%s\n' "    if: needs.perf-gate.outputs.run == 'true'" >"$OLD_YML"
+printf '%s\n' \
+  '  perf-compare:' \
+  '    needs: [perf-gate]' \
+  "    if: needs.perf-gate.outputs.run == 'true'" \
+  >"$OLD_YML"
 if job_condition_present "$OLD_YML"; then
   FAIL=$((FAIL + 1))
   echo "FAIL: old run-only job condition must not satisfy the combined-condition matcher"
@@ -350,79 +362,121 @@ else
   PASS=$((PASS + 1))
 fi
 rm -f "$ANDFALSE_YML"
+DUP_YML="$(mktemp)"
+printf '%s\n' \
+  '  perf-compare:' \
+  '    needs: [perf-gate]' \
+  "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'" \
+  "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true' && false" \
+  >"$DUP_YML"
+if job_condition_present "$DUP_YML"; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: duplicate-key file (correct line plus a second copy) must not satisfy the matcher"
+else
+  PASS=$((PASS + 1))
+fi
+rm -f "$DUP_YML"
 
 # Phase-completeness pin (TASK-18.2): the perf-compare aggregation must
 # fail loudly when a phase is missing, instead of rendering `n/a`.
-# Intentional skips stay explicit via PERF_ALLOW_MISSING + reason. Each
-# probe runs under `timeout`: a stuck aggregator must fail, never hang
-# the job. Synthetic TSVs carry one line per (variant, round, phase)
-# with RUNS=1, so one missing line is one missing phase. FAIL lines go
-# to stderr (shell S7677: error text belongs on stderr, not stdout).
+# Intentional skips stay explicit via PERF_ALLOW_MISSING + reason, and
+# only absence is exempt (a partial allowlisted run still fails, so a
+# one-sample cell can never pose as a RUNS-sample median). Each probe
+# runs under `timeout`: a stuck aggregator must fail, never hang the
+# job. FAIL lines go to stderr (shell S7677: error text belongs on
+# stderr, not stdout).
 AGGREGATOR="$(dirname "$0")/perf-compare-aggregate.py"
 PHASES="Put Txn TxnWide Overwrite1 Overwrite8 OverwriteRW GetRW DeleteSeq DeleteCAS GrownOverwrite GrownDelete MirrorSweep CAS CASParallel Get Range GetMixed ListMixed MixedChurn Watch WatchFanout"
 make_tsv() {
-  # make_tsv <out> [missing_phase]: full 2-variant x 21-phase TSV
-  # minus the optional missing phase (both variants lose it, like a
-  # crashed subtest truncating every round's log tail).
-  local out="$1" missing="${2:-}"
+  # make_tsv <out> <variants> <rounds> [missing_phase] [extra_line]:
+  # synthetic results TSV; the missing phase is dropped everywhere
+  # (like a crashed subtest truncating every round's log tail).
+  local out="$1" variants="$2" rounds="$3" missing="${4:-}" extra="${5:-}"
   : >"$out"
-  for v in base head; do
-    for ph in $PHASES; do
-      if [[ $ph == "$missing" ]]; then continue; fi
-      printf '%s\t1\tPERFRESULT phase=%s ops=200 rate=100.0 p50=1ms p95=2ms p99=3ms\n' "$v" "$ph" >>"$out"
+  for r in $(seq 1 "$rounds"); do
+    for v in $variants; do
+      for ph in $PHASES; do
+        if [[ $ph == "$missing" ]]; then continue; fi
+        printf '%s\t%s\tPERFRESULT phase=%s ops=200 rate=100.0 p50=1ms p95=2ms p99=3ms\n' "$v" "$r" "$ph" >>"$out"
+      done
     done
   done
+  if [[ -n $extra ]]; then printf '%s\n' "$extra" >>"$out"; fi
+}
+# agg_case <desc> <want_rc> <needle> [VAR=val ...]: run the aggregator
+# on $AGG_TSV with the env, requiring exit code and needle. A stuck run
+# fails via `timeout`, never hangs the job; a hang would surface as a
+# wrong exit code (124), never a pass.
+agg_case() {
+  local desc="$1" want_rc="$2" needle="$3"
+  shift 3
+  local out status
+  out="$(timeout 10 env "$@" python3 "$AGGREGATOR" <"$AGG_TSV" 2>&1)"
+  status=$?
+  if [[ $status -ne "$want_rc" ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc: expected exit $want_rc, got $status (out: $out)" >&2
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc: output should contain [$needle], got [$out] (status $status)" >&2
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
 }
 AGG_TSV="$(mktemp)"
 # Positive: a complete TSV aggregates (no `n/a`, exit 0).
-make_tsv "$AGG_TSV"
-if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
-  if grep -q 'n/a' "$AGG_TSV.out"; then
-    FAIL=$((FAIL + 1))
-    echo "FAIL: complete phases must not render n/a" >&2
-  else
-    PASS=$((PASS + 1))
-  fi
-else
+make_tsv "$AGG_TSV" "base head" 1
+agg_case "complete phases aggregate" 0 "### median ops/s" RUNS=1
+if grep -q 'n/a' <<<"$(timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" 2>&1)"; then
   FAIL=$((FAIL + 1))
-  echo "FAIL: complete phases must aggregate successfully" >&2
-  cat "$AGG_TSV.out"
+  echo "FAIL: complete phases must not render n/a" >&2
+else
+  PASS=$((PASS + 1))
 fi
+# RUNS=2 TSV headers its own run count (median/run-count match).
+make_tsv "$AGG_TSV" "base head" 2
+agg_case "runs-2 headers its count" 0 "(2 runs each, release builds" RUNS=2
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
-make_tsv "$AGG_TSV" "MirrorSweep"
-if timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
-  FAIL=$((FAIL + 1))
-  echo "FAIL: missing MirrorSweep must fail loudly, but aggregated successfully" >&2
-  cat "$AGG_TSV.out"
-else
-  if grep -q 'ERROR: missing PERFRESULT for variant=.* phase=MirrorSweep' "$AGG_TSV.out"; then
-    PASS=$((PASS + 1))
-  else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: missing-phase error must name variant and phase" >&2
-    cat "$AGG_TSV.out"
-  fi
-fi
+make_tsv "$AGG_TSV" "base head" 1 "MirrorSweep"
+agg_case "missing MirrorSweep fails" 1 "ERROR: missing PERFRESULT for variant=base phase=MirrorSweep" RUNS=1
+agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head phase=MirrorSweep" RUNS=1
 # Intentional skip: the same gap with PERF_ALLOW_MISSING + reason
 # aggregates, rendering `skipped` with the reason shown — the loud
 # failure above and this explicit skip are different paths, never the
 # same silent `n/a`.
-if timeout 10 env RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter" \
-  python3 "$AGGREGATOR" <"$AGG_TSV" >"$AGG_TSV.out" 2>&1; then
-  if grep -q 'skipped phases (intentional: sweep-only filter): MirrorSweep' "$AGG_TSV.out" \
-    && grep -q 'skipped' "$AGG_TSV.out"; then
-    PASS=$((PASS + 1))
-  else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: intentional skip must render skipped with its reason" >&2
-    cat "$AGG_TSV.out"
-  fi
-else
-  FAIL=$((FAIL + 1))
-  echo "FAIL: allowlisted MirrorSweep must aggregate successfully" >&2
-  cat "$AGG_TSV.out"
-fi
-rm -f "$AGG_TSV" "$AGG_TSV.out"
+agg_case "allowlisted skip aggregates" 0 "skipped phases (intentional: sweep-only filter): MirrorSweep" \
+  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter"
+# Same gap without a reason: exit nonzero.
+agg_case "reasonless allowlist fails" 1 "PERF_ALLOW_MISSING is set without PERF_SKIP_REASON" \
+  RUNS=1 PERF_ALLOW_MISSING="MirrorSweep"
+# Allowlisted but partial (RUNS=2, one round present): exit nonzero, so
+# a one-sample cell can never pose as a 2-run median.
+make_tsv "$AGG_TSV" "base head" 2
+grep -v '^base	2	PERFRESULT phase=MirrorSweep ' "$AGG_TSV" >"$AGG_TSV.part"
+mv "$AGG_TSV.part" "$AGG_TSV"
+agg_case "partial allowlisted fails" 1 "expected 2 runs, got 1" \
+  RUNS=2 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="x"
+# Structural gaps, each with its named error.
+: >"$AGG_TSV"
+agg_case "empty stdin fails" 1 "no PERFRESULT lines on stdin" RUNS=1
+make_tsv "$AGG_TSV" "base ref" 1
+agg_case "missing head fails" 1 "missing variant(s): head" RUNS=1
+make_tsv "$AGG_TSV" "base head staging" 1
+agg_case "unknown variant fails" 1 "unknown variant(s): staging" RUNS=1
+make_tsv "$AGG_TSV" "base head" 1 "" "$(printf 'base\t1\tPERFRESULT phase=Bogus ops=1 rate=1.0 p50=1ms p95=1ms p99=1ms')"
+agg_case "unknown phase fails" 1 "unknown phase(s): Bogus" RUNS=1
+make_tsv "$AGG_TSV" "base head" 1
+agg_case "malformed RUNS fails" 1 "RUNS must be a positive integer" RUNS=bogus
+# Ref present but partial: the reference must be complete too.
+make_tsv "$AGG_TSV" "base head ref" 1
+grep -vE '^ref	1	PERFRESULT phase=Get(RW|Mixed)? ' "$AGG_TSV" >"$AGG_TSV.part"
+mv "$AGG_TSV.part" "$AGG_TSV"
+agg_case "partial ref fails" 1 "variant=ref phase=GetRW" RUNS=1
+# Ref absent entirely: fine (reference runs only with WITH_REF=1).
+make_tsv "$AGG_TSV" "base head" 1
+agg_case "absent ref aggregates" 0 "| base | head |" RUNS=1
+rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_TSV.part"
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

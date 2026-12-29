@@ -812,20 +812,29 @@ END;";
 
 #[async_trait]
 impl SqlExecutor for OracleDb {
-    /// No fast lane on Oracle (TASK-14: keep the 2-roundtrip solo path).
-    /// The shared one-unit override costs a fetch plus a commit unit
-    /// (four or more pooled-session round trips), while the normal solo
-    /// path serves the same write in two (KV prefetch list read plus one
+    /// No fast lane on Oracle (TASK-14, conclusion (c): undecided in XE,
+    /// 2-roundtrip kept provisionally). The shared one-unit override
+    /// costs a fetch plus a commit unit (four or more pooled-session
+    /// round trips), while the normal solo path serves the same write
+    /// in two round trips by count (KV prefetch list read plus one
     /// `COMMIT_PUT`/`COMMIT_DEL` round trip, which revalidates the
-    /// predecessor inside the same PL/SQL). The fetch is 1 of 2 round
-    /// trips by construction, but its timing share is not separable in
-    /// XE perf-compare (end-to-end ops/s only, XE single-run noise up to
-    /// ±50%): a second unconditional PL/SQL path (`COMMIT_PUT_ONE`
-    /// shape) would duplicate the predecessor/lease/conflict semantics
-    /// and dual-manage the solo route for a gain XE cannot resolve, so
-    /// the KV layer keeps the existing route and unary writes never
-    /// regress. Reconsider only with a production-representative Oracle
-    /// measurement showing fetch dominance beyond the XE noise band.
+    /// predecessor inside the same PL/SQL). The fetch's *time* share,
+    /// however, is unmeasured — only the 1-of-2 roundtrip-count ratio is
+    /// known — and XE perf-compare (end-to-end ops/s only, XE single-run
+    /// noise up to ±50%) cannot separate it: three same-code XE runs
+    /// moved Oracle DeleteSeq by +5.5% / +4.9% / -0.3%, wider than any
+    /// fetch-elimination signal a 1-roundtrip path could claim (upper
+    /// bound: removing 1 of 2 round trips, i.e. at most ~2x on the write
+    /// path, less any PL/SQL growth). A second unconditional PL/SQL path
+    /// (`COMMIT_PUT_ONE` shape) would duplicate the
+    /// predecessor/lease/conflict semantics and dual-manage the solo
+    /// route for a gain XE cannot resolve, so the KV layer keeps the
+    /// existing route for now — a provisional hold, not a decided
+    /// optimum. Retrigger with (i) a production-representative Oracle
+    /// measurement showing fetch dominance beyond the XE noise band, or
+    /// — without production Oracle — (ii) instrumented fetch-vs-commit
+    /// timing, or (iii) a round-trip calibration run bounding the
+    /// per-round cost against the noise floor.
     fn supports_fast_one(&self) -> bool {
         false
     }
