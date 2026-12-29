@@ -303,6 +303,11 @@ else
   echo "FAIL: ci.yml perf-compare job must run on its own if: line [run == 'true' || sweep == 'true']"
 fi
 # Each negative replays one TASK-18 lookalike through the SAME matcher:
+# Repeated YAML/TSV fragments live in variables, not literals.
+JOB_KEY='  perf-compare:'
+JOB_NEEDS='    needs: [perf-gate]'
+BASE_HEAD='base head'
+
 # old run-only text (with the job header, so it fails on the condition
 # text itself — proving the TEXT pin has detection power, not just the
 # job-context tracking), a step-level copy (8-space indent, the shape a
@@ -312,8 +317,8 @@ fi
 # All must fail to match.
 OLD_YML="$(mktemp)"
 printf '%s\n' \
-  '  perf-compare:' \
-  '    needs: [perf-gate]' \
+  "$JOB_KEY" \
+  "$JOB_NEEDS" \
   "    if: needs.perf-gate.outputs.run == 'true'" \
   >"$OLD_YML"
 if job_condition_present "$OLD_YML"; then
@@ -325,8 +330,8 @@ fi
 rm -f "$OLD_YML"
 STEP_YML="$(mktemp)"
 printf '%s\n' \
-  '  perf-compare:' \
-  '    needs: [perf-gate]' \
+  "$JOB_KEY" \
+  "$JOB_NEEDS" \
   "        if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'" \
   >"$STEP_YML"
 if job_condition_present "$STEP_YML"; then
@@ -338,8 +343,8 @@ fi
 rm -f "$STEP_YML"
 COMMENT_YML="$(mktemp)"
 printf '%s\n' \
-  '  perf-compare:' \
-  '    needs: [perf-gate]' \
+  "$JOB_KEY" \
+  "$JOB_NEEDS" \
   "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true' # sweep" \
   >"$COMMENT_YML"
 if job_condition_present "$COMMENT_YML"; then
@@ -351,8 +356,8 @@ fi
 rm -f "$COMMENT_YML"
 ANDFALSE_YML="$(mktemp)"
 printf '%s\n' \
-  '  perf-compare:' \
-  '    needs: [perf-gate]' \
+  "$JOB_KEY" \
+  "$JOB_NEEDS" \
   "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true' && false" \
   >"$ANDFALSE_YML"
 if job_condition_present "$ANDFALSE_YML"; then
@@ -364,8 +369,8 @@ fi
 rm -f "$ANDFALSE_YML"
 DUP_YML="$(mktemp)"
 printf '%s\n' \
-  '  perf-compare:' \
-  '    needs: [perf-gate]' \
+  "$JOB_KEY" \
+  "$JOB_NEEDS" \
   "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'" \
   "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true' && false" \
   >"$DUP_YML"
@@ -426,7 +431,7 @@ agg_case() {
 }
 AGG_TSV="$(mktemp)"
 # Positive: a complete TSV aggregates (no `n/a`, exit 0).
-make_tsv "$AGG_TSV" "base head" 1
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
 agg_case "complete phases aggregate" 0 "### median ops/s" RUNS=1
 if grep -q 'n/a' <<<"$(timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" 2>&1)"; then
   FAIL=$((FAIL + 1))
@@ -435,10 +440,10 @@ else
   PASS=$((PASS + 1))
 fi
 # RUNS=2 TSV headers its own run count (median/run-count match).
-make_tsv "$AGG_TSV" "base head" 2
+make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 agg_case "runs-2 headers its count" 0 "(2 runs each, release builds" RUNS=2
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
-make_tsv "$AGG_TSV" "base head" 1 "MirrorSweep"
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "MirrorSweep"
 agg_case "missing MirrorSweep fails" 1 "ERROR: missing PERFRESULT for variant=base phase=MirrorSweep" RUNS=1
 agg_case "missing names head too" 1 "ERROR: missing PERFRESULT for variant=head phase=MirrorSweep" RUNS=1
 # Intentional skip: the same gap with PERF_ALLOW_MISSING + reason
@@ -452,7 +457,7 @@ agg_case "reasonless allowlist fails" 1 "PERF_ALLOW_MISSING is set without PERF_
   RUNS=1 PERF_ALLOW_MISSING="MirrorSweep"
 # Allowlisted but partial (RUNS=2, one round present): exit nonzero, so
 # a one-sample cell can never pose as a 2-run median.
-make_tsv "$AGG_TSV" "base head" 2
+make_tsv "$AGG_TSV" "$BASE_HEAD" 2
 grep -v '^base	2	PERFRESULT phase=MirrorSweep ' "$AGG_TSV" >"$AGG_TSV.part"
 mv "$AGG_TSV.part" "$AGG_TSV"
 agg_case "partial allowlisted fails" 1 "expected 2 runs, got 1" \
@@ -464,9 +469,9 @@ make_tsv "$AGG_TSV" "base ref" 1
 agg_case "missing head fails" 1 "missing variant(s): head" RUNS=1
 make_tsv "$AGG_TSV" "base head staging" 1
 agg_case "unknown variant fails" 1 "unknown variant(s): staging" RUNS=1
-make_tsv "$AGG_TSV" "base head" 1 "" "$(printf 'base\t1\tPERFRESULT phase=Bogus ops=1 rate=1.0 p50=1ms p95=1ms p99=1ms')"
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1 "" "$(printf 'base\t1\tPERFRESULT phase=Bogus ops=1 rate=1.0 p50=1ms p95=1ms p99=1ms')"
 agg_case "unknown phase fails" 1 "unknown phase(s): Bogus" RUNS=1
-make_tsv "$AGG_TSV" "base head" 1
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
 agg_case "malformed RUNS fails" 1 "RUNS must be a positive integer" RUNS=bogus
 # Ref present but partial: the reference must be complete too.
 make_tsv "$AGG_TSV" "base head ref" 1
@@ -474,7 +479,7 @@ grep -vE '^ref	1	PERFRESULT phase=Get(RW|Mixed)? ' "$AGG_TSV" >"$AGG_TSV.part"
 mv "$AGG_TSV.part" "$AGG_TSV"
 agg_case "partial ref fails" 1 "variant=ref phase=GetRW" RUNS=1
 # Ref absent entirely: fine (reference runs only with WITH_REF=1).
-make_tsv "$AGG_TSV" "base head" 1
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
 agg_case "absent ref aggregates" 0 "| base | head |" RUNS=1
 rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_TSV.part"
 
