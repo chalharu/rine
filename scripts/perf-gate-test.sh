@@ -481,6 +481,19 @@ agg_case "partial ref fails" 1 "variant=ref phase=GetRW" RUNS=1
 # Ref absent entirely: fine (reference runs only with WITH_REF=1).
 make_tsv "$AGG_TSV" "$BASE_HEAD" 1
 agg_case "absent ref aggregates" 0 "| base | head |" RUNS=1
+# LeaseExpiry is explicitly exempt, not unknown: even partial, lopsided
+# LeaseExpiry data (one sample, base only) aggregates fine and is never
+# tabled. This is the positive side of the unknown-phase pin above.
+make_tsv "$AGG_TSV" "$BASE_HEAD" 1
+printf 'base\t1\tPERFRESULT phase=LeaseExpiry ops=300 rate=2943.0 p50=0s p95=0s p99=0s\n' >>"$AGG_TSV"
+agg_case "exempt LeaseExpiry aggregates" 0 "### median ops/s" RUNS=1
+LE_OUT="$(timeout 10 env RUNS=1 python3 "$AGGREGATOR" <"$AGG_TSV" 2>&1)"
+if [[ $LE_OUT == *"LeaseExpiry"* ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: exempt LeaseExpiry must never appear in tables or errors" >&2
+else
+  PASS=$((PASS + 1))
+fi
 rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_TSV.part"
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"

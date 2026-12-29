@@ -26,11 +26,11 @@ fully present allowlisted phase renders its data. The default (env
 unset) allows no skips, so the CI perf-compare run — which exercises
 every phase — fails on any gap.
 
-`LeaseExpiry` is intentionally outside the phase list (poll-quantization
-noise: it measures the expiry poller, not a comparable operation): its
-raw PERFRESULT lines stay auditable in the log, but it never enters the
-median tables. That exclusion is by table design, not a skip, so it
-needs no allowlist entry.
+`LeaseExpiry` is explicitly exempt (EXEMPT_PHASES with its reason):
+its raw PERFRESULT lines stay auditable in the log, but it never enters
+the median tables and is never counted — not even partial LeaseExpiry
+data can fail the run. That exclusion is by table design, not a skip,
+so it needs no allowlist entry and no RUNS count.
 
 Importable for the guard test (`perf-compare-aggregate-guard-test.py`
 imports `main` in-process so `coverage run` measures both files, the
@@ -70,6 +70,14 @@ PHASES = [
 # Variant order for the table columns (must stay sortable: unknown
 # variants would raise KeyError loudly instead of silently misordering).
 VARIANT_ORDER = {"base": 0, "head": 1, "ref": 2}
+
+# Phases the client emits but the tables never carry, by structural
+# design with a stated reason — not an allowlist: no env var, no
+# per-run opt-in. The reason is structural (the phase measures
+# something incomparable), so it cannot drift per run.
+EXEMPT_PHASES = {
+    "LeaseExpiry": "poller-quantization noise: measures the expiry poller, not a comparable operation",
+}
 
 
 def num(s):
@@ -177,8 +185,10 @@ def check_variants(vals):
 
 def check_phases(vals):
     """Reject phase names outside the table list (a renamed or brand-new
-    phase must extend PHASES explicitly, never slip past silently)."""
-    observed = {pair[1] for pair in vals} - set(PHASES)
+    phase must extend PHASES explicitly, never slip past silently).
+    Structurally exempt phases (EXEMPT_PHASES) pass: they are emitted
+    but never tabled, by design with a stated reason."""
+    observed = {pair[1] for pair in vals} - set(PHASES) - set(EXEMPT_PHASES)
     if observed:
         raise AggregationError(
             f"unknown phase(s): {', '.join(sorted(observed))} (extend PHASES to table them)"

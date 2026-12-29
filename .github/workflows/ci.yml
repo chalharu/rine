@@ -584,6 +584,9 @@ jobs:
           WITH_REF: "1"
           GOTOOLCHAIN: auto
         run: |
+          # pipefail: without it, `tee` (exit 0) would mask a failing
+          # perf-compare.sh and the job would stay green on partial data.
+          set -o pipefail
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-sqlite.log
           { echo "## perf-compare (SQLite, release)"; sed -n '/### median/,$p' /tmp/perf-sqlite.log; } >> "$GITHUB_STEP_SUMMARY"
       - name: compare on Oracle XE
@@ -596,6 +599,9 @@ jobs:
           WITH_REF: "0"
           GOTOOLCHAIN: auto
         run: |
+          # pipefail: without it, `tee` (exit 0) would mask a failing
+          # perf-compare.sh and the job would stay green on partial data.
+          set -o pipefail
           bash scripts/perf-compare.sh 2>&1 | tee /tmp/perf-oracle.log
           { echo "## perf-compare (Oracle XE, release)"; sed -n '/### median/,$p' /tmp/perf-oracle.log; } >> "$GITHUB_STEP_SUMMARY"
       # TASK-4 tail sweep (head release only, knobs vary): TxnWide p50/p95/p99

@@ -158,8 +158,13 @@ cat "$WORKDIR/drains.tsv"
 
 # Aggregate medians via the shared helper: missing phases fail loudly
 # (exit 1) instead of rendering `n/a` — see the helper's docstring for
-# the intentional-skip allowlist contract. A failed aggregation fails
-# the job, never benchmarks on stale data. The TSV travels on stdin (the
-# helper never opens an input path at all).
-RUNS="$RUNS" python3 "$(dirname "$0")/perf-compare-aggregate.py" <"$WORKDIR/results.tsv"
+# the intentional-skip allowlist contract. The TSV travels on stdin (the
+# helper never opens an input path at all). A failed aggregation fails
+# the script (and, via `set -o pipefail` at the CI call sites, the job):
+# without the explicit exit, the `tee` pipeline would mask the failure
+# and the job would stay green on partial medians.
+if ! RUNS="$RUNS" python3 "$(dirname "$0")/perf-compare-aggregate.py" <"$WORKDIR/results.tsv"; then
+  echo "ERROR: perf-compare aggregation failed; refusing to present partial medians" >&2
+  exit 1
+fi
 echo "=== perf-compare done: backend=$BACKEND ==="

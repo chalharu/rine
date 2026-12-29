@@ -224,6 +224,15 @@ def main() -> int:
     )
     check("absent ref exits zero", code == 0, f"(exit={code})")
     check("absent ref still tables base/head", "| base | head |" in out, "")
+    # LeaseExpiry is explicitly exempt, not unknown: even partial,
+    # lopsided LeaseExpiry data aggregates fine and is never tabled.
+    exempt = (
+        make_tsv()
+        + "base\t1\tPERFRESULT phase=LeaseExpiry ops=300 rate=2943.0 p50=0s p95=0s p99=0s\n"
+    )
+    code, out, _ = run_helper(aggregate, exempt, {"RUNS": "1"})
+    check("exempt LeaseExpiry exits zero", code == 0, f"(exit={code})")
+    check("exempt LeaseExpiry never surfaces", "LeaseExpiry" not in out, "")
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)
