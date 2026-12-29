@@ -9,6 +9,7 @@ set -uo pipefail
 
 GATE="$(dirname "$0")/perf-gate.sh"
 GUARD="$(dirname "$0")/perf-compare-guard.sh"
+SWEEP_GATE="$(dirname "$0")/perf-sweep-gate.sh"
 PASS=0
 FAIL=0
 
@@ -82,6 +83,9 @@ decide "" RUN .github/workflows/ci.yml
 decide "" RUN scripts/perf-compare.sh
 decide "" RUN scripts/perf-compare-guard.sh
 decide "" RUN scripts/perf-sweep-xe.sh
+decide "" RUN scripts/perf-sweep-gate.sh
+decide "" RUN scripts/perf-sweep-xe-test.sh
+decide "" RUN scripts/env-knob-guard-test.sh
 decide "" RUN scripts/xe-reset.py
 # Mixed sets run when any entry is perf-relevant.
 decide "" RUN README.md crates/rine/src/main.rs
@@ -139,6 +143,107 @@ guard_decide RUN --bogus
 guard_reason "failing open" --bogus
 guard_decide RUN --base abc123 --head def456 extra-positional
 guard_reason "failing open" --base abc123 --head def456 extra-positional
+
+# A flag without its value is a malformed invocation: the script must exit
+# nonzero with a loud ERROR naming the flag — never loop forever on the
+# unshifted argument and never degrade to a silent RUN/SKIP decision.
+# (Pre-fix these invocations hang: `shift 2` fails under `set -u` without
+# consuming the flag, so the while loop never advances.)
+expect_fail() {
+  # expect_fail <needle> <command...>: fails loudly unless the command
+  # exits nonzero with <needle> on stderr. Wrapped in `timeout`: a
+  # validation regression must fail the test, never hang the job (the
+  # pre-fix missing-value bug looped forever on an unshifted argument).
+  local needle="$1"
+  shift
+  local out status
+  out="$(timeout 10 "$@" 2>&1)"
+  status=$?
+  if [[ $status -eq 124 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: [$*] timed out: malformed invocations must fail fast, never hang"
+  elif [[ $status -eq 0 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: [$*] should exit nonzero on a missing option value, exited 0 (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: [$*] stderr should contain [$needle], got [$out] (status $status)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+
+expect_fail "--base needs a value" "$GUARD" --base
+expect_fail "--head needs a value" "$GUARD" --head
+expect_fail "--head needs a value" "$GUARD" --base abc123 --head
+expect_fail "--event-name needs a value" "$GUARD" --base a --head b --event-name
+expect_fail "--ref needs a value" "$GUARD" --base a --head b --ref
+expect_fail "--labels needs a value" "$GATE" --labels
+
+# Tail-sweep gate (TASK-4 follow-ups run only on demand): the `sweep`
+# label opts in, everything else skips, and undeterminable inputs fail
+# open to RUN — the sweep moves off the always-on path, while the
+# perf-compare proof itself never leaves the PR runs.
+sweep_decide() {
+  # sweep_decide <expected> [gate args...]
+  local expected="$1"
+  shift
+  local got
+  got="$(first_line "$SWEEP_GATE" "$@")"
+  if [[ $got == "$expected" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: sweep-gate [$*] expected $expected, got $got"
+  fi
+  return 0
+}
+
+# The sweep label opts in, alone or combined, in any position.
+sweep_decide RUN --labels "sweep"
+sweep_decide RUN --labels "perf,sweep"
+sweep_decide RUN --labels "sweep,docs"
+# A perf label alone is NOT a sweep: the proof runs, the sweep stays off.
+sweep_decide SKIP --labels "perf"
+sweep_decide SKIP --labels "docs"
+sweep_decide SKIP --labels ""
+# Undeterminable inputs fail open to RUN, never to a silent skip.
+sweep_decide RUN --bogus
+sweep_decide RUN --labels "sweep" extra-positional
+if [[ $(first_line "$SWEEP_GATE" --bogus) == "RUN" ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: sweep-gate unknown option should fail open to RUN"
+fi
+# A flag without its value is malformed: loud error, never a hang.
+expect_fail "--labels needs a value" "$SWEEP_GATE" --labels
+
+# "sweep alone" (TASK-13.4): the `sweep` label without perf paths must
+# still run the benchmark job via the sweep output, even though the
+# perf-compare gate skips on the same input. This pair pins the reason
+# the job-level condition is `run || sweep`: gate SKIP + sweep RUN.
+sweep_alone() {
+  local gate_out sweep_out gate_first sweep_first
+  gate_out="$(printf '%s\n' "$@" | timeout 10 "$GATE" --labels "sweep")"
+  gate_first="${gate_out%%$'\n'*}"
+  sweep_out="$(timeout 10 "$SWEEP_GATE" --labels "sweep")"
+  sweep_first="${sweep_out%%$'\n'*}"
+  if [[ $gate_first == "SKIP" && $sweep_first == "RUN" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: sweep-alone [$*] needs gate SKIP + sweep RUN, got gate [$gate_first] sweep [$sweep_first]"
+  fi
+  return 0
+}
+sweep_alone README.md
+sweep_alone README.md rine-docs/guide.md
+
+# Undeterminable sweep inputs fail open to RUN even with the sweep label
+# present: a stray positional must never become a silent skip.
+sweep_decide RUN --labels "sweep" extra-positional
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

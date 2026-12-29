@@ -93,37 +93,36 @@ struct SessionPool {
 
 /// Parse the `RINE_POOL_MAX_SESSIONS` override: a positive integer wins,
 /// anything else (unset, unparsable, zero) keeps `default`. Values above
-/// [`MAX_POOL_SESSIONS`] panic loudly instead of flooding Oracle with
+/// [`MAX_POOL_SESSIONS`] are an error instead of flooding Oracle with
 /// unbounded sessions. Pure for unit tests; the env read lives in
-/// [`SessionPool::new`].
-fn parse_pool_max_sessions(raw: Option<&str>, default: usize) -> usize {
+/// [`OracleDb::connect_with_config`], so an over-ceiling value refuses the
+/// startup before any session is opened — even when the DB itself is down.
+fn parse_pool_max_sessions(raw: Option<&str>, default: usize) -> Result<usize, String> {
     let parsed = raw
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(default);
-    assert!(
-        parsed <= MAX_POOL_SESSIONS,
-        "RINE_POOL_MAX_SESSIONS={parsed} exceeds maximum {MAX_POOL_SESSIONS} \
-         (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
-    );
-    parsed
+    if parsed <= MAX_POOL_SESSIONS {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "RINE_POOL_MAX_SESSIONS={parsed} exceeds maximum {MAX_POOL_SESSIONS} \
+             (measurement knob: default {default}; values above the ceiling are rejected, not clamped)"
+        ))
+    }
 }
 
 impl SessionPool {
-    fn new(config: oracledb::Config) -> Self {
-        // Measurement knob for the wide-transaction tail (see the prefetch
-        // width knob): a sweep needs no rebuild. The default stays 16
-        // (small-XE friendly); a typo'd env falls back instead of wedging
-        // the pool at zero permits, while a value above 64 panics loudly
-        // (see MAX_POOL_SESSIONS) instead of flooding XE.
-        let max = parse_pool_max_sessions(
-            std::env::var("RINE_POOL_MAX_SESSIONS").ok().as_deref(),
-            POOL_MAX_SESSIONS,
-        );
+    fn new(config: oracledb::Config, max_sessions: usize) -> Self {
+        // The pool size arrives already validated (see
+        // [`OracleDb::connect_with_config`]): a sweep needs no rebuild,
+        // the default stays 16 (small-XE friendly), and a typo'd env falls
+        // back instead of wedging the pool at zero permits — while a value
+        // above 64 never reaches this constructor (see MAX_POOL_SESSIONS).
         Self {
             config,
             idle: Mutex::new(VecDeque::new()),
-            permits: Arc::new(tokio::sync::Semaphore::new(max)),
+            permits: Arc::new(tokio::sync::Semaphore::new(max_sessions)),
             ping_after: POOL_PING_AFTER_IDLE,
         }
     }
@@ -293,11 +292,7 @@ impl Clone for OracleDb {
 impl OracleDb {
     /// Connect with an Easy Connect string (`host/service`), a full connect
     /// descriptor, or a TNS alias (with `TNS_ADMIN` set or `set_config_dir`).
-    pub fn connect(
-        user: &str,
-        password: &str,
-        connect_string: &str,
-    ) -> std::result::Result<Self, oracledb::Error> {
+    pub fn connect(user: &str, password: &str, connect_string: &str) -> anyhow::Result<Self> {
         let config = oracledb::Config::default()
             .set_credentials(user, password)
             .set_connect_string(connect_string)?;
@@ -305,13 +300,19 @@ impl OracleDb {
     }
 
     /// Connect with a prebuilt [`oracledb::Config`] (wallets, timeouts, ...).
-    pub fn connect_with_config(
-        config: oracledb::Config,
-    ) -> std::result::Result<Self, oracledb::Error> {
+    pub fn connect_with_config(config: oracledb::Config) -> anyhow::Result<Self> {
+        // Measurement-knob validation first: an over-ceiling pool size
+        // refuses the startup before touching the network, so the failure
+        // names the operator error even when the DB itself is down.
+        let max = parse_pool_max_sessions(
+            std::env::var("RINE_POOL_MAX_SESSIONS").ok().as_deref(),
+            POOL_MAX_SESSIONS,
+        )
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
         // Fail fast on unreachable DB / bad credentials, exactly as a direct
         // connect would; the pool behind it stays empty until first use.
         let first = oracledb::connect(config.clone())?;
-        let pool = Arc::new(SessionPool::new(config));
+        let pool = Arc::new(SessionPool::new(config, max));
         // The first session counts against the pool from here on. Permits on
         // a fresh pool cannot be exhausted, so losing this race only means
         // the session is not pooled (it simply drops instead).
@@ -1209,29 +1210,32 @@ mod tests {
         // The measurement knob: a positive integer wins, anything else
         // keeps the default — a typo'd env must never wedge the pool at
         // zero permits.
-        assert_eq!(parse_pool_max_sessions(None, 16), 16);
-        assert_eq!(parse_pool_max_sessions(Some("32"), 16), 32);
-        assert_eq!(parse_pool_max_sessions(Some("1"), 16), 1);
-        assert_eq!(parse_pool_max_sessions(Some("64"), 16), 64);
-        assert_eq!(parse_pool_max_sessions(Some("0"), 16), 16);
-        assert_eq!(parse_pool_max_sessions(Some("lots"), 16), 16);
-        assert_eq!(parse_pool_max_sessions(Some(""), 16), 16);
+        assert_eq!(parse_pool_max_sessions(None, 16), Ok(16));
+        assert_eq!(parse_pool_max_sessions(Some("32"), 16), Ok(32));
+        assert_eq!(parse_pool_max_sessions(Some("1"), 16), Ok(1));
+        assert_eq!(parse_pool_max_sessions(Some("64"), 16), Ok(64));
+        assert_eq!(parse_pool_max_sessions(Some("0"), 16), Ok(16));
+        assert_eq!(parse_pool_max_sessions(Some("lots"), 16), Ok(16));
+        assert_eq!(parse_pool_max_sessions(Some(""), 16), Ok(16));
     }
 
     #[test]
-    #[should_panic(expected = "exceeds maximum")]
     fn pool_max_sessions_override_rejects_values_above_the_ceiling() {
         // Loud refusal, not a silent clamp: hundreds of sessions would
-        // flood small XE, so operator error must surface, never hide.
-        let _ = parse_pool_max_sessions(Some("65"), 16);
+        // flood small XE, so operator error must surface as an error the
+        // startup propagates — even before any DB round trip.
+        // (Before the fix this panicked via assert! after connecting.)
+        let err = parse_pool_max_sessions(Some("65"), 16).expect_err("65 must exceed the ceiling");
+        assert!(err.contains("exceeds maximum"), "unexpected: {err}");
     }
 
     #[test]
-    #[should_panic(expected = "exceeds maximum")]
     fn pool_max_sessions_override_rejects_huge_values() {
         // The unbounded-knob failure mode from the review: a typo with
         // several zeros must not widen the pool without bound.
-        let _ = parse_pool_max_sessions(Some("1000000"), 16);
+        let err = parse_pool_max_sessions(Some("1000000"), 16)
+            .expect_err("1000000 must exceed the ceiling");
+        assert!(err.contains("exceeds maximum"), "unexpected: {err}");
     }
 
     #[test]

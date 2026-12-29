@@ -7,8 +7,9 @@
 # Reads newline-separated repository-relative paths (one per line) from
 # stdin when no file arguments are given. Prints `RUN` or `SKIP` on the
 # first stdout line and a human `reason: ...` on the second; exit status
-# is always 0 so a broken invocation degrades to an explicit decision,
-# never to a silent CI error.
+# is 0 on a decision. A flag without its value is a malformed invocation,
+# not a decision: it prints `ERROR: ...` to stderr and exits 2 loudly
+# instead of looping forever on an unshifted argument.
 #
 # Contract with the caller (CI job): undeterminable input — a failed file
 # listing, an unreachable base — must never reach this script as an empty
@@ -25,6 +26,8 @@
 # - .github/workflows/ — this gating and the harness must be exercised
 # - scripts/perf-compare.sh, scripts/perf-gate*.sh,
 #   scripts/perf-compare-guard.sh, scripts/perf-sweep-xe.sh,
+#   scripts/perf-sweep-gate.sh, scripts/perf-sweep-xe-test.sh,
+#   scripts/env-knob-guard-test.sh,
 #   scripts/xe-reset*.py — harness changes must be exercised by the harness
 # Anything else (docs, conformance-only helpers, unrelated scripts) skips.
 # A `perf` label forces a run regardless of paths.
@@ -32,10 +35,19 @@ set -uo pipefail
 
 LABELS=""
 FILES=()
+# A flag without its value is a malformed invocation: loud error (exit 2),
+# never a silent empty or an infinite loop on an unshifted argument.
+require_value() {
+  if [[ $# -lt 2 ]]; then
+    echo "ERROR: $1 needs a value (got end of arguments)" >&2
+    exit 2
+  fi
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --labels)
-    LABELS="${2:-}"
+    require_value "$@"
+    LABELS="$2"
     shift 2
     ;;
   --)
@@ -86,6 +98,8 @@ for f in "${FILES[@]}"; do
     Cargo.toml | Cargo.lock | */Cargo.toml | */Cargo.lock | \
     .github/workflows/* | scripts/perf-compare.sh | scripts/perf-gate.sh | \
     scripts/perf-compare-guard.sh | scripts/perf-sweep-xe.sh | \
+    scripts/perf-sweep-gate.sh | scripts/perf-sweep-xe-test.sh | \
+    scripts/env-knob-guard-test.sh | \
     scripts/perf-gate-test.sh | scripts/xe-reset.py | scripts/xe-reset-guard-test.py)
     MATCHED="$f"
     break

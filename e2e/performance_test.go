@@ -178,22 +178,74 @@ func (f *perfFixture) txnWideOp(rpc context.Context, key string) error {
 	return nil
 }
 
-// Ten puts per transaction over 200 dedicated keys (8 workers):
-// the prefetch round covers the compare key plus all 10 branch puts.
+// Tail-sweep shape knobs (default: the historical 200-key, no-warmup run
+// the CI perf-compare series is built on — defaults keep every existing
+// comparison comparable; the sweep overrides them per run). Pure parsers
+// keep the malformed-value rejections unit-testable; the FromEnv wrappers
+// fail the test loudly on them.
+func parseTxnWideKeys(raw string) (int, error) {
+	if raw == "" {
+		return 200, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("ETCD_PERF_TXNWIDE_KEYS must be a positive integer, got %q", raw)
+	}
+	return n, nil
+}
+
+func parseTxnWideWarmup(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("ETCD_PERF_TXNWIDE_WARMUP must be a non-negative integer, got %q", raw)
+	}
+	return n, nil
+}
+
+func txnWideKeysFromEnv(t *testing.T) int {
+	t.Helper()
+	n, err := parseTxnWideKeys(os.Getenv("ETCD_PERF_TXNWIDE_KEYS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func txnWideWarmupFromEnv(t *testing.T) int {
+	t.Helper()
+	n, err := parseTxnWideWarmup(os.Getenv("ETCD_PERF_TXNWIDE_WARMUP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Wide multi-op transactions over dedicated keys (8 workers): the
+// prefetch round covers the compare key plus all 10 branch puts.
 func (f *perfFixture) txnWidePhase() {
 	f.t.Helper()
 	f.t.Run("TxnWide", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		const widekeys = 200
+		widekeys := txnWideKeysFromEnv(t)
+		warmup := txnWideWarmupFromEnv(t)
+		// Discarded warmup on throwaway keys: every sweep run restarts
+		// the server, so the pool and the XE first-touch costs are cold
+		// without this — p99 must reflect steady state, not startup.
+		for i := 0; i < warmup; i++ {
+			noError(t, f.txnWideOp(ctx, f.p+"wu/"+strconv.Itoa(i)))
+		}
 		keys := make([]string, widekeys)
 		for i := range keys {
 			keys[i] = f.p + "w/" + strconv.Itoa(i)
 		}
 		p50, p95, p99, rate, err := measure(ctx, 8, keys, f.txnWideOp, f.budgets)
 		noError(t, err)
-		t.Logf("%d wide txns (10 puts, 8 workers): %.1f ops/s, p50=%v p95=%v p99=%v",
-			widekeys, rate, p50, p95, p99)
+		t.Logf("%d wide txns (10 puts, 8 workers, %d warmup discarded): %.1f ops/s, p50=%v p95=%v p99=%v",
+			widekeys, warmup, rate, p50, p95, p99)
 		perfResult(t, "TxnWide", float64(widekeys), rate, p50, p95, p99)
 	})
 }
@@ -997,12 +1049,17 @@ var knownPerfPhases = []string{
 	"Watch", "WatchFanout", "LeaseExpiry",
 }
 
-// parsePerfPhases parses a comma-separated ETCD_PERF_PHASES value: empty
-// means all phases, otherwise only the named ones run. Unknown names are an
-// error (loud, never a silent empty run from a typo).
+// parsePerfPhases parses a comma-separated ETCD_PERF_PHASES value: unset
+// (exactly "") means all phases, otherwise only the named ones run. A
+// set-but-blank value and an empty entry inside the list are both errors
+// (loud, never a silent empty run from a typo or a stray comma): an empty
+// filter that silently ran nothing — or everything — would pass vacuously.
 func parsePerfPhases(raw string) (map[string]bool, error) {
-	if strings.TrimSpace(raw) == "" {
+	if raw == "" {
 		return nil, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("ETCD_PERF_PHASES is set but blank (%q): unset it to run all phases or name phases from: %s", raw, strings.Join(knownPerfPhases, ", "))
 	}
 	known := make(map[string]bool, len(knownPerfPhases))
 	for _, name := range knownPerfPhases {
@@ -1012,7 +1069,7 @@ func parsePerfPhases(raw string) (map[string]bool, error) {
 	for _, part := range strings.Split(raw, ",") {
 		name := strings.TrimSpace(part)
 		if name == "" {
-			continue
+			return nil, fmt.Errorf("empty ETCD_PERF_PHASES entry in %q: remove the stray comma (known: %s)", raw, strings.Join(knownPerfPhases, ", "))
 		}
 		if !known[name] {
 			return nil, fmt.Errorf("unknown ETCD_PERF_PHASES entry %q (known: %s)", name, strings.Join(knownPerfPhases, ", "))
@@ -1022,9 +1079,26 @@ func parsePerfPhases(raw string) (map[string]bool, error) {
 	return enabled, nil
 }
 
+// resolvePerfPhases maps the (present, raw) ETCD_PERF_PHASES lookup to the
+// enabled set, keeping the unset/explicit-empty distinction unit-testable
+// without a *testing.T: unset runs all phases (nil), while an explicitly
+// empty value is malformed — it would otherwise pass vacuously (or run
+// everything by accident) — so it fails loudly instead of succeeding
+// silently.
+func resolvePerfPhases(present bool, raw string) (map[string]bool, error) {
+	if !present {
+		return nil, nil
+	}
+	if raw == "" {
+		return nil, fmt.Errorf("ETCD_PERF_PHASES is explicitly empty: unset it to run all phases or name phases from: %s", strings.Join(knownPerfPhases, ", "))
+	}
+	return parsePerfPhases(raw)
+}
+
 func perfPhasesFromEnv(t *testing.T) map[string]bool {
 	t.Helper()
-	enabled, err := parsePerfPhases(os.Getenv("ETCD_PERF_PHASES"))
+	raw, ok := os.LookupEnv("ETCD_PERF_PHASES")
+	enabled, err := resolvePerfPhases(ok, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
