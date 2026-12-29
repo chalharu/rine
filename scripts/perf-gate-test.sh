@@ -264,22 +264,24 @@ sweep_decide RUN --labels "sweep" extra-positional
 # copy (wrong indent/job), trailing comment residue, and an appended
 # `&& false` — none of which may start the job. All probes run under
 # `timeout`: a stuck read must fail, never hang the job.
-EXPECTED_JOB_IF="    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'"
 job_condition_present() {
   # job_condition_present <file>: succeeds iff <file> carries the
   # combined condition on the perf-compare job's own `if:` line.
   local target="$1"
-  timeout 10 python3 - "$target" <<'EOF'
+  timeout 10 env PERF_GATE_TARGET="$target" python3 <<'EOF'
+import os
 import sys
-path = sys.argv[1]
+path = os.environ["PERF_GATE_TARGET"]
 expected = "    if: needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'"
 job = None
 with open(path) as f:
     for raw in f:
         line = raw.rstrip("\n")
-        # A job key sits at exactly 2-space indent (`  <name>:`).
-        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-            job = line.strip().rstrip(":")
+        # A job key sits at exactly 2-space indent (`  <name>:`);
+        # anything deeper (steps, keys) never updates the job.
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 2 and line.strip().endswith(":"):
+            job = line.strip()[:-1]
         # Only the perf-compare job's own 4-space `if:` counts; an
         # 8-space step-level copy lives under a different indent and
         # never matches, even with identical condition text.
@@ -370,11 +372,9 @@ make_tsv() {
   done
 }
 AGG_TSV="$(mktemp)"
-AGG_DRAIN="$(mktemp)"
-: >"$AGG_DRAIN"
 # Positive: a complete TSV aggregates (no `n/a`, exit 0).
 make_tsv "$AGG_TSV"
-if timeout 10 env RUNS=1 python3 "$AGGREGATOR" "$AGG_TSV" "$AGG_DRAIN" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
   if grep -q 'n/a' "$AGG_TSV.out"; then
     FAIL=$((FAIL + 1))
     echo "FAIL: complete phases must not render n/a"
@@ -388,7 +388,7 @@ else
 fi
 # Negative: one missing phase (MirrorSweep) fails loudly, naming it.
 make_tsv "$AGG_TSV" "MirrorSweep"
-if timeout 10 env RUNS=1 python3 "$AGGREGATOR" "$AGG_TSV" "$AGG_DRAIN" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
   FAIL=$((FAIL + 1))
   echo "FAIL: missing MirrorSweep must fail loudly, but aggregated successfully"
   cat "$AGG_TSV.out"
@@ -405,8 +405,8 @@ fi
 # aggregates, rendering `skipped` with the reason shown — the loud
 # failure above and this explicit skip are different paths, never the
 # same silent `n/a`.
-if timeout 10 env RUNS=1 PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter" \
-  python3 "$AGGREGATOR" "$AGG_TSV" "$AGG_DRAIN" >"$AGG_TSV.out" 2>&1; then
+if timeout 10 env RUNS=1 PERF_RESULTS_TSV="$AGG_TSV" PERF_ALLOW_MISSING="MirrorSweep" PERF_SKIP_REASON="sweep-only filter" \
+  python3 "$AGGREGATOR" >"$AGG_TSV.out" 2>&1; then
   if grep -q 'skipped phases (intentional: sweep-only filter): MirrorSweep' "$AGG_TSV.out" \
     && grep -q 'skipped' "$AGG_TSV.out"; then
     PASS=$((PASS + 1))
@@ -420,7 +420,7 @@ else
   echo "FAIL: allowlisted MirrorSweep must aggregate successfully"
   cat "$AGG_TSV.out"
 fi
-rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_DRAIN"
+rm -f "$AGG_TSV" "$AGG_TSV.out"
 
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

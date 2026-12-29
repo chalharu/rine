@@ -159,6 +159,8 @@ cat "$WORKDIR/drains.tsv"
 # Aggregate medians via the shared helper: missing phases fail loudly
 # (exit 1) instead of rendering `n/a` — see the helper's docstring for
 # the intentional-skip allowlist contract. A failed aggregation fails
-# the job, never benchmarks on stale data.
-RUNS="$RUNS" python3 "$(dirname "$0")/perf-compare-aggregate.py" "$WORKDIR/results.tsv" "$WORKDIR/drains.tsv"
+# the job, never benchmarks on stale data. Paths travel via env (the
+# helper never opens argv input).
+RUNS="$RUNS" PERF_RESULTS_TSV="$WORKDIR/results.tsv" \
+  python3 "$(dirname "$0")/perf-compare-aggregate.py"
 echo "=== perf-compare done: backend=$BACKEND ==="

@@ -2,9 +2,10 @@
 """Aggregate perf-compare PERFRESULT lines into median tables.
 
 Reads the results TSV written by scripts/perf-compare.sh (each line:
-`<variant>\\t<round>\\tPERFRESULT phase=... rate=... p50=... p95=... p99=...`)
-plus the drains TSV (second argv, may be empty), and prints the median
-ops/s and median p99 tables on stdout.
+`<variant>\\t<round>\\tPERFRESULT phase=... rate=... p50=... p95=... p99=...`;
+path via `PERF_RESULTS_TSV`) and prints the median ops/s and median p99
+tables on stdout. The drains TSV stays out of the medians entirely: the
+caller echoes it raw for audit, so this helper takes no drains input.
 
 Missing data fails loudly (exit 1, `ERROR:` on stderr) instead of
 rendering `n/a`: a phase that ran zero times in any compared variant
@@ -37,9 +38,13 @@ allow = {
     if name.strip()
 }
 skip_reason = os.environ.get("PERF_SKIP_REASON", "")
+# Input paths arrive via env (the repo's harness convention, like RUNS
+# above), never via argv: the callers pass fixed workdir paths, and env
+# keeps command-line input out of the file-open sink.
+results_tsv = os.environ["PERF_RESULTS_TSV"]
 
 vals = defaultdict(list)  # (variant, phase) -> list of dicts
-with open(sys.argv[1]) as f:
+with open(results_tsv) as f:
     for line in f:
         parts = line.split()
         if len(parts) < 3:
@@ -54,7 +59,7 @@ with open(sys.argv[1]) as f:
 def num(s):
     if s.endswith("ms"):
         return float(s[:-2])
-    if s.endswith("us") or s.endswith("µs"):
+    if s.endswith(("us", "µs")):
         return float(s[:-2]) / 1000
     if s.endswith("s"):
         return float(s[:-1]) * 1000
