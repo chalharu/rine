@@ -245,5 +245,29 @@ sweep_alone README.md rine-docs/guide.md
 # present: a stray positional must never become a silent skip.
 sweep_decide RUN --labels "sweep" extra-positional
 
+# Job-level condition pin (TASK-17.1): the perf-compare job must start on
+# `run == 'true' || sweep == 'true'` so a sweep-only PR still runs the
+# job (the sweep step keeps its own guard). The sweep_alone pair above
+# only pins the gate outputs — it cannot see the YAML — so a regression
+# to the old run-only condition would silently skip sweep-only PRs and
+# nothing above would fail. Pin the YAML text itself: the positive
+# asserts the combined condition is present, the negative replays the
+# old run-only line through the same matcher and requires no match.
+# Both run under `timeout`: a stuck grep must fail, never hang the job.
+CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
+JOB_COND="needs.perf-gate.outputs.run == 'true' || needs.perf-gate.outputs.sweep == 'true'"
+if timeout 10 grep -qF "$JOB_COND" "$CI_YML"; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: ci.yml perf-compare job must run on [$JOB_COND]"
+fi
+if printf '%s\n' "    if: needs.perf-gate.outputs.run == 'true'" | timeout 10 grep -qF "$JOB_COND"; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: old run-only job condition must not match the combined-condition pin"
+else
+  PASS=$((PASS + 1))
+fi
+
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

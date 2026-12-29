@@ -14,14 +14,20 @@ PASS=0
 FAIL=0
 
 # expect_refusal <needle> [ENV=val ...]: the server must exit nonzero
-# within the timeout with <needle> on combined output.
+# within the timeout with <needle> on combined output. A timeout (exit
+# 124) is an explicit FAIL: partial output may already contain the
+# needle when the hang starts, so 124 must be checked before the
+# needle, never classified as a pass.
 expect_refusal() {
   local needle="$1"
   shift
   local out status
-  out="$(timeout 60 env "$@" "$RINE_BIN" 2>&1)"
+  out="$(timeout "${KNOB_TIMEOUT:-60}" env "$@" "$RINE_BIN" 2>&1)"
   status=$?
-  if [[ $status -eq 0 ]]; then
+  if [[ $status -eq 124 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: [$*] timed out: refusal must fail fast, never hang (out: $out)"
+  elif [[ $status -eq 0 ]]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: [$*] should exit nonzero, exited 0 (out: $out)"
   elif [[ $out != *"$needle"* ]]; then
@@ -62,7 +68,10 @@ pool_out="$(timeout 30 env RINE_BACKEND=oracle RINE_ORACLE_CONNECT="127.0.0.1:1/
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
   RINE_LISTEN="$LOCALHOST0" RINE_POOL_MAX_SESSIONS=32 "$RINE_BIN" 2>&1)"
 pool_status=$?
-if [[ $pool_status -eq 0 ]]; then
+if [[ $pool_status -eq 124 ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: valid pool size probe timed out: connect failure must fail fast, never hang"
+elif [[ $pool_status -eq 0 ]]; then
   FAIL=$((FAIL + 1))
   echo "FAIL: unreachable DB should exit nonzero, exited 0"
 elif [[ $pool_out == *"RINE_POOL_MAX_SESSIONS"* ]]; then
@@ -97,6 +106,30 @@ else
   FAIL=$((FAIL + 1))
   echo "FAIL: valid knobs (8/32) should boot and serve /health; log:"
   cat "$TMPDIR_TEST/rine.log"
+fi
+
+# Timeout pin: a binary that prints the needle then hangs must NOT pass.
+# The pre-fix classifier checked the needle before the status, so 124
+# with partial output counted as a pass. This replays that shape through
+# the real expect_refusal path with a 1s timeout (KNOB_TIMEOUT): after
+# the fix the inner call records FAIL, which this pin converts to one
+# PASS; on a regression it records PASS and this pin records FAIL.
+# Bounded by the inner timeout throughout, never hanging the job.
+HANG_STUB="$TMPDIR_TEST/hang-bin"
+printf '#!/usr/bin/env bash\necho "RINE_PREFETCH_WIDTH"\nsleep 30\n' >"$HANG_STUB"
+chmod +x "$HANG_STUB"
+pin_fail_before=$FAIL
+pin_pass_before=$PASS
+KNOB_TIMEOUT=1 RINE_BIN="$HANG_STUB" expect_refusal "RINE_PREFETCH_WIDTH" \
+  RINE_BACKEND=sqlite RINE_SQLITE_PATH="$TMPDIR_TEST/pin.db" \
+  RINE_LISTEN="$LOCALHOST0" >/dev/null 2>&1
+if [[ $FAIL -eq $((pin_fail_before + 1)) && $PASS -eq $pin_pass_before ]]; then
+  FAIL=$pin_fail_before
+  PASS=$((pin_pass_before + 1))
+else
+  FAIL=$((pin_fail_before + 1))
+  PASS=$pin_pass_before
+  echo "FAIL: hanging binary must fail on timeout (124), never pass"
 fi
 
 echo "env-knob-guard tests: $PASS passed, $FAIL failed"
