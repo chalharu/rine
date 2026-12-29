@@ -156,51 +156,9 @@ echo "=== raw PERFRESULT lines ==="
 cat "$WORKDIR/results.tsv"
 cat "$WORKDIR/drains.tsv"
 
-RUNS="$RUNS" python3 - "$WORKDIR/results.tsv" "$WORKDIR/drains.tsv" <<'EOF'
-import os
-import statistics, sys
-from collections import defaultdict
-runs = os.environ.get("RUNS", "3")
-
-vals = defaultdict(list)  # (variant, phase) -> list of dicts
-with open(sys.argv[1]) as f:
-    for line in f:
-        parts = line.split()
-        variant, rnd = parts[0], parts[1]
-        kv = dict(p.split('=', 1) for p in parts[2:] if '=' in p)
-        vals[(variant, kv['phase'])].append(kv)
-
-def num(s):
-    if s.endswith('ms'): return float(s[:-2])
-    if s.endswith('us') or s.endswith('µs'): return float(s[:-2]) / 1000
-    if s.endswith('s'): return float(s[:-1]) * 1000
-    return float(s)
-
-phases = ['Put', 'Txn', 'TxnWide', 'Overwrite1', 'Overwrite8',
-          'OverwriteRW', 'GetRW', 'DeleteSeq',
-          'DeleteCAS', 'GrownOverwrite', 'GrownDelete', 'MirrorSweep',
-          'CAS', 'CASParallel', 'Get', 'Range',
-          'GetMixed', 'ListMixed', 'MixedChurn', 'Watch', 'WatchFanout']
-variants = sorted({v for v, _ in vals}, key=lambda v: {'base': 0, 'head': 1, 'ref': 2}[v])
-
-print(f'\n### median ops/s ({runs} runs each, release builds, same runner)')
-print('| phase | ' + ' | '.join(variants) + ' |')
-print('|' + '|'.join(['---'] * (len(variants) + 1)) + '|')
-for ph in phases:
-    row = [ph]
-    for v in variants:
-        rs = [float(k['rate']) for k in vals.get((v, ph), [])]
-        row.append(f'{statistics.median(rs):.1f}' if rs else 'n/a')
-    print('| ' + ' | '.join(row) + ' |')
-
-print(f'\n### median p99 latency ms ({runs} runs each)')
-print('| phase | ' + ' | '.join(variants) + ' |')
-print('|' + '|'.join(['---'] * (len(variants) + 1)) + '|')
-for ph in phases:
-    row = [ph]
-    for v in variants:
-        rs = [num(k['p99']) for k in vals.get((v, ph), [])]
-        row.append(f'{statistics.median(rs):.2f}' if rs else 'n/a')
-    print('| ' + ' | '.join(row) + ' |')
-EOF
+# Aggregate medians via the shared helper: missing phases fail loudly
+# (exit 1) instead of rendering `n/a` — see the helper's docstring for
+# the intentional-skip allowlist contract. A failed aggregation fails
+# the job, never benchmarks on stale data.
+RUNS="$RUNS" python3 "$(dirname "$0")/perf-compare-aggregate.py" "$WORKDIR/results.tsv" "$WORKDIR/drains.tsv"
 echo "=== perf-compare done: backend=$BACKEND ==="

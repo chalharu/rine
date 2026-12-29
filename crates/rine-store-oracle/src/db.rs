@@ -812,11 +812,20 @@ END;";
 
 #[async_trait]
 impl SqlExecutor for OracleDb {
-    /// No fast lane on Oracle: the shared one-unit override costs a
-    /// fetch plus a commit unit (four or more pooled-session round
-    /// trips), while the normal solo path serves the same write in two
-    /// (fetch plus one `COMMIT_PUT`/`COMMIT_DEL` round trip). The KV
-    /// layer keeps the existing route, so unary writes never regress.
+    /// No fast lane on Oracle (TASK-14: keep the 2-roundtrip solo path).
+    /// The shared one-unit override costs a fetch plus a commit unit
+    /// (four or more pooled-session round trips), while the normal solo
+    /// path serves the same write in two (KV prefetch list read plus one
+    /// `COMMIT_PUT`/`COMMIT_DEL` round trip, which revalidates the
+    /// predecessor inside the same PL/SQL). The fetch is 1 of 2 round
+    /// trips by construction, but its timing share is not separable in
+    /// XE perf-compare (end-to-end ops/s only, XE single-run noise up to
+    /// ±50%): a second unconditional PL/SQL path (`COMMIT_PUT_ONE`
+    /// shape) would duplicate the predecessor/lease/conflict semantics
+    /// and dual-manage the solo route for a gain XE cannot resolve, so
+    /// the KV layer keeps the existing route and unary writes never
+    /// regress. Reconsider only with a production-representative Oracle
+    /// measurement showing fetch dominance beyond the XE noise band.
     fn supports_fast_one(&self) -> bool {
         false
     }
