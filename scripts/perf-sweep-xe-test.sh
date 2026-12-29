@@ -12,6 +12,15 @@ set -uo pipefail
 SWEEP="$(dirname "$0")/perf-sweep-xe.sh"
 PASS=0
 FAIL=0
+# Shared needles (Sonar S1192: no duplicated string literals).
+RUNS_MSG="RUNS must be 1..64"
+KEYS_MSG="TXNWIDE_KEYS must be 1..100000"
+WARMUP_MSG="TXNWIDE_WARMUP must be 0..100000"
+SEED_MSG="SWEEP_SEED must be"
+PORT_MSG="RINE_PORT must be"
+LONG_MSG="over-long digits"
+SHAPE_MSG="want WIDTHxPOOL"
+WIDTH_MSG="width must be 1..64"
 
 # expect_fail <needle> [ENV=val ...] [-- args...]: the sweep must exit
 # nonzero within 10 s with <needle> on stderr without touching XE.
@@ -21,12 +30,14 @@ expect_fail() {
   shift
   local -a envs=() args=()
   while [[ $# -gt 0 ]]; do
-    if [[ $1 == "--" ]]; then
+    # Sonar S7679: name the positional parameter instead of using $1 raw.
+    local tok="$1"
+    if [[ $tok == "--" ]]; then
       shift
       args=("$@")
       break
     fi
-    envs+=("$1")
+    envs+=("$tok")
     shift
   done
   local out status
@@ -50,49 +61,49 @@ expect_fail() {
 # Zero widths/pools would silently measure the default under a wrong
 # label; over-ceiling ones would panic mid-run at the server's startup
 # refusal. Both must fail here instead.
-expect_fail "width must be 1..64" SWEEP_POINTS="0x16"
+expect_fail "$WIDTH_MSG" SWEEP_POINTS="0x16"
 expect_fail "pool must be 1..64" SWEEP_POINTS="4x0"
-expect_fail "width must be 1..64" SWEEP_POINTS="65x16"
+expect_fail "$WIDTH_MSG" SWEEP_POINTS="65x16"
 expect_fail "pool must be 1..64" SWEEP_POINTS="4x65"
 expect_fail "1..64" SWEEP_POINTS="999999x999999"
 # Over-long digits must fail before arithmetic: 2^64+4 wraps bash's
 # 64-bit arithmetic back to 4 and would otherwise sweep the default
 # under a giant label.
-expect_fail "over-long digits" SWEEP_POINTS="18446744073709551620x16"
-expect_fail "over-long digits" SWEEP_POINTS="4x18446744073709551620"
-expect_fail "over-long digits" SWEEP_POINTS="123x16"
+expect_fail "$LONG_MSG" SWEEP_POINTS="18446744073709551620x16"
+expect_fail "$LONG_MSG" SWEEP_POINTS="4x18446744073709551620"
+expect_fail "$LONG_MSG" SWEEP_POINTS="123x16"
 # Leading zeros normalize: "04x16" is "4x16", so repeating it is a
 # duplicate; "00" is zero, not a width.
 expect_fail "duplicate SWEEP_POINTS entry" SWEEP_POINTS="04x16 4x16"
-expect_fail "width must be 1..64" SWEEP_POINTS="00x16"
+expect_fail "$WIDTH_MSG" SWEEP_POINTS="00x16"
 # Malformed entries and duplicates are typos, not extra coverage.
-expect_fail "want WIDTHxPOOL" SWEEP_POINTS="abc"
-expect_fail "want WIDTHxPOOL" SWEEP_POINTS="4x"
-expect_fail "want WIDTHxPOOL" SWEEP_POINTS="x16"
-expect_fail "want WIDTHxPOOL" SWEEP_POINTS="4X16"
+expect_fail "$SHAPE_MSG" SWEEP_POINTS="abc"
+expect_fail "$SHAPE_MSG" SWEEP_POINTS="4x"
+expect_fail "$SHAPE_MSG" SWEEP_POINTS="x16"
+expect_fail "$SHAPE_MSG" SWEEP_POINTS="4X16"
 expect_fail "duplicate SWEEP_POINTS entry" SWEEP_POINTS="4x16 4x16"
 # Repeat and shape knobs are bounded integers, not open-ended ones.
-expect_fail "RUNS must be 1..64" RUNS="0"
-expect_fail "RUNS must be 1..64" RUNS="lots"
-expect_fail "RUNS must be 1..64" RUNS="65"
-expect_fail "RUNS must be 1..64" RUNS="1000000"
-expect_fail "TXNWIDE_KEYS must be 1..100000" TXNWIDE_KEYS="0"
-expect_fail "TXNWIDE_KEYS must be 1..100000" TXNWIDE_KEYS="lots"
-expect_fail "TXNWIDE_KEYS must be 1..100000" TXNWIDE_KEYS="500000"
-expect_fail "TXNWIDE_KEYS must be 1..100000" TXNWIDE_KEYS="10000000000"
-expect_fail "TXNWIDE_WARMUP must be 0..100000" TXNWIDE_WARMUP="-1"
-expect_fail "TXNWIDE_WARMUP must be 0..100000" TXNWIDE_WARMUP="100001"
-expect_fail "SWEEP_SEED must be" SWEEP_SEED="lots"
-expect_fail "SWEEP_SEED must be" SWEEP_SEED="123456"
-expect_fail "RINE_PORT must be" RINE_PORT="0"
-expect_fail "RINE_PORT must be" RINE_PORT="99999"
+expect_fail "$RUNS_MSG" RUNS="0"
+expect_fail "$RUNS_MSG" RUNS="lots"
+expect_fail "$RUNS_MSG" RUNS="65"
+expect_fail "$RUNS_MSG" RUNS="1000000"
+expect_fail "$KEYS_MSG" TXNWIDE_KEYS="0"
+expect_fail "$KEYS_MSG" TXNWIDE_KEYS="lots"
+expect_fail "$KEYS_MSG" TXNWIDE_KEYS="500000"
+expect_fail "$KEYS_MSG" TXNWIDE_KEYS="10000000000"
+expect_fail "$WARMUP_MSG" TXNWIDE_WARMUP="-1"
+expect_fail "$WARMUP_MSG" TXNWIDE_WARMUP="100001"
+expect_fail "$SEED_MSG" SWEEP_SEED="lots"
+expect_fail "$SEED_MSG" SWEEP_SEED="123456"
+expect_fail "$PORT_MSG" RINE_PORT="0"
+expect_fail "$PORT_MSG" RINE_PORT="99999"
 # Explicitly empty values are malformed, not defaults: an empty export
 # must not silently become 4 runs / 500 keys / a random seed.
-expect_fail "RUNS must be 1..64" RUNS=""
-expect_fail "TXNWIDE_KEYS must be 1..100000" TXNWIDE_KEYS=""
-expect_fail "TXNWIDE_WARMUP must be 0..100000" TXNWIDE_WARMUP=""
-expect_fail "SWEEP_SEED must be" SWEEP_SEED=""
-expect_fail "RINE_PORT must be" RINE_PORT=""
+expect_fail "$RUNS_MSG" RUNS=""
+expect_fail "$KEYS_MSG" TXNWIDE_KEYS=""
+expect_fail "$WARMUP_MSG" TXNWIDE_WARMUP=""
+expect_fail "$SEED_MSG" SWEEP_SEED=""
+expect_fail "$PORT_MSG" RINE_PORT=""
 expect_fail "SWEEP_POINTS is empty" SWEEP_POINTS=""
 # Extra arguments are typos, never ignored.
 expect_fail "unexpected argument" -- foo

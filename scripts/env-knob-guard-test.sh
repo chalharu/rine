@@ -35,12 +35,14 @@ expect_refusal() {
 
 TMPDIR_TEST="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_TEST"' EXIT
+# Shared address (Sonar S1192: no duplicated string literals).
+LOCALHOST0=127.0.0.1:0
 
 # Over-ceiling prefetch width refuses at startup on the sqlite backend
 # (no Oracle involved at all).
 expect_refusal "RINE_PREFETCH_WIDTH" \
   RINE_BACKEND=sqlite RINE_SQLITE_PATH="$TMPDIR_TEST/knob.db" \
-  RINE_LISTEN="127.0.0.1:0" RINE_PREFETCH_WIDTH=1000000
+  RINE_LISTEN="$LOCALHOST0" RINE_PREFETCH_WIDTH=1000000
 
 # Over-ceiling pool size refuses before connecting: the DB here is a
 # closed localhost port (refuses fast on every runner — TEST-NET-1 can
@@ -49,7 +51,7 @@ expect_refusal "RINE_PREFETCH_WIDTH" \
 expect_refusal "RINE_POOL_MAX_SESSIONS" \
   RINE_BACKEND=oracle RINE_ORACLE_CONNECT="127.0.0.1:1/XE" \
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
-  RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=1000000
+  RINE_LISTEN="$LOCALHOST0" RINE_POOL_MAX_SESSIONS=1000000
 
 # A valid non-default pool size passes validation and reaches the
 # network: with the same unreachable DB the failure must be a connect
@@ -58,7 +60,7 @@ expect_refusal "RINE_POOL_MAX_SESSIONS" \
 # sqlite never reads the pool knob.
 pool_out="$(timeout 30 env RINE_BACKEND=oracle RINE_ORACLE_CONNECT="127.0.0.1:1/XE" \
   RINE_ORACLE_USER=rine RINE_ORACLE_PASSWORD=x \
-  RINE_LISTEN="127.0.0.1:0" RINE_POOL_MAX_SESSIONS=32 "$RINE_BIN" 2>&1)"
+  RINE_LISTEN="$LOCALHOST0" RINE_POOL_MAX_SESSIONS=32 "$RINE_BIN" 2>&1)"
 pool_status=$?
 if [[ $pool_status -eq 0 ]]; then
   FAIL=$((FAIL + 1))
