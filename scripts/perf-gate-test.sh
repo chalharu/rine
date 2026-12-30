@@ -559,14 +559,47 @@ if command -v python3 >/dev/null 2>&1; then
   # a shorter deadline would trade the flake for false timeout
   # failures). (Pre-fix: 55s listener vs 2x60s probes.)
   PC_PROBE_TIMEOUT=60
-  PC_PROBES=2
+  # probe_count <file>: number of compare_probe invocations in <file>.
+  # The listener pin below reads this count from the test itself
+  # (never hand-copied): adding a compare_probe call without extending
+  # the fixture fails the pin instead of silently under-provisioning
+  # the listener. Pure: prints the count (grep -c prints 0 with status
+  # 1 when nothing matches; the caller treats <1 as a loud failure).
+  probe_count() {
+    local file="$1"
+    grep -c '^  compare_probe "' "$file"
+  }
   PC_LISTENER_SECS=180
-  if ((PC_LISTENER_SECS <= PC_PROBES * PC_PROBE_TIMEOUT)); then
+  PC_PROBES="$(probe_count "${BASH_SOURCE[0]:-$0}")" || true
+  if [[ ! $PC_PROBES =~ ^[0-9]+$ ]] || ((PC_PROBES < 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe count extraction broken (got [$PC_PROBES]): the listener pin cannot prove its budget" >&2
+    PC_PROBES=1
+  elif ((PC_LISTENER_SECS <= PC_PROBES * PC_PROBE_TIMEOUT)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: stub listener lifetime (${PC_LISTENER_SECS}s) must exceed the combined probe budget ($PC_PROBES x ${PC_PROBE_TIMEOUT}s)" >&2
   else
     PASS=$((PASS + 1))
   fi
+  # probe_count self-pins (no listener needed): the count must track
+  # the actual invocations, and zero must fail loudly, never read as a
+  # budget of 0 that every pin would pass vacuously.
+  PC_COUNT_FIX="$(mktemp)"
+  printf '  compare_probe "a" "b" "c"\n  compare_probe "d" "e" "f"\n  compare_probe "g" "h" "i"\n' >"$PC_COUNT_FIX"
+  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe_count should find 3 invocations in the fixture" >&2
+  fi
+  : >"$PC_COUNT_FIX"
+  if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe_count should fail loudly on zero invocations, never return 0 as a budget" >&2
+  else
+    PASS=$((PASS + 1))
+  fi
+  rm -f "$PC_COUNT_FIX"
   PC_STUBS="$(mktemp -d)"
   PY3_REAL="$(command -v python3)"
   PC_PORTFILE="$(mktemp)"

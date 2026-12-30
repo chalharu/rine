@@ -393,6 +393,31 @@ def main() -> int:
             code == 0 and 26.0 < delay < 29.5,
             f"(exit={code} delay={delay})",
         )
+        # An outer one-shot that expires while the run owns the timer
+        # must refire immediately on return, never vanish silently (the
+        # pre-fix shape disarmed it: the handler below never ran and the
+        # caller never learned its deadline had passed). The 1s outer
+        # expires inside the ~2s SlowHelper run (inner timeout 10s, so
+        # the inner alarm never fires first); the poll below bounds the
+        # wait for the refire, so a regression fails instead of hanging.
+        expired = []
+
+        def _outer_expired(signum, frame):
+            expired.append(True)
+
+        signal.signal(signal.SIGALRM, _outer_expired)
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        code, _, _ = run_main(SlowHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=10)
+        deadline = time.monotonic() + 5.0
+        while not expired and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        check(
+            "expired outer alarm refires",
+            code == 0 and expired == [True],
+            f"(exit={code} fired={expired})",
+        )
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)

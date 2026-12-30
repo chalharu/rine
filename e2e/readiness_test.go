@@ -1,9 +1,12 @@
 package e2e
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // Pure unit tests for the readiness retry driver: no server needed,
@@ -65,5 +68,45 @@ func TestRetryReadyZeroAttemptsFailsFast(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("zero attempts must not call op, got %d calls", calls)
+	}
+}
+
+// The readyRound body itself (TASK-24.4): a server that is not there
+// must fail loudly, never report success and never hang the job. No
+// server is needed — the client dials a closed port, so Put fails
+// fast; the parent context plus `go test -timeout` bound the case
+// from the outside even if the dial ever blocks.
+func TestReadyRoundNoServerFailsLoud(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:1"},
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("client construction should succeed, got %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	if err := readyRound(ctx, client, "/rine-e2e/readiness-probe"); err == nil {
+		t.Fatal("readyRound against a closed port should fail, never succeed")
+	}
+}
+
+// A parent that is already done must fail the round immediately: the
+// 10s round timeout must not turn a cancelled caller into a 10s wait.
+func TestReadyRoundCancelledParentFailsFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   []string{"127.0.0.1:1"},
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("client construction should succeed, got %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	cancel()
+	if err := readyRound(ctx, client, "/rine-e2e/readiness-probe"); err == nil {
+		t.Fatal("readyRound with a cancelled parent should fail, never succeed")
 	}
 }
