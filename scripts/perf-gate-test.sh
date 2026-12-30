@@ -565,15 +565,30 @@ if command -v python3 >/dev/null 2>&1; then
   # the fixture fails the pin instead of silently under-provisioning
   # the listener. Pure: prints the count (grep -c prints 0 with status
   # 1 when nothing matches; the caller treats <1 as a loud failure).
-  # The match is indent- and quote-independent, and covers the `if`
-  # / `if !` guard shapes: the pre-fix shape anchored two spaces plus
-  # a double quote (`^  compare_probe "`), so a probe added at any
-  # other indent, single-quoted, or `if`-guarded was silently uncounted
-  # and the listener budget passed vacuously.
+  # The match counts every call shape: line-start or mid-line (`;`,
+  # `&&`, `if`, loops), any indent, single or double quotes, and
+  # env-prefixed (`FOO=1 compare_probe ...`) — the name only needs a
+  # non-word char before it and whitespace plus a quote after it. The
+  # pre-fix shapes (two-space plus double-quote anchors) silently
+  # uncounted every other shape and the listener budget passed
+  # vacuously.
   probe_count() {
     local file="$1"
-    grep -cE "^[[:space:]]*(if[[:space:]]+)?!?[[:space:]]*compare_probe[[:space:]]+[\"']" "$file"
+    grep -cE "(^|[^A-Za-z0-9_\"'./-])compare_probe[[:space:]]+[\"']" "$file"
   }
+  # stray_probe_forms <file>: any compare_probe mention that is not a
+  # full-line comment, the function definition, the counter pattern or
+  # the shared name below, and is not a countable invocation is an
+  # uncounted shape (obfuscated call, stray text) and fails loudly
+  # here instead of silently under-provisioning the listener. Full-line
+  # comments may mention the name freely — that is the accepted
+  # boundary, pinned by the clean-file pin below. Pure: prints
+  # offending lines, nothing when clean.
+  stray_probe_forms() {
+    local file="$1"
+    grep -nE 'compare_probe' "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE 'compare_probe\(\) \{|grep -cE|PC_CALL="compare_probe"' | grep -vE "(^|[^A-Za-z0-9_\"'./-])compare_probe[[:space:]]+[\"']"
+  }
+  export -f stray_probe_forms
   PC_LISTENER_SECS=180
   PC_PROBES="$(probe_count "${BASH_SOURCE[0]:-$0}")" || true
   if [[ ! $PC_PROBES =~ ^[0-9]+$ ]] || ((PC_PROBES < 1)); then
@@ -589,8 +604,13 @@ if command -v python3 >/dev/null 2>&1; then
   # probe_count self-pins (no listener needed): the count must track
   # the actual invocations, and zero must fail loudly, never read as a
   # budget of 0 that every pin would pass vacuously.
+  # The fixtures build their calls through the shared name so this
+  # file's own fixture text never contains a countable shape (which the
+  # unanchored counter would otherwise count as extra probes).
+  PC_CALL="compare_probe"
   PC_COUNT_FIX="$(mktemp)"
-  printf '  compare_probe "a" "b" "c"\n  compare_probe "d" "e" "f"\n  compare_probe "g" "h" "i"\n' >"$PC_COUNT_FIX"
+  printf '  %s "a" "b" "c"\n  %s "d" "e" "f"\n  %s "g" "h" "i"\n' \
+    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
   if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
     PASS=$((PASS + 1))
   else
@@ -600,7 +620,8 @@ if command -v python3 >/dev/null 2>&1; then
   # Indent independence: the same 3 invocations at mixed indents must
   # still count 3 — the pre-fix two-space-anchored shape counted only
   # 1 here and the listener budget passed vacuously.
-  printf '  compare_probe "a" "b" "c"\n    compare_probe "d" "e" "f"\n\tcompare_probe "g" "h" "i"\n' >"$PC_COUNT_FIX"
+  printf '  %s "a" "b" "c"\n    %s "d" "e" "f"\n\t%s "g" "h" "i"\n' \
+    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
   if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
     PASS=$((PASS + 1))
   else
@@ -610,12 +631,63 @@ if command -v python3 >/dev/null 2>&1; then
   # Quote and guard-shape independence: single-quoted args and
   # `if`/`if !` prefixes are the same probe call in a different shape —
   # the pre-fix double-quote-anchored shape counted 0 of these 3.
-  printf '  compare_probe '"'"'a'"'"' '"'"'b'"'"' '"'"'c'"'"'\n  if compare_probe "d" "e" "f"; then :; fi\n\tif ! compare_probe "g" "h" "i"; then :; fi\n' >"$PC_COUNT_FIX"
+  printf "  %s 'a' 'b' 'c'\n  if %s \"d\" \"e\" \"f\"; then :; fi\n\tif ! %s \"g\" \"h\" \"i\"; then :; fi\n" \
+    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
   if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
     echo "FAIL: probe_count must count single-quoted and if-guarded invocations (mixed-format fixture)" >&2
+  fi
+  # Mid-line and env-prefixed calls are real invocations too: `;`- and
+  # `while`-chained calls and `FOO=1` prefixes must count — the
+  # line-start-anchored shape counted 0 of these 3.
+  printf ':; %s "a" "b" "c"\nFOO=1 BAR=2 %s "d" "e" "f"\nwhile :; do %s "g" "h" "i"; break; done\n' \
+    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
+  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe_count must count mid-line and env-prefixed invocations" >&2
+  fi
+  # Uncountable-shape reject: an obfuscated call no textual counter can
+  # attribute (here `eval` with an escaped nested call) must fail
+  # loudly instead of passing as a smaller probe budget. The child runs
+  # the REAL stray scan and must exit exactly 1 naming the shape;
+  # pre-fix (no stray scan) it exits 0 and the expectation goes red.
+  PC_STRAY_FIX="$(mktemp)"
+  printf 'eval "%s \\"a\\" \\"b\\" \\"c\\""\n' "$PC_CALL" >"$PC_STRAY_FIX"
+  PC_STRAY_SCRIPT="$(mktemp)"
+  cat >"$PC_STRAY_SCRIPT" <<'EOF'
+hits="$(stray_probe_forms "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: uncounted probe shape: [$hits]" >&2
+exit 1
+EOF
+  PC_STRAY_OUT="$(timeout 10 bash "$PC_STRAY_SCRIPT" "$PC_STRAY_FIX" 2>&1)"
+  PC_STRAY_ST=$?
+  if ((PC_STRAY_ST == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: stray-shape detection timed out: the scan must fail fast, never hang" >&2
+  elif ((PC_STRAY_ST != 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: stray-shape detection must fail with exactly status 1, got $PC_STRAY_ST (out: $PC_STRAY_OUT)" >&2
+  elif [[ $PC_STRAY_OUT != *'eval'* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: stray-shape detection should name the shape, got [$PC_STRAY_OUT] (status $PC_STRAY_ST)" >&2
+  else
+    PASS=$((PASS + 1))
+  fi
+  rm -f "$PC_STRAY_FIX" "$PC_STRAY_SCRIPT"
+  # Clean-file stray pin (accepted boundary): the real file's only
+  # mentions are comments, the definition, the counter, the shared
+  # name, and countable invocations — nothing uncounted may hide here.
+  PC_STRAY_SELF="$(stray_probe_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
+  if [[ -z $PC_STRAY_SELF ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: uncounted probe shape in this file: [$PC_STRAY_SELF]" >&2
   fi
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then

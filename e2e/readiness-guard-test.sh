@@ -567,6 +567,96 @@ BAREFLOW_CI="$(mktemp "$STUBS/ci-bareflow.XXXXXX")"
 cp "$CI_YML" "$BAREFLOW_CI"
 printf '\n  env: {NOT_A_KNOB: "1"}\n' >>"$BAREFLOW_CI"
 neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
+# Unscannable-carrier reject (TASK-25 follow-up): the knob scan is a
+# textual scan, so a knob assembled at runtime (variable expansion or
+# concatenation, e.g. `export ${K}_ATTEMPTS=100`) or smuggled through
+# a YAML alias (`<<: *common`, `env: *preset`) carries no knob literal
+# and can never match. These carriers are enumerable, so the forms
+# themselves are rejected loudly instead of sailing through silently.
+# Anchors as such stay allowed: ci.yml legitimately uses `&checkout`
+# / `*checkout` as sequence items — only the alias-smuggling shapes
+# (merge keys, aliases as mapping values) and the shell carriers
+# (`eval`, `${!` indirection) are rejected. Pure: prints offending
+# `line:content` hits, nothing when clean.
+ci_unscannable_forms() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local ci="$1"
+  grep -nE '<<:|:[[:space:]]*\*[A-Za-z]|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|\$\{!' "$ci"
+}
+export -f ci_unscannable_forms
+carrier_hits="$(ci_unscannable_forms "$CI_YML" 2>&1)" || true
+if [[ -z $carrier_hits ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: ci.yml uses unscannable override carriers (merge key, alias value, eval, indirection): [$carrier_hits]"
+fi
+# Negative fixtures (strict status 1, timeout-pinned): each carrier
+# shape must fail loudly with its own text named. Pre-fix (no carrier
+# scan) every child exits 0 and the status-1 expectation goes red.
+neg_carrier_fixture() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local desc="$1" needle="$2" fci="$3"
+  local out st script
+  script="$(mktemp "$STUBS/negcarrier.XXXXXX")"
+  cat >"$script" <<'EOF'
+hits="$(ci_unscannable_forms "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: ci.yml uses unscannable override carriers: [$hits]" >&2
+exit 1
+EOF
+  out="$(timeout 30 bash "$script" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the scan must fail fast, never hang"
+  elif ((st != 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc must fail with exactly status 1, got $st (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc output should contain [$needle], got [$out] (status $st)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+MERGE_CI="$(mktemp "$STUBS/ci-merge.XXXXXX")"
+cp "$CI_YML" "$MERGE_CI"
+printf '          <<: *common_env\n' >>"$MERGE_CI"
+neg_carrier_fixture "merge-key carrier is rejected" "<<:" "$MERGE_CI"
+ALIAS_CI="$(mktemp "$STUBS/ci-alias.XXXXXX")"
+cp "$CI_YML" "$ALIAS_CI"
+printf '          env: *preset_env\n' >>"$ALIAS_CI"
+neg_carrier_fixture "alias-value carrier is rejected" "*preset_env" "$ALIAS_CI"
+EVAL_CI="$(mktemp "$STUBS/ci-eval.XXXXXX")"
+cp "$CI_YML" "$EVAL_CI"
+printf "          run: eval \"export \${K}_ATTEMPTS=100\"\n" >>"$EVAL_CI"
+neg_carrier_fixture "eval carrier is rejected" "eval" "$EVAL_CI"
+INDIRECT_CI="$(mktemp "$STUBS/ci-indirect.XXXXXX")"
+cp "$CI_YML" "$INDIRECT_CI"
+printf "          run: export \${!PREFIX_*}\n" >>"$INDIRECT_CI"
+neg_carrier_fixture "indirect-expansion carrier is rejected" "\${!" "$INDIRECT_CI"
+# Accepted residual, pinned at its boundary: a fully variable-built
+# line with no knob literal AND none of the carrier syntaxes above
+# (e.g. `echo "$A" >> $GITHUB_ENV` assembled across lines) has no
+# single-line marker for any textual scan. ci.yml is one short file
+# and every change is PR-reviewed, so such a construction would be
+# positive evidence in the diff itself; the scan contract covers every
+# form that carries a knob literal plus the carrier syntaxes above.
+# This probe pins the boundary: the residual shape stays clean (exit
+# 0) — extending the scan later must consciously update this probe.
+RESIDUAL_CI="$(mktemp "$STUBS/ci-residual.XXXXXX")"
+cp "$CI_YML" "$RESIDUAL_CI"
+printf "          run: echo \"\$A\" >> \$GITHUB_ENV\n" >>"$RESIDUAL_CI"
+residual_out="$(timeout 30 bash -c 'hits="$(ci_knob_overrides "$1" && ci_flow_env_forms "$1" && ci_unscannable_forms "$1")" || true; [[ -z $hits ]]' bash "$RESIDUAL_CI" 2>&1)"
+residual_st=$?
+if ((residual_st != 0)); then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: documented residual shape should stay outside the scan contract (exit 0), got $residual_st (out: $residual_out)"
+else
+  PASS=$((PASS + 1))
+fi
 
 # --- Go waitReady budget pin (TASK-24.2): the Go suites warm the
 # database through waitReady/retryReady/readyRound in e2e/readiness.go
