@@ -109,9 +109,7 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
                 # timer: refire it immediately instead of dropping it
                 # silently (the pre-fix shape disarmed it with 0.0 and
                 # the caller never learned its deadline had passed).
-                signal.setitimer(
-                    signal.ITIMER_REAL, _OUTER_EXPIRED_REARM_SECS, 0.0
-                )
+                signal.setitimer(signal.ITIMER_REAL, _OUTER_EXPIRED_REARM_SECS, 0.0)
             else:
                 signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
         sys.stdin = old_stdin
