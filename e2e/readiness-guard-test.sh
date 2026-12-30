@@ -130,7 +130,7 @@ if [[ $status -eq 124 ]]; then
 elif [[ $status -ne 0 ]]; then
   FAIL=$((FAIL + 1))
   echo "FAIL: cold start should succeed after retry, got $status (out: $out)"
-elif [[ $out != *"attempt 1/12 failed"* || $out != *"ok: readiness DB warmup"* ]]; then
+elif [[ $out != *"attempt 1/8 failed"* || $out != *"ok: readiness DB warmup"* ]]; then
   FAIL=$((FAIL + 1))
   echo "FAIL: cold start should show a failed attempt then success, got [$out]"
 else
@@ -178,8 +178,150 @@ probe "bad interval fails fast" 1 "READINESS_INTERVAL must be" \
   STUB_STATE="$STUB_STATE" STUB_MODE=ok READINESS_INTERVAL=61
 probe "under-floor call timeout fails fast" 1 "READINESS_TIMEOUT must be" \
   STUB_STATE="$STUB_STATE" STUB_MODE=ok READINESS_TIMEOUT=1
+# Set-but-empty is malformed, never the default: an explicit empty must
+# not silently become 8 attempts / 3s sleeps / a 15s deadline.
+probe "empty attempts fails fast" 1 "READINESS_ATTEMPTS must be" \
+  STUB_STATE="$STUB_STATE" STUB_MODE=ok READINESS_ATTEMPTS=""
+probe "empty interval fails fast" 1 "READINESS_INTERVAL must be" \
+  STUB_STATE="$STUB_STATE" STUB_MODE=ok READINESS_INTERVAL=""
+probe "empty call timeout fails fast" 1 "READINESS_TIMEOUT must be" \
+  STUB_STATE="$STUB_STATE" STUB_MODE=ok READINESS_TIMEOUT=""
 probe "missing etcdctl binary fails fast" 1 "not executable" \
   ETCDCTL=/nonexistent/etcdctl
+
+# --- Warmup budget pins: worst case must fit the job timeout ---
+# Worst case = every call burns its full `timeout` and every sleep is
+# taken (a hanging server, not a fast refusal). The 50% rule leaves
+# room for setup (build, XE wait, downloads) and for the loud failure
+# itself to be observed before the job timeout kills the run. Every
+# input is read from the scripts and ci.yml themselves, never
+# hand-copied, so the pins track future edits. Pre-fix defaults
+# (12x(90+5)+30 = 1170s vs 1200s; k8s 12x(240+5) = 2940s vs 1800s)
+# fail the 50% rule; post-fix budgets (399s, 625s) pass it.
+# budget_ok <worst_secs> <job_secs>: worst must be at most half the job.
+budget_ok() { (( $1 * 2 <= $2 )); }
+export -f budget_ok
+K8S_SH="$(dirname "$0")/../scripts/k8s-apiserver-e2e.sh"
+CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
+# num_or_fail <label> <value>: a broken extraction fails the suite
+# loudly instead of computing on garbage.
+num_or_fail() {
+  if [[ $2 =~ ^[0-9]+$ ]]; then
+    printf '%s' "$2"
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: budget extraction broken for $1 (got [$2])" >&2
+    printf '0'
+  fi
+  return 0
+}
+# job_minutes <job-key>: timeout-minutes straight from ci.yml.
+job_minutes() {
+  timeout 30 python3 - "$CI_YML" "$1" <<'EOF'
+import sys
+
+
+def main():
+    path, want = sys.argv[1], sys.argv[2]
+    job, in_jobs = None, False
+    with open(path) as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            indent = len(line) - len(line.lstrip(" "))
+            s = line.strip()
+            if indent == 0 and s == "jobs:":
+                in_jobs = True
+                continue
+            if not in_jobs:
+                continue
+            if indent == 2 and s.endswith(":"):
+                job = s[:-1]
+            if job == want and s.startswith("timeout-minutes:"):
+                print(s.split(":")[1].strip())
+                return
+    print("MISSING")
+
+
+main()
+EOF
+}
+# default_of <NAME> <file>: the -form default for a VAR, e.g.
+# default_of READINESS_ATTEMPTS e2e/readiness.sh -> 8. The caller's
+# name expands (double quotes); the file's own $VARS never appear in
+# our patterns, so no single-quoted expansions exist to misread.
+default_of() {
+  grep -o "$1-[0-9]*" "$2" | grep -o '[0-9]*$'
+}
+# round_calls <file> <TNAME>: `timeout "$T" calls per warm_round.
+round_calls() {
+  sed -n '/^warm_round/,/^}/p' "$1" | grep -cF "timeout \"\$$2\""
+}
+R_ATTEMPTS="$(num_or_fail "READINESS_ATTEMPTS default" "$(default_of READINESS_ATTEMPTS "$READINESS")")"
+R_INTERVAL="$(num_or_fail "READINESS_INTERVAL default" "$(default_of READINESS_INTERVAL "$READINESS")")"
+R_TIMEOUT="$(num_or_fail "READINESS_TIMEOUT default" "$(default_of READINESS_TIMEOUT "$READINESS")")"
+R_ROUND_CALLS="$(num_or_fail "readiness calls/round" "$(round_calls "$READINESS" CALL_TIMEOUT)")"
+R_ONCE_CALLS="$(num_or_fail "readiness member-list calls" "$(grep -c 'member list 2>&1' "$READINESS")")"
+R_WORST=$((R_ATTEMPTS * (R_ROUND_CALLS * R_TIMEOUT + R_INTERVAL) + R_ONCE_CALLS * R_TIMEOUT))
+K_ATTEMPTS="$(num_or_fail "WARMUP_ATTEMPTS default" "$(default_of WARMUP_ATTEMPTS "$K8S_SH")")"
+K_INTERVAL="$(num_or_fail "WARMUP_INTERVAL default" "$(default_of WARMUP_INTERVAL "$K8S_SH")")"
+K_TIMEOUT="$(num_or_fail "WARMUP_CALL_TIMEOUT default" "$(default_of WARMUP_CALL_TIMEOUT "$K8S_SH")")"
+K_ROUND_CALLS="$(num_or_fail "k8s calls/round" "$(round_calls "$K8S_SH" WARMUP_CALL_TIMEOUT)")"
+K_WORST=$((K_ATTEMPTS * (K_ROUND_CALLS * K_TIMEOUT + K_INTERVAL)))
+E2E_ORACLE_SECS=$(( $(num_or_fail "etcdctl-e2e timeout" "$(job_minutes etcdctl-e2e)") * 60 ))
+E2E_SQLITE_SECS=$(( $(num_or_fail "sqlite-e2e timeout" "$(job_minutes sqlite-e2e)") * 60 ))
+K8S_SQLITE_SECS=$(( $(num_or_fail "k8s-apiserver-sqlite timeout" "$(job_minutes k8s-apiserver-sqlite)") * 60 ))
+K8S_ORACLE_SECS=$(( $(num_or_fail "k8s-apiserver-oracle timeout" "$(job_minutes k8s-apiserver-oracle)") * 60 ))
+echo "budget: readiness worst ${R_WORST}s vs e2e jobs ${E2E_ORACLE_SECS}s/${E2E_SQLITE_SECS}s; k8s worst ${K_WORST}s vs k8s jobs ${K8S_SQLITE_SECS}s/${K8S_ORACLE_SECS}s"
+# budget_pin <desc> <worst> <job>: the pin itself (positive direction).
+budget_pin() {
+  if budget_ok "$2" "$3"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $1 worst case ${2}s exceeds half the job budget ${3}s"
+  fi
+  return 0
+}
+budget_pin "readiness.sh vs etcdctl-e2e (Oracle)" "$R_WORST" "$E2E_ORACLE_SECS"
+budget_pin "readiness.sh vs sqlite-e2e" "$R_WORST" "$E2E_SQLITE_SECS"
+budget_pin "k8s warmup vs k8s-apiserver-sqlite" "$K_WORST" "$K8S_SQLITE_SECS"
+budget_pin "k8s warmup vs k8s-apiserver-oracle" "$K_WORST" "$K8S_ORACLE_SECS"
+# Negative (timeout-pinned; pure arithmetic, bounded by construction):
+# an over-budget config must fail the check.
+if timeout 60 bash -c 'budget_ok 99999 1200'; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: over-budget config (99999s vs 1200s job) must fail the budget check"
+else
+  PASS=$((PASS + 1))
+fi
+
+# --- k8s warmup knob validation: fails fast before downloads ---
+# The validation block sits at the top of the script (before any
+# download or server), so these probes need no network and prove the
+# typo path burns seconds, never setup minutes.
+k8s_knob_fail() {
+  local desc="$1" needle="$2"
+  shift 2
+  local out status
+  out="$(timeout 30 env "$@" bash "$K8S_SH" 2>&1)"
+  status=$?
+  if [[ $status -eq 0 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc should exit nonzero, exited 0 (out: $out)"
+  elif [[ $status -eq 124 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: knob validation must fail fast, never hang"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc output should contain [$needle], got [$out] (status $status)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+k8s_knob_fail "bad WARMUP_ATTEMPTS fails fast" "WARMUP_ATTEMPTS must be" WARMUP_ATTEMPTS=bogus
+k8s_knob_fail "empty WARMUP_ATTEMPTS fails fast" "WARMUP_ATTEMPTS must be" WARMUP_ATTEMPTS=""
+k8s_knob_fail "bad WARMUP_CALL_TIMEOUT fails fast" "WARMUP_CALL_TIMEOUT must be" WARMUP_CALL_TIMEOUT=1
 
 echo "readiness-guard tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

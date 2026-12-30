@@ -14,19 +14,25 @@
 #   ENDPOINT=127.0.0.1:2379 ETCDCTL=/path/to/etcdctl bash e2e/readiness.sh
 #
 # TLS honors the same env as e2e/etcdctl.sh: TLS_CA plus optional
-# TLS_CERT/TLS_KEY. Knobs (all fail fast when malformed, never hang):
-#   READINESS_ATTEMPTS (default 12, 1..60): put/get/del rounds to try
-#   READINESS_INTERVAL (default 5, 0..60): seconds between rounds
-#   READINESS_TIMEOUT  (default 30, 5..120): per-etcdctl-call seconds
+# TLS_CERT/TLS_KEY. Knobs (all fail fast when malformed — including
+# set-but-empty, which is malformed rather than the default — never hang):
+#   READINESS_ATTEMPTS (default 8, 1..60): put/get/del rounds to try
+#   READINESS_INTERVAL (default 3, 0..60): seconds between rounds
+#   READINESS_TIMEOUT  (default 15, 5..120): per-etcdctl-call seconds
+#
+# Worst-case budget: ATTEMPTS x (3 calls x CALL_TIMEOUT + INTERVAL)
+# plus one CALL_TIMEOUT for the member list — 8 x (45 + 3) + 15 = 399s,
+# under half of the 20-minute e2e job timeout (the budget pin in
+# e2e/readiness-guard-test.sh enforces this mechanically).
 set -euo pipefail
 
 EP="${ENDPOINT:-127.0.0.1:2379}"
 CTL="${ETCDCTL:?set ETCDCTL to the etcdctl binary}"
 export ETCDCTL_API=3
 
-ATTEMPTS="${READINESS_ATTEMPTS:-12}"
-INTERVAL="${READINESS_INTERVAL:-5}"
-CALL_TIMEOUT="${READINESS_TIMEOUT:-30}"
+ATTEMPTS="${READINESS_ATTEMPTS-8}"
+INTERVAL="${READINESS_INTERVAL-3}"
+CALL_TIMEOUT="${READINESS_TIMEOUT-15}"
 
 if [[ ! $ATTEMPTS =~ ^[0-9]+$ ]] || ((10#$ATTEMPTS < 1 || 10#$ATTEMPTS > 60)); then
   echo "ERROR: READINESS_ATTEMPTS must be 1..60, got $ATTEMPTS" >&2
