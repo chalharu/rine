@@ -199,25 +199,33 @@ probe "missing etcdctl binary fails fast" 1 "not executable" \
 # (12x(90+5)+30 = 1170s vs 1200s; k8s 12x(240+5) = 2940s vs 1800s)
 # fail the 50% rule; post-fix budgets (399s, 625s) pass it.
 # budget_ok <worst_secs> <job_secs>: worst must be at most half the job.
-budget_ok() { (( $1 * 2 <= $2 )); }
+budget_ok() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local worst="$1" job="$2"
+  ((worst * 2 <= job))
+}
 export -f budget_ok
 K8S_SH="$(dirname "$0")/../scripts/k8s-apiserver-e2e.sh"
 CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
 # num_or_fail <label> <value>: a broken extraction fails the suite
 # loudly instead of computing on garbage.
 num_or_fail() {
-  if [[ $2 =~ ^[0-9]+$ ]]; then
-    printf '%s' "$2"
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local label="$1" value="$2"
+  if [[ $value =~ ^[0-9]+$ ]]; then
+    printf '%s' "$value"
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: budget extraction broken for $1 (got [$2])" >&2
+    echo "FAIL: budget extraction broken for $label (got [$value])" >&2
     printf '0'
   fi
   return 0
 }
 # job_minutes <job-key>: timeout-minutes straight from ci.yml.
 job_minutes() {
-  timeout 30 python3 - "$CI_YML" "$1" <<'EOF'
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local want="$1"
+  timeout 30 python3 - "$CI_YML" "$want" <<'EOF'
 import sys
 
 
@@ -250,11 +258,15 @@ EOF
 # name expands (double quotes); the file's own $VARS never appear in
 # our patterns, so no single-quoted expansions exist to misread.
 default_of() {
-  grep -o "$1-[0-9]*" "$2" | grep -o '[0-9]*$'
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local name="$1" file="$2"
+  grep -o "$name-[0-9]*" "$file" | grep -o '[0-9]*$'
 }
 # round_calls <file> <TNAME>: `timeout "$T" calls per warm_round.
 round_calls() {
-  sed -n '/^warm_round/,/^}/p' "$1" | grep -cF "timeout \"\$$2\""
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local file="$1" tname="$2"
+  sed -n '/^warm_round/,/^}/p' "$file" | grep -cF "timeout \"\$$tname\""
 }
 R_ATTEMPTS="$(num_or_fail "READINESS_ATTEMPTS default" "$(default_of READINESS_ATTEMPTS "$READINESS")")"
 R_INTERVAL="$(num_or_fail "READINESS_INTERVAL default" "$(default_of READINESS_INTERVAL "$READINESS")")"
@@ -274,11 +286,13 @@ K8S_ORACLE_SECS=$(( $(num_or_fail "k8s-apiserver-oracle timeout" "$(job_minutes 
 echo "budget: readiness worst ${R_WORST}s vs e2e jobs ${E2E_ORACLE_SECS}s/${E2E_SQLITE_SECS}s; k8s worst ${K_WORST}s vs k8s jobs ${K8S_SQLITE_SECS}s/${K8S_ORACLE_SECS}s"
 # budget_pin <desc> <worst> <job>: the pin itself (positive direction).
 budget_pin() {
-  if budget_ok "$2" "$3"; then
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local desc="$1" worst="$2" job="$3"
+  if budget_ok "$worst" "$job"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: $1 worst case ${2}s exceeds half the job budget ${3}s"
+    echo "FAIL: $desc worst case ${worst}s exceeds half the job budget ${job}s"
   fi
   return 0
 }

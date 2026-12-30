@@ -87,10 +87,10 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
             signal.alarm(0)
             delay, interval = old_timer
             restore = max(0.0, delay - (time.monotonic() - started))
-            if restore == 0.0 and interval == 0.0:
-                signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
-            else:
+            if restore > 0.0 or interval > 0.0:
                 signal.setitimer(signal.ITIMER_REAL, restore or interval, interval)
+            else:
+                signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
             signal.signal(signal.SIGALRM, old_handler)
         sys.stdin = old_stdin
         os.environ.clear()
