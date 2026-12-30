@@ -207,25 +207,34 @@ budget_ok() {
 export -f budget_ok
 K8S_SH="$(dirname "$0")/../scripts/k8s-apiserver-e2e.sh"
 CI_YML="$(dirname "$0")/../.github/workflows/ci.yml"
-# num_or_fail <label> <value>: a broken extraction fails the suite
-# loudly instead of computing on garbage.
-num_or_fail() {
+# default_of <NAME> <file>: the -form default for a VAR, e.g.
+# default_of READINESS_ATTEMPTS e2e/readiness.sh -> 8. Pure: prints the
+# digits on stdout (nothing on failure); the exit status tells the
+# caller. The caller's name expands (double quotes); the file's own
+# $VARS never appear in our patterns.
+default_of() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
-  local label="$1" value="$2"
-  if [[ $value =~ ^[0-9]+$ ]]; then
-    printf '%s' "$value"
-  else
-    FAIL=$((FAIL + 1))
-    echo "FAIL: budget extraction broken for $label (got [$value])" >&2
-    printf '0'
-  fi
-  return 0
+  local name="$1" file="$2"
+  grep -o "$name-[0-9]*" "$file" | grep -o '[0-9]*$'
 }
-# job_minutes <job-key>: timeout-minutes straight from ci.yml.
+export -f default_of
+# round_calls <file> <TNAME>: `timeout "$T" calls per warm_round.
+# Pure: stdout + status like default_of (grep -c prints 0 with status
+# 1 when nothing matches, which correctly fails the caller: a warmup
+# with zero timed calls means the budget model is broken).
+round_calls() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local file="$1" tname="$2"
+  sed -n '/^warm_round/,/^}/p' "$file" | grep -cF "timeout \"\$$tname\""
+}
+export -f round_calls
+# job_minutes <ci_yml> <job-key>: timeout-minutes straight from ci.yml.
+# Pure: prints minutes on stdout; prints MISSING to stderr and returns
+# 1 when the job or the key is absent.
 job_minutes() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
-  local want="$1"
-  timeout 30 python3 - "$CI_YML" "$want" <<'EOF'
+  local ci="$1" want="$2"
+  timeout 30 python3 - "$ci" "$want" <<'EOF'
 import sys
 
 
@@ -247,42 +256,66 @@ def main():
             if job == want and s.startswith("timeout-minutes:"):
                 print(s.split(":")[1].strip())
                 return
-    print("MISSING")
+    print("MISSING", file=sys.stderr)
+    sys.exit(1)
 
 
 main()
 EOF
 }
-# default_of <NAME> <file>: the -form default for a VAR, e.g.
-# default_of READINESS_ATTEMPTS e2e/readiness.sh -> 8. The caller's
-# name expands (double quotes); the file's own $VARS never appear in
-# our patterns, so no single-quoted expansions exist to misread.
-default_of() {
+export -f job_minutes
+# compute_budgets <readiness_sh> <k8s_sh> <ci_yml>: print
+#   R_WORST K_WORST E2E_ORACLE_SECS E2E_SQLITE_SECS K8S_SQLITE_SECS K8S_ORACLE_SECS
+# (space-separated, machine format) on stdout and return 0; on ANY
+# extraction failure print the loud reason to stderr and return 1.
+# Pure by design: every FAIL verdict is owned by the caller in the
+# parent shell — a FAIL recorded inside $(...) would die in the
+# subshell and the pin would silently pass (the bug this replaces).
+compute_budgets() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
-  local name="$1" file="$2"
-  grep -o "$name-[0-9]*" "$file" | grep -o '[0-9]*$'
+  local readiness="$1" k8s="$2" ci="$3"
+  local r_a r_i r_t r_c r_o k_a k_i k_t k_c e_o e_s k_s k_o v
+  r_a="$(default_of READINESS_ATTEMPTS "$readiness")"
+  r_i="$(default_of READINESS_INTERVAL "$readiness")"
+  r_t="$(default_of READINESS_TIMEOUT "$readiness")"
+  r_c="$(round_calls "$readiness" CALL_TIMEOUT)"
+  r_o="$(grep -c 'member list 2>&1' "$readiness")"
+  k_a="$(default_of WARMUP_ATTEMPTS "$k8s")"
+  k_i="$(default_of WARMUP_INTERVAL "$k8s")"
+  k_t="$(default_of WARMUP_CALL_TIMEOUT "$k8s")"
+  k_c="$(round_calls "$k8s" WARMUP_CALL_TIMEOUT)"
+  e_o="$(job_minutes "$ci" etcdctl-e2e)"
+  e_s="$(job_minutes "$ci" sqlite-e2e)"
+  k_s="$(job_minutes "$ci" k8s-apiserver-sqlite)"
+  k_o="$(job_minutes "$ci" k8s-apiserver-oracle)"
+  for pair in "READINESS_ATTEMPTS:$r_a" "READINESS_INTERVAL:$r_i" \
+    "READINESS_TIMEOUT:$r_t" "readiness calls/round:$r_c" \
+    "readiness member-list calls:$r_o" "WARMUP_ATTEMPTS:$k_a" \
+    "WARMUP_INTERVAL:$k_i" "WARMUP_CALL_TIMEOUT:$k_t" \
+    "k8s calls/round:$k_c" "etcdctl-e2e timeout:$e_o" \
+    "sqlite-e2e timeout:$e_s" "k8s-apiserver-sqlite timeout:$k_s" \
+    "k8s-apiserver-oracle timeout:$k_o"; do
+    v="${pair#*:}"
+    if [[ ! $v =~ ^[0-9]+$ ]]; then
+      echo "FAIL: budget extraction broken for ${pair%%:*} (got [$v])" >&2
+      return 1
+    fi
+  done
+  printf '%s %s %s %s %s %s\n' \
+    "$((r_a * (r_c * r_t + r_i) + r_o * r_t))" \
+    "$((k_a * (k_c * k_t + k_i)))" \
+    "$((e_o * 60))" "$((e_s * 60))" "$((k_s * 60))" "$((k_o * 60))"
+  return 0
 }
-# round_calls <file> <TNAME>: `timeout "$T" calls per warm_round.
-round_calls() {
-  # Sonar S7679: name positional parameters instead of using $1 raw.
-  local file="$1" tname="$2"
-  sed -n '/^warm_round/,/^}/p' "$file" | grep -cF "timeout \"\$$tname\""
-}
-R_ATTEMPTS="$(num_or_fail "READINESS_ATTEMPTS default" "$(default_of READINESS_ATTEMPTS "$READINESS")")"
-R_INTERVAL="$(num_or_fail "READINESS_INTERVAL default" "$(default_of READINESS_INTERVAL "$READINESS")")"
-R_TIMEOUT="$(num_or_fail "READINESS_TIMEOUT default" "$(default_of READINESS_TIMEOUT "$READINESS")")"
-R_ROUND_CALLS="$(num_or_fail "readiness calls/round" "$(round_calls "$READINESS" CALL_TIMEOUT)")"
-R_ONCE_CALLS="$(num_or_fail "readiness member-list calls" "$(grep -c 'member list 2>&1' "$READINESS")")"
-R_WORST=$((R_ATTEMPTS * (R_ROUND_CALLS * R_TIMEOUT + R_INTERVAL) + R_ONCE_CALLS * R_TIMEOUT))
-K_ATTEMPTS="$(num_or_fail "WARMUP_ATTEMPTS default" "$(default_of WARMUP_ATTEMPTS "$K8S_SH")")"
-K_INTERVAL="$(num_or_fail "WARMUP_INTERVAL default" "$(default_of WARMUP_INTERVAL "$K8S_SH")")"
-K_TIMEOUT="$(num_or_fail "WARMUP_CALL_TIMEOUT default" "$(default_of WARMUP_CALL_TIMEOUT "$K8S_SH")")"
-K_ROUND_CALLS="$(num_or_fail "k8s calls/round" "$(round_calls "$K8S_SH" WARMUP_CALL_TIMEOUT)")"
-K_WORST=$((K_ATTEMPTS * (K_ROUND_CALLS * K_TIMEOUT + K_INTERVAL)))
-E2E_ORACLE_SECS=$(( $(num_or_fail "etcdctl-e2e timeout" "$(job_minutes etcdctl-e2e)") * 60 ))
-E2E_SQLITE_SECS=$(( $(num_or_fail "sqlite-e2e timeout" "$(job_minutes sqlite-e2e)") * 60 ))
-K8S_SQLITE_SECS=$(( $(num_or_fail "k8s-apiserver-sqlite timeout" "$(job_minutes k8s-apiserver-sqlite)") * 60 ))
-K8S_ORACLE_SECS=$(( $(num_or_fail "k8s-apiserver-oracle timeout" "$(job_minutes k8s-apiserver-oracle)") * 60 ))
+export -f compute_budgets
+if budget_line="$(compute_budgets "$READINESS" "$K8S_SH" "$CI_YML")"; then
+  read -r R_WORST K_WORST E2E_ORACLE_SECS E2E_SQLITE_SECS K8S_SQLITE_SECS K8S_ORACLE_SECS <<<"$budget_line"
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: warmup budget extraction failed; refusing to compute on garbage"
+  R_WORST=0 K_WORST=0
+  E2E_ORACLE_SECS=1 E2E_SQLITE_SECS=1 K8S_SQLITE_SECS=1 K8S_ORACLE_SECS=1
+fi
 echo "budget: readiness worst ${R_WORST}s vs e2e jobs ${E2E_ORACLE_SECS}s/${E2E_SQLITE_SECS}s; k8s worst ${K_WORST}s vs k8s jobs ${K8S_SQLITE_SECS}s/${K8S_ORACLE_SECS}s"
 # budget_pin <desc> <worst> <job>: the pin itself (positive direction).
 budget_pin() {
@@ -296,18 +329,58 @@ budget_pin() {
   fi
   return 0
 }
+export -f budget_pin
 budget_pin "readiness.sh vs etcdctl-e2e (Oracle)" "$R_WORST" "$E2E_ORACLE_SECS"
 budget_pin "readiness.sh vs sqlite-e2e" "$R_WORST" "$E2E_SQLITE_SECS"
 budget_pin "k8s warmup vs k8s-apiserver-sqlite" "$K_WORST" "$K8S_SQLITE_SECS"
 budget_pin "k8s warmup vs k8s-apiserver-oracle" "$K_WORST" "$K8S_ORACLE_SECS"
-# Negative (timeout-pinned; pure arithmetic, bounded by construction):
-# an over-budget config must fail the check.
-if timeout 60 bash -c 'budget_ok 99999 1200'; then
-  FAIL=$((FAIL + 1))
-  echo "FAIL: over-budget config (99999s vs 1200s job) must fail the budget check"
-else
-  PASS=$((PASS + 1))
-fi
+# Negative fixture pins (timeout-pinned; strict status 1): each fixture
+# drives the REAL extraction+pin chain and must fail with exactly
+# status 1 — 124 (hang) and 127 (missing function) must not pass as
+# failure. The child prints its evidence; the parent checks status and
+# needle. Broken format (hardcoded value, no -form default) fails in
+# extraction; raised defaults (100 attempts) fail in the budget rule.
+neg_budget_fixture() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local desc="$1" needle="$2" fr="$3" fk="$4" fci="$5"
+  local out st script
+  # The child script goes through a quoted-heredoc file (the same
+  # pattern as the stub ETCDCTL above), so its $VARS stay literal here
+  # and read from the fixture paths it is given.
+  script="$(mktemp "$STUBS/negbudget.XXXXXX")"
+  cat >"$script" <<'EOF'
+FAIL=0; PASS=0
+line="$(compute_budgets "$@")" || exit 1
+read -r r k eo es ks ko <<<"$line"
+budget_pin "readiness.sh vs etcdctl-e2e (Oracle)" "$r" "$eo"
+budget_pin "readiness.sh vs sqlite-e2e" "$r" "$es"
+budget_pin "k8s warmup vs k8s-apiserver-sqlite" "$k" "$ks"
+budget_pin "k8s warmup vs k8s-apiserver-oracle" "$k" "$ko"
+((FAIL == 0))
+EOF
+  out="$(timeout 60 bash "$script" "$fr" "$fk" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: budget fixtures must fail fast, never hang"
+  elif ((st != 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc must fail with exactly status 1, got $st (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc output should contain [$needle], got [$out] (status $st)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+FIXD="$(mktemp -d "$STUBS/fixture.XXXXXX")"
+sed 's/READINESS_ATTEMPTS-8}/READINESS_ATTEMPTS}/' "$READINESS" >"$FIXD/readiness-broken.sh"
+sed 's/WARMUP_ATTEMPTS-5}/WARMUP_ATTEMPTS-100}/' "$K8S_SH" >"$FIXD/k8s-raised.sh"
+neg_budget_fixture "broken default format fails extraction" "extraction broken" \
+  "$FIXD/readiness-broken.sh" "$K8S_SH" "$CI_YML"
+neg_budget_fixture "raised defaults fail the budget rule" "exceeds half the job budget" \
+  "$READINESS" "$FIXD/k8s-raised.sh" "$CI_YML"
 
 # --- k8s warmup knob validation: fails fast before downloads ---
 # The validation block sits at the top of the script (before any
