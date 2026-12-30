@@ -20,7 +20,6 @@ import sys
 import time
 from pathlib import Path
 
-
 #: Delay for refiring a caller-owned one-shot timer that expired while a
 #: run owned ITIMER_REAL. Any positive value fires on a near-immediate
 #: tick; zero would disarm instead of firing, which is the silent-drop
