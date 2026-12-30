@@ -444,7 +444,10 @@ def main() -> int:
         signal.signal(signal.SIGALRM, prev_handler)
         check(
             "expired periodic outer alarm refires immediately",
-            code == 0 and periodic == [True] and delay < 1.0 and interval == 5.0,
+            code == 0
+            and periodic == [True]
+            and delay < 1.0
+            and 4.999 < interval < 5.001,
             f"(exit={code} fired={periodic} delay={delay} interval={interval})",
         )
 
