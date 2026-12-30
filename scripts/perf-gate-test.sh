@@ -565,9 +565,12 @@ if command -v python3 >/dev/null 2>&1; then
   # the fixture fails the pin instead of silently under-provisioning
   # the listener. Pure: prints the count (grep -c prints 0 with status
   # 1 when nothing matches; the caller treats <1 as a loud failure).
+  # The match is indent-independent: the pre-fix shape anchored two
+  # spaces (`^  compare_probe`), so a probe added at any other indent
+  # was silently uncounted and the listener budget passed vacuously.
   probe_count() {
     local file="$1"
-    grep -c '^  compare_probe "' "$file"
+    grep -cE '^[[:space:]]*compare_probe "' "$file"
   }
   PC_LISTENER_SECS=180
   PC_PROBES="$(probe_count "${BASH_SOURCE[0]:-$0}")" || true
@@ -591,6 +594,16 @@ if command -v python3 >/dev/null 2>&1; then
   else
     FAIL=$((FAIL + 1))
     echo "FAIL: probe_count should find 3 invocations in the fixture" >&2
+  fi
+  # Indent independence: the same 3 invocations at mixed indents must
+  # still count 3 — the pre-fix two-space-anchored shape counted only
+  # 1 here and the listener budget passed vacuously.
+  printf '  compare_probe "a" "b" "c"\n    compare_probe "d" "e" "f"\n\tcompare_probe "g" "h" "i"\n' >"$PC_COUNT_FIX"
+  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe_count must count invocations at any indent (mixed-indent fixture)" >&2
   fi
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then

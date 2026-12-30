@@ -20,10 +20,12 @@ import sys
 import time
 from pathlib import Path
 
-#: Delay for refiring a caller-owned one-shot timer that expired while a
-#: run owned ITIMER_REAL. Any positive value fires on a near-immediate
-#: tick; zero would disarm instead of firing, which is the silent-drop
-#: bug this constant exists to prevent.
+#: Delay for refiring a caller-owned timer that expired while a run
+#: owned ITIMER_REAL (one-shot or periodic). Any positive value fires
+#: on a near-immediate tick; zero would disarm instead of firing, which
+#: is the silent-drop bug this constant exists to prevent. A periodic
+#: caller keeps its interval: the refire is immediate, the period is
+#: not postponed by the time the run took.
 _OUTER_EXPIRED_REARM_SECS = 0.01
 
 
@@ -97,11 +99,20 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
             # a refired outer timer must reach the caller, never this
             # run's (now stale) _on_alarm.
             signal.signal(signal.SIGALRM, old_handler)
-            if restore > 0.0 or interval > 0.0:
+            if restore > 0.0:
                 signal.setitimer(
                     signal.ITIMER_REAL,
-                    restore if restore > 0.0 else interval,
+                    restore,
                     interval,
+                )
+            elif delay > 0.0 and interval > 0.0:
+                # The caller's periodic timer expired while this run
+                # owned the timer: refire it immediately with the
+                # interval kept, instead of postponing the next tick by
+                # a full interval (the pre-fix shape armed `interval`
+                # here, so the caller silently lost one period).
+                signal.setitimer(
+                    signal.ITIMER_REAL, _OUTER_EXPIRED_REARM_SECS, interval
                 )
             elif delay > 0.0:
                 # The caller's one-shot expired while this run owned the

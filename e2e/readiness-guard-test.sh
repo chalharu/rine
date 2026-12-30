@@ -316,6 +316,21 @@ compute_budgets() {
       return 1
     fi
   done
+  # A zero attempts/timeout/job-timeout likewise passes the digit
+  # check but under-computes toward 0 (attempts 0 reads worst ~one
+  # member-list call, and the pins pass while the real warmup fails
+  # its own validation loudly). The intervals are exempt: 0s between
+  # rounds is a valid no-sleep warmup.
+  for pair in "READINESS_ATTEMPTS:$r_a" "READINESS_TIMEOUT:$r_t" \
+    "WARMUP_ATTEMPTS:$k_a" "WARMUP_CALL_TIMEOUT:$k_t" \
+    "etcdctl-e2e timeout:$e_o" "sqlite-e2e timeout:$e_s" \
+    "k8s-apiserver-sqlite timeout:$k_s" "k8s-apiserver-oracle timeout:$k_o"; do
+    v="${pair#*:}"
+    if ((10#$v < 1)); then
+      echo "FAIL: budget extraction found zero ${pair%%:*} (refusing to under-compute toward 0)" >&2
+      return 1
+    fi
+  done
   printf '%s %s %s %s %s %s\n' \
     "$((r_a * (r_c * r_t + r_i) + r_o * r_t))" \
     "$((k_a * (k_c * k_t + k_i)))" \
@@ -414,22 +429,54 @@ neg_budget_fixture "dropped member list fails extraction" "found zero readiness 
   "$FIXD/readiness-nomember.sh" "$K8S_SH" "$CI_YML"
 neg_budget_fixture "renamed k8s warm_round fails extraction" "found zero k8s calls/round" \
   "$READINESS" "$FIXD/k8s-renamed.sh" "$CI_YML"
+# Zero-value fixture (TASK-25.4): attempts 0 passes the digit check but
+# under-computes the worst case toward ~one member-list call, and every
+# budget pin passes vacuously while the real warmup fails its own
+# validation loudly. The pre-fix shape (digit check only) sails
+# through here.
+sed 's/READINESS_ATTEMPTS-8}/READINESS_ATTEMPTS-0}/' "$READINESS" >"$FIXD/readiness-zero.sh"
+neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPTS" \
+  "$FIXD/readiness-zero.sh" "$K8S_SH" "$CI_YML"
 
-# --- ci.yml knob-override pin (TASK-24.2): the budget pins above read
-# only the scripts' -form defaults. A ci.yml `env:` override (e.g.
-# READINESS_ATTEMPTS: "100") would raise the real worst case past the
-# pinned budgets without touching any script, so every pin would pass
-# while the job itself blows its timeout. ci.yml currently sets none
-# of these knobs (the clean pin below proves it); any future override
-# must fail loudly here, forcing the budgets to be re-pinned.
+# --- ci.yml knob-override pin (TASK-24.2, hardened TASK-25.3): the
+# budget pins above read only the scripts' -form defaults. A ci.yml
+# `env:` override (e.g. READINESS_ATTEMPTS: "100") would raise the real
+# worst case past the pinned budgets without touching any script, so
+# every pin would pass while the job itself blows its timeout. ci.yml
+# currently sets none of these knobs (the clean pin below proves it);
+# any future override must fail loudly here, forcing the budgets to be
+# re-pinned.
 # Pure: prints offending `line:content` hits on stdout, nothing when
 # clean (grep status 1 on no match is the clean signal, not an error).
+# The match is deliberately unanchored: the pre-fix shape anchored the
+# knob to the line start with a trailing colon
+# (`^[space]*(KNOB)[space]*:`), so a flow mapping
+# (`env: {READINESS_ATTEMPTS: "100"}`), a `run:`-block export
+# (`export READINESS_ATTEMPTS=100`), or an inline assignment
+# (`READINESS_ATTEMPTS=100 bash ...`) sailed through while the real
+# worst case blew past the pinned budgets. Block mappings (`KNOB:`),
+# flow mappings (quoted or not), and shell assignments (`KNOB=...`,
+# `export KNOB=...`, bare `export KNOB`) all match anywhere on the
+# line now.
 ci_knob_overrides() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE '^[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*:' "$ci"
+  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*[:=]|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
 }
 export -f ci_knob_overrides
+# ci_flow_env_forms <ci_yml>: `env:` flow mappings (`env: {...}`) pack
+# overrides onto one line where line-anchored readers cannot attribute
+# them to a job. The knob scan above already matches knob literals
+# inside flow mappings, but the form itself stays rejected loudly: a
+# mapping that could smuggle a knob past a stricter future reader must
+# expand to block form instead of sailing through silently. Pure: prints
+# offending lines, nothing when clean.
+ci_flow_env_forms() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local ci="$1"
+  grep -nE '^[[:space:]]*env[[:space:]]*:[[:space:]]*\{' "$ci"
+}
+export -f ci_flow_env_forms
 override_hits="$(ci_knob_overrides "$CI_YML" 2>&1)" || true
 if [[ -z $override_hits ]]; then
   PASS=$((PASS + 1))
@@ -437,34 +484,71 @@ else
   FAIL=$((FAIL + 1))
   echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see (override bypass): [$override_hits]"
 fi
-# Negative fixture (strict status 1, timeout-pinned): a ci.yml that
-# really does override a knob — top-level `env:` gain applied to a
-# copy of the real file — must be detected with the knob named.
-# Pre-fix (no scan at all) this probe has nothing to fail: the child
+flow_hits="$(ci_flow_env_forms "$CI_YML" 2>&1)" || true
+if [[ -z $flow_hits ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: ci.yml uses flow-mapping env, which line-anchored scans cannot attribute: [$flow_hits]"
+fi
+# Negative fixtures (strict status 1, timeout-pinned): each drives the
+# REAL scan chain (knob + flow-form reject) and must fail with exactly
+# status 1 — 124 (hang) and 127 (missing function) must not pass as
+# failure. The child prints its evidence; the parent checks status and
+# needle. Pre-fix (line-start-anchored knob scan, no flow-form reject)
+# the flow/export/inline probes have nothing to fail on: the child
 # exits 0 and the status-1 expectation goes red.
-OVERRIDE_CI="$(mktemp "$STUBS/ci-override.XXXXXX")"
-sed '0,/^env:/s//env:\n  READINESS_ATTEMPTS: "100"/' "$CI_YML" >"$OVERRIDE_CI"
-override_script="$(mktemp "$STUBS/override.XXXXXX")"
-cat >"$override_script" <<'EOF'
+neg_ci_fixture() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local desc="$1" needle="$2" fci="$3"
+  local out st script
+  script="$(mktemp "$STUBS/negci.XXXXXX")"
+  cat >"$script" <<'EOF'
 hits="$(ci_knob_overrides "$1")" || true
-if [[ -z $hits ]]; then exit 0; fi
-echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see: [$hits]" >&2
+flow="$(ci_flow_env_forms "$1")" || true
+if [[ -z $hits && -z $flow ]]; then exit 0; fi
+[[ -n $hits ]] && echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see: [$hits]" >&2
+[[ -n $flow ]] && echo "FAIL: ci.yml uses flow-mapping env the scans cannot attribute: [$flow]" >&2
 exit 1
 EOF
-override_out="$(timeout 30 bash "$override_script" "$OVERRIDE_CI" 2>&1)"
-override_st=$?
-if ((override_st == 124)); then
-  FAIL=$((FAIL + 1))
-  echo "FAIL: override detection timed out: the scan must fail fast, never hang"
-elif ((override_st != 1)); then
-  FAIL=$((FAIL + 1))
-  echo "FAIL: override detection must fail with exactly status 1, got $override_st (out: $override_out)"
-elif [[ $override_out != *"READINESS_ATTEMPTS"* ]]; then
-  FAIL=$((FAIL + 1))
-  echo "FAIL: override detection should name the knob, got [$override_out] (status $override_st)"
-else
-  PASS=$((PASS + 1))
-fi
+  out="$(timeout 30 bash "$script" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the scan must fail fast, never hang"
+  elif ((st != 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc must fail with exactly status 1, got $st (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc output should contain [$needle], got [$out] (status $st)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+OVERRIDE_CI="$(mktemp "$STUBS/ci-override.XXXXXX")"
+sed '0,/^env:/s//env:\n  READINESS_ATTEMPTS: "100"/' "$CI_YML" >"$OVERRIDE_CI"
+neg_ci_fixture "block-mapping override is detected" "READINESS_ATTEMPTS" "$OVERRIDE_CI"
+FLOW_CI="$(mktemp "$STUBS/ci-flow.XXXXXX")"
+cp "$CI_YML" "$FLOW_CI"
+printf '\n  env: {READINESS_ATTEMPTS: "100"}\n' >>"$FLOW_CI"
+neg_ci_fixture "flow-mapping override is detected" "READINESS_ATTEMPTS" "$FLOW_CI"
+EXPORT_CI="$(mktemp "$STUBS/ci-export.XXXXXX")"
+cp "$CI_YML" "$EXPORT_CI"
+printf '          export READINESS_ATTEMPTS=100\n' >>"$EXPORT_CI"
+neg_ci_fixture "run-block export override is detected" "READINESS_ATTEMPTS" "$EXPORT_CI"
+INLINE_CI="$(mktemp "$STUBS/ci-inline.XXXXXX")"
+cp "$CI_YML" "$INLINE_CI"
+printf '          run: READINESS_ATTEMPTS=100 bash e2e/readiness.sh\n' >>"$INLINE_CI"
+neg_ci_fixture "inline assignment override is detected" "READINESS_ATTEMPTS" "$INLINE_CI"
+# A flow-mapping env with no warmup knob still fails loudly on the
+# form itself: the shape is unscannable-by-construction, never silently
+# clean. Pre-fix (no form reject) the child exits 0 and goes red here.
+BAREFLOW_CI="$(mktemp "$STUBS/ci-bareflow.XXXXXX")"
+cp "$CI_YML" "$BAREFLOW_CI"
+printf '\n  env: {NOT_A_KNOB: "1"}\n' >>"$BAREFLOW_CI"
+neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 
 # --- Go waitReady budget pin (TASK-24.2): the Go suites warm the
 # database through waitReady/retryReady/readyRound in e2e/readiness.go
@@ -558,6 +642,20 @@ compute_go_budget() {
       return 1
     fi
   done
+  # A zero attempts/round-timeout/test-timeout passes the digit check
+  # but under-computes the worst case toward 0 (attempts 0 reads worst
+  # 0, and the pin passes vacuously while the real warmup either fails
+  # loudly or burns its budget). Reject zero loudly here. The interval
+  # is exempt: 0s between rounds is a valid no-sleep warmup, and the
+  # mapper never yields 0 for it anyway.
+  for pair in "go attempts:$g_a" "go round timeout:$g_r" \
+    "go test timeout:$g_m"; do
+    v="${pair#*:}"
+    if ((10#$v < 1)); then
+      echo "FAIL: Go budget extraction found zero ${pair%%:*} (refusing to under-compute toward 0)" >&2
+      return 1
+    fi
+  done
   printf '%s %s\n' "$((g_a * (g_r + g_i)))" "$g_m"
   return 0
 }
@@ -625,6 +723,17 @@ neg_go_fixture "raised Go attempts fail the budget rule" "exceeds smallest go te
   "$FIXD/go-raised.go" "$CI_YML"
 neg_go_fixture "missing Go attempts fail extraction" "extraction broken" \
   "$FIXD/go-noattempts.go" "$CI_YML"
+# Zero-value fixtures (TASK-25.4): attempts/round-timeout 0 passes the
+# digit check but under-computes the worst case toward 0 (worst 0 and
+# worst 8, both far under the 120s bound), so the pin passes vacuously
+# while the real warmup either fails loudly or burns its budget. The
+# pre-fix shape (digit check only) sails through both.
+sed 's/const attempts = 8/const attempts = 0/' "$GO_READY" >"$FIXD/go-zero.go"
+neg_go_fixture "zero Go attempts fail extraction" "found zero go attempts" \
+  "$FIXD/go-zero.go" "$CI_YML"
+sed 's/10\*time\.Second/0*time.Second/' "$GO_READY" >"$FIXD/go-zeroround.go"
+neg_go_fixture "zero Go round timeout fails extraction" "found zero go round timeout" \
+  "$FIXD/go-zeroround.go" "$CI_YML"
 
 # --- k8s warmup knob validation: fails fast before downloads ---
 # The validation block sits at the top of the script (before any
