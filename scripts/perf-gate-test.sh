@@ -565,12 +565,14 @@ if command -v python3 >/dev/null 2>&1; then
   # the fixture fails the pin instead of silently under-provisioning
   # the listener. Pure: prints the count (grep -c prints 0 with status
   # 1 when nothing matches; the caller treats <1 as a loud failure).
-  # The match is indent-independent: the pre-fix shape anchored two
-  # spaces (`^  compare_probe`), so a probe added at any other indent
-  # was silently uncounted and the listener budget passed vacuously.
+  # The match is indent- and quote-independent, and covers the `if`
+  # / `if !` guard shapes: the pre-fix shape anchored two spaces plus
+  # a double quote (`^  compare_probe "`), so a probe added at any
+  # other indent, single-quoted, or `if`-guarded was silently uncounted
+  # and the listener budget passed vacuously.
   probe_count() {
     local file="$1"
-    grep -cE '^[[:space:]]*compare_probe "' "$file"
+    grep -cE "^[[:space:]]*(if[[:space:]]+)?!?[[:space:]]*compare_probe[[:space:]]+[\"']" "$file"
   }
   PC_LISTENER_SECS=180
   PC_PROBES="$(probe_count "${BASH_SOURCE[0]:-$0}")" || true
@@ -604,6 +606,16 @@ if command -v python3 >/dev/null 2>&1; then
   else
     FAIL=$((FAIL + 1))
     echo "FAIL: probe_count must count invocations at any indent (mixed-indent fixture)" >&2
+  fi
+  # Quote and guard-shape independence: single-quoted args and
+  # `if`/`if !` prefixes are the same probe call in a different shape —
+  # the pre-fix double-quote-anchored shape counted 0 of these 3.
+  printf '  compare_probe '"'"'a'"'"' '"'"'b'"'"' '"'"'c'"'"'\n  if compare_probe "d" "e" "f"; then :; fi\n\tif ! compare_probe "g" "h" "i"; then :; fi\n' >"$PC_COUNT_FIX"
+  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: probe_count must count single-quoted and if-guarded invocations (mixed-format fixture)" >&2
   fi
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then

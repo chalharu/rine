@@ -455,26 +455,27 @@ neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPT
 # (`export READINESS_ATTEMPTS=100`), or an inline assignment
 # (`READINESS_ATTEMPTS=100 bash ...`) sailed through while the real
 # worst case blew past the pinned budgets. Block mappings (`KNOB:`),
-# flow mappings (quoted or not), and shell assignments (`KNOB=...`,
-# `export KNOB=...`, bare `export KNOB`) all match anywhere on the
-# line now.
+# flow mappings (quoted or not), shell assignments (`KNOB=...`,
+# `export KNOB=...`, bare `export KNOB`), and `$GITHUB_ENV` heredoc
+# appends (`KNOB<<EOF`, which carry no `=` or `:`) all match anywhere
+# on the line now.
 ci_knob_overrides() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*[:=]|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
+  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*[:=<]|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
 }
 export -f ci_knob_overrides
-# ci_flow_env_forms <ci_yml>: `env:` flow mappings (`env: {...}`) pack
-# overrides onto one line where line-anchored readers cannot attribute
-# them to a job. The knob scan above already matches knob literals
-# inside flow mappings, but the form itself stays rejected loudly: a
-# mapping that could smuggle a knob past a stricter future reader must
-# expand to block form instead of sailing through silently. Pure: prints
-# offending lines, nothing when clean.
+# ci_flow_env_forms <ci_yml>: `env:` flow mappings (`env: {...}`,
+# quoted or not) pack overrides onto one line where line-anchored
+# readers cannot attribute them to a job. The knob scan above already
+# matches knob literals inside flow mappings, but the form itself stays
+# rejected loudly: a mapping that could smuggle a knob past a stricter
+# future reader must expand to block form instead of sailing through
+# silently. Pure: prints offending lines, nothing when clean.
 ci_flow_env_forms() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE '^[[:space:]]*env[[:space:]]*:[[:space:]]*\{' "$ci"
+  grep -nE '^[[:space:]]*["'"'"']?env["'"'"']?[[:space:]]*:[[:space:]]*\{' "$ci"
 }
 export -f ci_flow_env_forms
 override_hits="$(ci_knob_overrides "$CI_YML" 2>&1)" || true
@@ -542,6 +543,20 @@ INLINE_CI="$(mktemp "$STUBS/ci-inline.XXXXXX")"
 cp "$CI_YML" "$INLINE_CI"
 printf '          run: READINESS_ATTEMPTS=100 bash e2e/readiness.sh\n' >>"$INLINE_CI"
 neg_ci_fixture "inline assignment override is detected" "READINESS_ATTEMPTS" "$INLINE_CI"
+# A `$GITHUB_ENV` heredoc append (`KNOB<<EOF`) carries no `=` or `:`,
+# so the `[:=]`-only shape sails through while the job inherits the
+# override for every later step. The pre-fix shape exits 0 here.
+HEREDOC_CI="$(mktemp "$STUBS/ci-heredoc.XXXXXX")"
+cp "$CI_YML" "$HEREDOC_CI"
+printf '          echo "READINESS_ATTEMPTS<<EOF" >> "$GITHUB_ENV"\n' >>"$HEREDOC_CI"
+neg_ci_fixture "GITHUB_ENV heredoc override is detected" "READINESS_ATTEMPTS" "$HEREDOC_CI"
+# A quoted `"env": {...}` flow mapping sails past the unquoted form
+# reject while packing the same unattributable override. The pre-fix
+# shape exits 0 here.
+QFLOW_CI="$(mktemp "$STUBS/ci-qflow.XXXXXX")"
+cp "$CI_YML" "$QFLOW_CI"
+printf '\n  "env": {NOT_A_KNOB: "1"}\n' >>"$QFLOW_CI"
+neg_ci_fixture "quoted flow-mapping env is rejected" "flow-mapping" "$QFLOW_CI"
 # A flow-mapping env with no warmup knob still fails loudly on the
 # form itself: the shape is unscannable-by-construction, never silently
 # clean. Pre-fix (no form reject) the child exits 0 and goes red here.
