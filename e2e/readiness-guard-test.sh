@@ -219,9 +219,12 @@ default_of() {
 }
 export -f default_of
 # round_calls <file> <TNAME>: `timeout "$T" calls per warm_round.
-# Pure: stdout + status like default_of (grep -c prints 0 with status
-# 1 when nothing matches, which correctly fails the caller: a warmup
-# with zero timed calls means the budget model is broken).
+# Pure: prints the count on stdout (grep -c prints 0 with status 1 when
+# nothing matches). A zero count does NOT fail here on its own — "0"
+# passes the digit check in compute_budgets — so compute_budgets
+# rejects a zero count loudly there: a warmup with zero timed calls
+# (renamed function, dropped probe) means the budget model is broken
+# and must never silently under-compute the worst case.
 round_calls() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local file="$1" tname="$2"
@@ -298,6 +301,18 @@ compute_budgets() {
     v="${pair#*:}"
     if [[ ! $v =~ ^[0-9]+$ ]]; then
       echo "FAIL: budget extraction broken for ${pair%%:*} (got [$v])" >&2
+      return 1
+    fi
+  done
+  # A zero call count passes the digit check above but means the
+  # extraction found nothing (renamed warm_round, dropped member-list
+  # probe): the worst case would under-compute toward 0 and every
+  # budget pin would pass vacuously. Reject zero loudly here.
+  for pair in "readiness calls/round:$r_c" \
+    "readiness member-list calls:$r_o" "k8s calls/round:$k_c"; do
+    v="${pair#*:}"
+    if ((10#$v < 1)); then
+      echo "FAIL: budget extraction found zero ${pair%%:*} (pattern missing?)" >&2
       return 1
     fi
   done
@@ -381,6 +396,235 @@ neg_budget_fixture "broken default format fails extraction" "extraction broken" 
   "$FIXD/readiness-broken.sh" "$K8S_SH" "$CI_YML"
 neg_budget_fixture "raised defaults fail the budget rule" "exceeds half the job budget" \
   "$READINESS" "$FIXD/k8s-raised.sh" "$CI_YML"
+# Zero-count fixtures (TASK-24.1): a renamed warm_round or a dropped
+# member-list probe extracts as 0, which passes the digit check but
+# must fail loudly instead of under-computing the worst case toward 0
+# (the pre-fix shape sailed through and every budget pin passed
+# vacuously). Each fixture renames/deletes only the extracted pattern;
+# the script stays self-consistent, so only the extraction breaks.
+# NOTE: the replacement name must not start with `warm_round` — the
+# extractor matches the `/^warm_round/` prefix, so a `warm_round_*`
+# rename would still extract and the fixture would prove nothing.
+sed 's/warm_round/lukewarm_round/g' "$READINESS" >"$FIXD/readiness-renamed.sh"
+sed '/member list 2>&1/d' "$READINESS" >"$FIXD/readiness-nomember.sh"
+sed 's/warm_round/lukewarm_round/g' "$K8S_SH" >"$FIXD/k8s-renamed.sh"
+neg_budget_fixture "renamed warm_round fails extraction" "found zero readiness calls/round" \
+  "$FIXD/readiness-renamed.sh" "$K8S_SH" "$CI_YML"
+neg_budget_fixture "dropped member list fails extraction" "found zero readiness member-list calls" \
+  "$FIXD/readiness-nomember.sh" "$K8S_SH" "$CI_YML"
+neg_budget_fixture "renamed k8s warm_round fails extraction" "found zero k8s calls/round" \
+  "$READINESS" "$FIXD/k8s-renamed.sh" "$CI_YML"
+
+# --- ci.yml knob-override pin (TASK-24.2): the budget pins above read
+# only the scripts' -form defaults. A ci.yml `env:` override (e.g.
+# READINESS_ATTEMPTS: "100") would raise the real worst case past the
+# pinned budgets without touching any script, so every pin would pass
+# while the job itself blows its timeout. ci.yml currently sets none
+# of these knobs (the clean pin below proves it); any future override
+# must fail loudly here, forcing the budgets to be re-pinned.
+# Pure: prints offending `line:content` hits on stdout, nothing when
+# clean (grep status 1 on no match is the clean signal, not an error).
+ci_knob_overrides() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local ci="$1"
+  grep -nE '^[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*:' "$ci"
+}
+export -f ci_knob_overrides
+override_hits="$(ci_knob_overrides "$CI_YML" 2>&1)" || true
+if [[ -z $override_hits ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see (override bypass): [$override_hits]"
+fi
+# Negative fixture (strict status 1, timeout-pinned): a ci.yml that
+# really does override a knob — top-level `env:` gain applied to a
+# copy of the real file — must be detected with the knob named.
+# Pre-fix (no scan at all) this probe has nothing to fail: the child
+# exits 0 and the status-1 expectation goes red.
+OVERRIDE_CI="$(mktemp "$STUBS/ci-override.XXXXXX")"
+sed '0,/^env:/s//env:\n  READINESS_ATTEMPTS: "100"/' "$CI_YML" >"$OVERRIDE_CI"
+override_script="$(mktemp "$STUBS/override.XXXXXX")"
+cat >"$override_script" <<'EOF'
+hits="$(ci_knob_overrides "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see: [$hits]" >&2
+exit 1
+EOF
+override_out="$(timeout 30 bash "$override_script" "$OVERRIDE_CI" 2>&1)"
+override_st=$?
+if ((override_st == 124)); then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: override detection timed out: the scan must fail fast, never hang"
+elif ((override_st != 1)); then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: override detection must fail with exactly status 1, got $override_st (out: $override_out)"
+elif [[ $override_out != *"READINESS_ATTEMPTS"* ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: override detection should name the knob, got [$override_out] (status $override_st)"
+else
+  PASS=$((PASS + 1))
+fi
+
+# --- Go waitReady budget pin (TASK-24.2): the Go suites warm the
+# database through waitReady/retryReady/readyRound in e2e/readiness.go
+# (const attempts, 1s interval, one 10s round timeout), not through
+# the shell probes above. Its bound is the `go test -timeout` of the
+# CI jobs: an overrun panics the binary loudly (never a silent hang),
+# and this pin keeps the warmup alone from consuming that whole
+# budget. worst (8 x (10 + 1) = 88s) is read from readiness.go and the
+# smallest `-timeout=` from ci.yml itself — including the 2m no-server
+# unit job, which is stricter than the waitReady-running jobs need —
+# so raising the consts or shortening a timeout fails loudly here.
+GO_READY="$(dirname "$0")/readiness.go"
+# go_attempts <go_file>: `const attempts = N` from readiness.go.
+go_attempts() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local go="$1"
+  grep -oE 'const attempts = [0-9]+' "$go" | grep -oE '[0-9]+$'
+}
+export -f go_attempts
+# go_round_timeout <go_file>: seconds in WithTimeout(parent, N*time.Second).
+go_round_timeout() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local go="$1"
+  grep -oE 'WithTimeout\(parent, [0-9]+\*time\.Second\)' "$go" | grep -oE '[0-9]+' | head -1
+}
+export -f go_round_timeout
+# go_interval_secs <go_file>: seconds in `const interval = time.<Unit>`.
+# Only Second/Minute are mapped: any other unit fails the extraction
+# loudly, forcing this pin to be updated rather than silently
+# under-reading a sub-second sleep as 0.
+go_interval_secs() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local go="$1" unit
+  unit="$(grep -oE 'const interval = time\.[A-Za-z]+' "$go" | grep -oE 'time\.[A-Za-z]+$')"
+  case "$unit" in
+  time.Second) printf '1' ;;
+  time.Minute) printf '60' ;;
+  *) return 1 ;;
+  esac
+}
+export -f go_interval_secs
+# go_timeout_min <ci_yml>: smallest `go test -timeout=` in seconds.
+# Pure: prints seconds; loud failure when none is found or a value is
+# malformed (a missing timeout means the bound this pin assumes is gone).
+go_timeout_min() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local ci="$1" tok num unit secs min=""
+  while IFS= read -r tok; do
+    # Sonar S7679: the loop variable is already named.
+    tok="${tok#-timeout=}"
+    unit="${tok: -1}"
+    num="${tok%?}"
+    if [[ ! $num =~ ^[0-9]+$ ]]; then
+      echo "FAIL: malformed go test timeout [$tok] in $ci" >&2
+      return 1
+    fi
+    case "$unit" in
+    s) secs="$num" ;;
+    m) secs="$((num * 60))" ;;
+    h) secs="$((num * 3600))" ;;
+    *)
+      echo "FAIL: unknown go test timeout unit [$tok] in $ci" >&2
+      return 1
+      ;;
+    esac
+    if [[ -z $min ]] || ((secs < min)); then min="$secs"; fi
+  done < <(grep -oE '\-timeout=[0-9]+[smh]' "$ci")
+  if [[ -z $min ]]; then
+    echo "FAIL: no go test -timeout found in $ci" >&2
+    return 1
+  fi
+  printf '%s' "$min"
+}
+export -f go_timeout_min
+# compute_go_budget <go_file> <ci_yml>: print "WORST MIN_SECS" or fail
+# loudly on ANY extraction failure (same subshell-trap contract as
+# compute_budgets: the caller owns the verdict).
+compute_go_budget() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local go="$1" ci="$2"
+  local g_a g_r g_i g_m v
+  g_a="$(go_attempts "$go")"
+  g_r="$(go_round_timeout "$go")"
+  g_i="$(go_interval_secs "$go")"
+  g_m="$(go_timeout_min "$ci")"
+  for pair in "go attempts:$g_a" "go round timeout:$g_r" \
+    "go interval:$g_i" "go test timeout:$g_m"; do
+    v="${pair#*:}"
+    if [[ ! $v =~ ^[0-9]+$ ]]; then
+      echo "FAIL: Go budget extraction broken for ${pair%%:*} (got [$v])" >&2
+      return 1
+    fi
+  done
+  printf '%s %s\n' "$((g_a * (g_r + g_i)))" "$g_m"
+  return 0
+}
+export -f compute_go_budget
+# go_budget_pin <worst> <min>: the warmup alone must fit the smallest
+# go test timeout (full budget, not the shell half rule: the timeout
+# kill itself is the loud bound, this pin only keeps the warmup from
+# eating all of it).
+go_budget_pin() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local worst="$1" min="$2"
+  if ((worst <= min)); then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: Go waitReady worst case ${worst}s exceeds smallest go test timeout ${min}s"
+  fi
+  return 0
+}
+export -f go_budget_pin
+if go_line="$(compute_go_budget "$GO_READY" "$CI_YML")"; then
+  read -r GO_WORST GO_MIN <<<"$go_line"
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: Go budget extraction failed; refusing to compute on garbage"
+  GO_WORST=0 GO_MIN=1
+fi
+echo "budget: Go waitReady worst ${GO_WORST}s vs smallest go test timeout ${GO_MIN}s"
+go_budget_pin "$GO_WORST" "$GO_MIN"
+# Negative fixtures (strict status 1, timeout-pinned): raised consts
+# must fail the budget rule, a deleted const must fail the extraction.
+# Pre-fix (no Go pin at all) the child exits 0 and the status-1
+# expectation goes red.
+neg_go_fixture() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local desc="$1" needle="$2" fr="$3" fci="$4"
+  local out st script
+  script="$(mktemp "$STUBS/neggo.XXXXXX")"
+  cat >"$script" <<'EOF'
+FAIL=0; PASS=0
+line="$(compute_go_budget "$@")" || exit 1
+read -r w m <<<"$line"
+go_budget_pin "$w" "$m"
+((FAIL == 0))
+EOF
+  out="$(timeout 60 bash "$script" "$fr" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: budget fixtures must fail fast, never hang"
+  elif ((st != 1)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc must fail with exactly status 1, got $st (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc output should contain [$needle], got [$out] (status $st)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+sed 's/const attempts = 8/const attempts = 100/' "$GO_READY" >"$FIXD/go-raised.go"
+sed '/const attempts = /d' "$GO_READY" >"$FIXD/go-noattempts.go"
+neg_go_fixture "raised Go attempts fail the budget rule" "exceeds smallest go test timeout" \
+  "$FIXD/go-raised.go" "$CI_YML"
+neg_go_fixture "missing Go attempts fail extraction" "extraction broken" \
+  "$FIXD/go-noattempts.go" "$CI_YML"
 
 # --- k8s warmup knob validation: fails fast before downloads ---
 # The validation block sits at the top of the script (before any
@@ -409,6 +653,111 @@ k8s_knob_fail() {
 k8s_knob_fail "bad WARMUP_ATTEMPTS fails fast" "WARMUP_ATTEMPTS must be" WARMUP_ATTEMPTS=bogus
 k8s_knob_fail "empty WARMUP_ATTEMPTS fails fast" "WARMUP_ATTEMPTS must be" WARMUP_ATTEMPTS=""
 k8s_knob_fail "bad WARMUP_CALL_TIMEOUT fails fast" "WARMUP_CALL_TIMEOUT must be" WARMUP_CALL_TIMEOUT=1
+
+# --- k8s warmup body pins (TASK-24.4): the retry loop itself, not
+# just its knobs ---
+# The knob probes above never execute warm_round: a body that
+# swallowed kubectl failures (always-ok warmup) would sail through
+# them while a dead apiserver->rine->DB path reports success. These
+# probes extract warm_round and its retry loop from the script under
+# test itself (never hand-copied, so a rename breaks loudly instead
+# of testing a stale copy) and drive them with a stub kubectl — no
+# downloads, no server, no DB. Every probe runs under `timeout`.
+STUBK="$(mktemp -d "$STUBS/kubectl.XXXXXX")"
+cat >"$STUBK/kubectl" <<'EOF'
+#!/usr/bin/env bash
+# Minimal kubectl shape for the warmup round: delete/create/get/del
+# of one ConfigMap. FAIL mode refuses everything (dead DB path); ok
+# mode persists one key in the state dir.
+set -uo pipefail
+mode="${KUBECTL_STUB_MODE:?stub needs KUBECTL_STUB_MODE}"
+state="${KUBECTL_STUB_STATE:?stub needs KUBECTL_STUB_STATE}"
+if [[ $mode == fail ]]; then
+  echo "stub-kubectl: simulated apiserver failure" >&2
+  exit 1
+fi
+verb="${1:?stub needs a verb}"
+if [[ $verb == get ]]; then
+  if [[ -f $state/created ]]; then printf 'v'; else echo "not found" >&2; exit 1; fi
+elif [[ $verb == create ]]; then
+  : >"$state/created"
+fi
+exit 0
+EOF
+chmod +x "$STUBK/kubectl"
+# k8s_warmup_body <fixture_k8s_sh>: the warm_round function plus its
+# retry loop, extracted from the script under test.
+k8s_warmup_body() {
+  # Sonar S7679: name positional parameters instead of using $1 raw.
+  local k8s="$1"
+  sed -n '/^warm_round()/,/^}/p' "$k8s"
+  sed -n '/^warm_ok=""/,/^fi$/p' "$k8s"
+}
+export -f k8s_warmup_body
+# k8s_body_probe <desc> <want_rc> <needle> [ENV=val ...]: drive the
+# extracted body with the stub kubectl; strict status, never via
+# timeout.
+k8s_body_probe() {
+  local desc="$1" want_rc="$2" needle="$3"
+  shift 3
+  local state script out status
+  state="$(mktemp -d "$STUBK/state.XXXXXX")"
+  script="$(mktemp "$STUBK/body.XXXXXX")"
+  {
+    echo 'set -uo pipefail'
+    echo 'WARMUP_ATTEMPTS=3'
+    echo 'WARMUP_INTERVAL=0'
+    echo 'WARMUP_CALL_TIMEOUT=5'
+    echo "K=$STUBK/kubectl"
+    k8s_warmup_body "$K8S_SH"
+  } >"$script"
+  out="$(timeout 60 env KUBECTL_STUB_STATE="$state" "$@" bash "$script" 2>&1)"
+  status=$?
+  if [[ $status -eq 124 ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the warmup body must be bounded, never hang"
+  elif [[ $status -ne "$want_rc" ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc: expected exit $want_rc, got $status (out: $out)"
+  elif [[ $out != *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc: output should contain [$needle], got [$out] (status $status)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+# Negative: a dead apiserver->rine->DB path must fail loudly after
+# exactly 3 attempts, never report success and never hang.
+k8s_body_probe "k8s warmup dead DB fails loud" 1 "failed after 3 attempt(s)" \
+  KUBECTL_STUB_MODE=fail
+# Positive: a live path passes with the warmup named (proves the
+# extraction drives the real body rather than a vacuous stub).
+k8s_body_probe "k8s warmup live DB passes" 0 "warmup ok:" \
+  KUBECTL_STUB_MODE=ok
+# Hole shape: the same dead stub against a warmup that swallows
+# kubectl failures reports success — the evidence that only the loud
+# exhaustion above gates the database. (Always passes; it documents
+# the hole the negative probe closes.)
+SWALLOW_BODY="$(mktemp "$STUBK/swallow.XXXXXX")"
+{
+  echo 'set -uo pipefail'
+  echo 'WARMUP_ATTEMPTS=3'
+  echo 'WARMUP_INTERVAL=0'
+  echo 'WARMUP_CALL_TIMEOUT=5'
+  echo "K=$STUBK/kubectl"
+  k8s_warmup_body "$K8S_SH" | sed 's/|| return 1/|| true/g'
+} >"$SWALLOW_BODY"
+swallow_state="$(mktemp -d "$STUBK/state.XXXXXX")"
+swallow_out="$(timeout 60 env KUBECTL_STUB_STATE="$swallow_state" KUBECTL_STUB_MODE=fail \
+  bash "$SWALLOW_BODY" 2>&1)"
+swallow_st=$?
+if [[ $swallow_st -ne 0 ]] || [[ $swallow_out != *"warmup ok"* ]]; then
+  FAIL=$((FAIL + 1))
+  echo "FAIL: hole-shape replay: swallowing warmup should succeed while kubectl fails (status $swallow_st, out: $swallow_out)"
+else
+  PASS=$((PASS + 1))
+fi
 
 echo "readiness-guard tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -21,6 +21,13 @@ import time
 from pathlib import Path
 
 
+#: Delay for refiring a caller-owned one-shot timer that expired while a
+#: run owned ITIMER_REAL. Any positive value fires on a near-immediate
+#: tick; zero would disarm instead of firing, which is the silent-drop
+#: bug this constant exists to prevent.
+_OUTER_EXPIRED_REARM_SECS = 0.01
+
+
 class HelperTimeout(Exception):
     """In-process guard timeout: the helper hung instead of failing."""
 
@@ -86,12 +93,27 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
         if use_alarm:
             signal.alarm(0)
             delay, interval = old_timer
-            restore = max(0.0, delay - (time.monotonic() - started))
+            restore = delay - (time.monotonic() - started)
+            # The caller's handler goes back before any timer is armed:
+            # a refired outer timer must reach the caller, never this
+            # run's (now stale) _on_alarm.
+            signal.signal(signal.SIGALRM, old_handler)
             if restore > 0.0 or interval > 0.0:
-                signal.setitimer(signal.ITIMER_REAL, restore or interval, interval)
+                signal.setitimer(
+                    signal.ITIMER_REAL,
+                    restore if restore > 0.0 else interval,
+                    interval,
+                )
+            elif delay > 0.0:
+                # The caller's one-shot expired while this run owned the
+                # timer: refire it immediately instead of dropping it
+                # silently (the pre-fix shape disarmed it with 0.0 and
+                # the caller never learned its deadline had passed).
+                signal.setitimer(
+                    signal.ITIMER_REAL, _OUTER_EXPIRED_REARM_SECS, 0.0
+                )
             else:
                 signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
-            signal.signal(signal.SIGALRM, old_handler)
         sys.stdin = old_stdin
         os.environ.clear()
         os.environ.update(old_environ)

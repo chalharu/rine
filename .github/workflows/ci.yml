@@ -231,7 +231,7 @@ jobs:
         working-directory: e2e
         env:
           GOTOOLCHAIN: auto
-        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases|TestResolvePerfPhasesExplicitEmpty|TestParseTxnWideShapeKnobs|TestRetryReady.*)$' .
+        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases|TestResolvePerfPhasesExplicitEmpty|TestParseTxnWideShapeKnobs|TestRetryReady.*|TestReadyRound.*)$' .
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log
