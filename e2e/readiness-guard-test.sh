@@ -569,19 +569,21 @@ printf '\n  env: {NOT_A_KNOB: "1"}\n' >>"$BAREFLOW_CI"
 neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # Unscannable-carrier reject (TASK-25 follow-up): the knob scan is a
 # textual scan, so a knob assembled at runtime (variable expansion or
-# concatenation, e.g. `export ${K}_ATTEMPTS=100`) or smuggled through
-# a YAML alias (`<<: *common`, `env: *preset`) carries no knob literal
-# and can never match. These carriers are enumerable, so the forms
-# themselves are rejected loudly instead of sailing through silently.
-# Anchors as such stay allowed: ci.yml legitimately uses `&checkout`
-# / `*checkout` as sequence items — only the alias-smuggling shapes
-# (merge keys, aliases as mapping values) and the shell carriers
-# (`eval`, `${!` indirection) are rejected. Pure: prints offending
-# `line:content` hits, nothing when clean.
+# concatenation, e.g. `export ${K}_ATTEMPTS=100`, `source ./env.sh`,
+# `declare -n`) or smuggled through a YAML alias (`<<: *common`,
+# `env: *preset`) carries no knob literal and can never match. These
+# carriers are enumerable, so the forms themselves are rejected loudly
+# instead of sailing through silently. Anchors as such stay allowed:
+# ci.yml legitimately uses `&checkout` / `*checkout` as sequence
+# items — only the alias-smuggling shapes (merge keys, aliases as
+# mapping values, including `_`- or digit-leading anchor names) and
+# the shell carriers (`eval`, `${!` indirection, `source`/dot-source,
+# `declare -n` namerefs, `export $NAME`) are rejected. Pure: prints
+# offending `line:content` hits, nothing when clean.
 ci_unscannable_forms() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE '<<:|:[[:space:]]*\*[A-Za-z]|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|\$\{!' "$ci"
+  grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|[$][{]!|(^|[;&|:])[[:space:]]*source([[:space:]]|$)|(^|[;&|:])[[:space:]]*[.][[:space:]]+\S|declare[[:space:]]+[^;&|]*-[A-Za-z]*n|export[[:space:]]+[$]' "$ci"
 }
 export -f ci_unscannable_forms
 carrier_hits="$(ci_unscannable_forms "$CI_YML" 2>&1)" || true
@@ -637,9 +639,41 @@ INDIRECT_CI="$(mktemp "$STUBS/ci-indirect.XXXXXX")"
 cp "$CI_YML" "$INDIRECT_CI"
 printf "          run: export \${!PREFIX_*}\n" >>"$INDIRECT_CI"
 neg_carrier_fixture "indirect-expansion carrier is rejected" "\${!" "$INDIRECT_CI"
-# Accepted residual, pinned at its boundary: a fully variable-built
-# line with no knob literal AND none of the carrier syntaxes above
-# (e.g. `echo "$A" >> $GITHUB_ENV` assembled across lines) has no
+# Anchor names may legally start with `_` or a digit, so the carrier
+# reject must not assume a leading letter (the letter-only shape
+# sails past both).
+USCORE_CI="$(mktemp "$STUBS/ci-uscore.XXXXXX")"
+cp "$CI_YML" "$USCORE_CI"
+printf '          env: *_preset_env\n' >>"$USCORE_CI"
+neg_carrier_fixture "underscore-leading alias carrier is rejected" "*_preset_env" "$USCORE_CI"
+DIGIT_CI="$(mktemp "$STUBS/ci-digit.XXXXXX")"
+cp "$CI_YML" "$DIGIT_CI"
+printf '          env: *2preset\n' >>"$DIGIT_CI"
+neg_carrier_fixture "digit-leading alias carrier is rejected" "*2preset" "$DIGIT_CI"
+# Sourced files and namerefs assemble the environment off-scan:
+# `source`/dot-source can set any knob from an unlisted file and
+# `declare -n` aliases one name onto another, all with no knob
+# literal on the ci.yml line. All three are rejected loudly.
+SOURCE_CI="$(mktemp "$STUBS/ci-source.XXXXXX")"
+cp "$CI_YML" "$SOURCE_CI"
+printf '          run: source ./env.sh\n' >>"$SOURCE_CI"
+neg_carrier_fixture "source carrier is rejected" "source ./env.sh" "$SOURCE_CI"
+DOTSRC_CI="$(mktemp "$STUBS/ci-dotsrc.XXXXXX")"
+cp "$CI_YML" "$DOTSRC_CI"
+printf '          run: . ./env.sh\n' >>"$DOTSRC_CI"
+neg_carrier_fixture "dot-source carrier is rejected" ". ./env.sh" "$DOTSRC_CI"
+DECLNAREF_CI="$(mktemp "$STUBS/ci-declnref.XXXXXX")"
+cp "$CI_YML" "$DECLNAREF_CI"
+printf '          run: declare -n ref=WARMUP_X\n' >>"$DECLNAREF_CI"
+neg_carrier_fixture "declare-nameref carrier is rejected" "declare -n" "$DECLNAREF_CI"
+EXPDOLLAR_CI="$(mktemp "$STUBS/ci-expdollar.XXXXXX")"
+cp "$CI_YML" "$EXPDOLLAR_CI"
+printf "          run: export \$KNOB_NAME=100\n" >>"$EXPDOLLAR_CI"
+neg_carrier_fixture "indirect-export carrier is rejected" 'export $' "$EXPDOLLAR_CI"
+# Accepted residual, pinned at its boundary: fully variable-built
+# content with no knob literal AND none of the carrier syntaxes above
+# (e.g. `echo "$A" >> $GITHUB_ENV` where the payload is assembled
+# across lines, so even the carrier line carries no marker) has no
 # single-line marker for any textual scan. ci.yml is one short file
 # and every change is PR-reviewed, so such a construction would be
 # positive evidence in the diff itself; the scan contract covers every
