@@ -55,6 +55,8 @@ jobs:
         run: |
           cargo build --locked -p rine
           RINE_BIN=./target/debug/rine bash scripts/env-knob-guard-test.sh
+      - name: readiness guard (stub etcdctl, no DB)
+        run: bash e2e/readiness-guard-test.sh
       - name: install taplo
         uses: taiki-e/install-action@v2.90.19
         with:
@@ -220,15 +222,16 @@ jobs:
             cat "$reference_dir/etcd.log"
             exit 1
           fi
-      # Overlap-window and phase-filter unit tests (no server needed, <1s):
-      # pin the OverwriteRead shared-window guarantee and the loud
-      # ETCD_PERF_PHASES / TxnWide-shape parsing next to the suite that
+      # Overlap-window, phase-filter, and readiness-retry unit tests (no
+      # server needed, <1s): pin the OverwriteRead shared-window
+      # guarantee, the loud ETCD_PERF_PHASES / TxnWide-shape parsing,
+      # and the bounded readiness retry driver next to the suite that
       # uses them.
       - name: overlap-window and phase-filter unit tests
         working-directory: e2e
         env:
           GOTOOLCHAIN: auto
-        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases|TestResolvePerfPhasesExplicitEmpty|TestParseTxnWideShapeKnobs)$' .
+        run: go test -mod=readonly -v -count=1 -timeout=2m -run '^(TestOverwriteReadWindowOverlap|TestOverwriteReadWindowPropagatesWriteError|TestParsePerfPhases|TestResolvePerfPhasesExplicitEmpty|TestParseTxnWideShapeKnobs|TestRetryReady.*)$' .
       - name: rine server log
         if: failure()
         run: cat /tmp/rine.log

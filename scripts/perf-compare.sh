@@ -41,6 +41,19 @@ RINE_PORT="${RINE_PORT-2379}"
 REF_PORT=12379
 RUNS="${RUNS:-3}"
 
+fail() {
+  echo "ERROR: $1" >&2
+  exit 1
+}
+
+# RINE_PORT shapes RINE_LISTEN for every run: an invalid value would
+# otherwise burn the 120s wait_port budget per start before failing.
+# Validate up front like perf-sweep-xe.sh does (set-but-empty is
+# malformed, never the default).
+if [[ ! $RINE_PORT =~ ^[0-9]+$ ]] || [[ ${#RINE_PORT} -gt 5 ]] || ((10#$RINE_PORT < 1 || 10#$RINE_PORT > 65535)); then
+  fail "RINE_PORT must be 1..65535, got $RINE_PORT"
+fi
+
 WORKDIR="$(mktemp -d)"
 trap 'kill "$RINEPID" 2>/dev/null || true; kill "$REFPID" 2>/dev/null || true; rm -rf "$WORKDIR"' EXIT
 RINEPID=""

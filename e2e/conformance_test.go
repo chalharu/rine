@@ -39,10 +39,7 @@ func runTarget(t *testing.T, endpoint string, run func(*testing.T, *clientv3.Cli
 	})
 	noError(t, err)
 	t.Cleanup(func() { noError(t, client.Close()) })
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	_, err = client.Get(ctx, "/rine-e2e/readiness")
-	cancel()
-	noError(t, err)
+	waitReady(t, client)
 
 	prefix := "/rine-e2e/" + rand.Text() + "/"
 	t.Cleanup(func() {

@@ -33,6 +33,7 @@ Usage: `coverage run --append
 scripts/perf-compare-aggregate-guard-test.py`.
 """
 
+import signal
 import sys
 import time
 from pathlib import Path
@@ -112,6 +113,17 @@ class HangingHelper:
     @staticmethod
     def main():
         time.sleep(30)
+        return 0
+
+
+class SlowHelper:
+    """Stub whose main() takes ~2s (inside the harness timeout): the
+    outer-alarm deduction pin measures that the restored delay lost
+    about those 2s."""
+
+    @staticmethod
+    def main():
+        time.sleep(2)
         return 0
 
 
@@ -340,6 +352,47 @@ def main() -> int:
     code, _, err = run_main(HangingHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=2)
     check("hanging helper times out", code == 124, f"(exit={code})")
     check("timeout names the cause", "timed out after 2s" in err, "")
+
+    # A pre-existing caller alarm survives run_main and is not
+    # postponed by it: the harness saves the ITIMER_REAL delay and the
+    # old handler and restores the remainder, instead of dropping the
+    # caller's timer with a bare alarm(0) or giving back the full saved
+    # delay after the run took its seconds. The survival pin (delay > 0)
+    # fails on the alarm(0) code; the deduction pin (delay lost ~2s
+    # over a 2s run, with 1s margins either side) fails on the
+    # no-deduction restore, which reads back ~30.0. POSIX-only like the
+    # harness timeout itself; the in-process timeout bounds the run.
+    if hasattr(signal, "SIGALRM"):
+        outer = []
+
+        def _outer(signum, frame):
+            outer.append(True)
+
+        prev_handler = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, _outer)
+        signal.setitimer(signal.ITIMER_REAL, 30.0)
+        code, _, _ = run_helper(aggregate, make_tsv(), {"RUNS": "1"})
+        delay, _ = signal.getitimer(signal.ITIMER_REAL)
+        handler_now = signal.getsignal(signal.SIGALRM)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        check(
+            "outer alarm survives run_main",
+            code == 0 and delay > 0,
+            f"(exit={code} delay={delay})",
+        )
+        check("outer handler restored", handler_now is _outer, "")
+        signal.signal(signal.SIGALRM, _outer)
+        signal.setitimer(signal.ITIMER_REAL, 30.0)
+        code, _, _ = run_main(SlowHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=10)
+        delay, _ = signal.getitimer(signal.ITIMER_REAL)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        check(
+            "outer alarm is not postponed",
+            code == 0 and 26.0 < delay < 29.5,
+            f"(exit={code} delay={delay})",
+        )
 
     if failures:
         print(f"guard: {len(failures)} check(s) failed", flush=True)

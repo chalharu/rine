@@ -50,10 +50,17 @@ revision() {
     ectl endpoint status -w json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["Status"]["header"]["revision"])'
 }
 
-echo "== readiness: member list =="
-MEMBERS="$(ectl member list)"
-echo "$MEMBERS" | grep -q "127.0.0.1:2379" || fail "member list" "127.0.0.1:2379" "$MEMBERS"
-PASS=$((PASS + 1)); echo "ok: member list"
+echo "== readiness: member list + DB warmup =="
+# DB-touching readiness with bounded retries (e2e/readiness.sh): the
+# member list alone never touches the database, so without this warmup
+# the first conformance put pays for first connection, schema init,
+# and pool warmup — past etcdctl's 5s deadline on a slow runner or XE.
+# TLS_* may be plain shell variables here; export them explicitly so the
+# child probe honors the same TLS identity as the ectl calls below.
+ENDPOINT="$EP" ETCDCTL="$CTL" \
+  TLS_CA="${TLS_CA:-}" TLS_CERT="${TLS_CERT:-}" TLS_KEY="${TLS_KEY:-}" \
+  bash "$(dirname "$0")/readiness.sh"
+PASS=$((PASS + 1)); echo "ok: readiness (member list + DB warmup)"
 
 echo "== put/get =="
 ectl put foo bar >/dev/null
@@ -83,7 +90,7 @@ get txkey
 
 EOF
 )"
-echo "$OUT" | grep -q "SUCCESS" || fail "txn success" "SUCCESS" "$OUT"
+grep -q "SUCCESS" <<<"$OUT" || fail "txn success" "SUCCESS" "$OUT"
 PASS=$((PASS + 1)); echo "ok: txn success"
 OUT="$(ectl txn <<EOF
 mod("txkey") = "0"
@@ -94,14 +101,14 @@ get txkey
 
 EOF
 )"
-echo "$OUT" | grep -q "FAILURE" || fail "txn failure" "FAILURE" "$OUT"
+grep -q "FAILURE" <<<"$OUT" || fail "txn failure" "FAILURE" "$OUT"
 PASS=$((PASS + 1)); echo "ok: txn failure"
 check "txn value" "v1" "$(ectl get txkey --print-value-only)"
 
 echo "== put --prev-kv =="
 ectl put pk v1 --prev-kv >/dev/null
 PREV_OUT="$(ectl put pk v2 --prev-kv)"
-echo "$PREV_OUT" | grep -q "^v1$" || fail "prev-kv" "v1" "$PREV_OUT"
+grep -q "^v1$" <<<"$PREV_OUT" || fail "prev-kv" "v1" "$PREV_OUT"
 PASS=$((PASS + 1)); echo "ok: prev-kv"
 check "prev-kv current" "v2" "$(ectl get pk --print-value-only)"
 
@@ -114,9 +121,11 @@ echo "== lease =="
 LEASE="$(ectl lease grant 100 | awk '{print $2}')"
 ectl put lk lv --lease="$LEASE" >/dev/null
 check "leased get" "lv" "$(ectl get lk --print-value-only)"
-ectl lease timetolive "$LEASE" --keys | grep -q "lk" || fail "timetolive keys" "lk" "$(ectl lease timetolive "$LEASE" --keys)"
+TIME_TO_LIVE="$(ectl lease timetolive "$LEASE" --keys)"
+grep -q "lk" <<<"$TIME_TO_LIVE" || fail "timetolive keys" "lk" "$TIME_TO_LIVE"
 PASS=$((PASS + 1)); echo "ok: timetolive keys"
-ectl lease list | grep -q "$LEASE" || fail "lease list" "$LEASE" "$(ectl lease list)"
+LEASE_LIST="$(ectl lease list)"
+grep -q "$LEASE" <<<"$LEASE_LIST" || fail "lease list" "$LEASE" "$LEASE_LIST"
 PASS=$((PASS + 1)); echo "ok: lease list"
 ectl lease revoke "$LEASE" >/dev/null
 check "revoked key gone" "" "$(ectl get lk --print-value-only)"
@@ -142,7 +151,8 @@ fi
 PASS=$((PASS + 1)); echo "ok: compacted rev errors"
 
 echo "== status =="
-ectl endpoint status | grep -q "127.0.0.1:2379" || fail "endpoint status" "endpoint" "$(ectl endpoint status)"
+ENDPOINT_STATUS="$(ectl endpoint status)"
+grep -q "127.0.0.1:2379" <<<"$ENDPOINT_STATUS" || fail "endpoint status" "endpoint" "$ENDPOINT_STATUS"
 PASS=$((PASS + 1)); echo "ok: endpoint status"
 
 echo "ALL $PASS CHECKS PASSED"

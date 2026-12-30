@@ -17,6 +17,7 @@ import io
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 
@@ -55,6 +56,7 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
             os.environ.pop(key, None)
     buf_out, buf_err = io.StringIO(), io.StringIO()
     use_alarm = hasattr(signal, "SIGALRM")
+    old_timer = (0.0, 0.0)
     if use_alarm:
 
         def _on_alarm(signum, frame):
@@ -63,6 +65,12 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
             )
 
         old_handler = signal.signal(signal.SIGALRM, _on_alarm)
+        # A caller may already own an alarm (an outer timeout): save its
+        # remaining delay/interval and give back what is left of it
+        # afterwards, instead of dropping it with a bare alarm(0) or
+        # postponing it by the time this run took.
+        old_timer = signal.getitimer(signal.ITIMER_REAL)
+        started = time.monotonic()
         signal.alarm(timeout)
     try:
         try:
@@ -77,6 +85,12 @@ def run_main(helper, tsv, env, clear_keys, timeout=10):
     finally:
         if use_alarm:
             signal.alarm(0)
+            delay, interval = old_timer
+            restore = max(0.0, delay - (time.monotonic() - started))
+            if restore > 0.0 or interval > 0.0:
+                signal.setitimer(signal.ITIMER_REAL, restore or interval, interval)
+            else:
+                signal.setitimer(signal.ITIMER_REAL, 0.0, 0.0)
             signal.signal(signal.SIGALRM, old_handler)
         sys.stdin = old_stdin
         os.environ.clear()

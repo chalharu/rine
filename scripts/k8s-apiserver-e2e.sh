@@ -28,6 +28,29 @@ RINE_BIN="${RINE_BIN:-./target/debug/rine}"
 RINE_ENDPOINT="${RINE_ENDPOINT:-127.0.0.1:2379}"
 APISERVER_PORT="${APISERVER_PORT:-16443}"
 
+# Warmup knobs are validated before anything else (no downloads, no
+# servers): a typo must fail here in seconds, never after minutes of
+# setup. Set-but-empty is malformed, never the default.
+WARMUP_ATTEMPTS="${WARMUP_ATTEMPTS-5}"
+WARMUP_INTERVAL="${WARMUP_INTERVAL-5}"
+WARMUP_CALL_TIMEOUT="${WARMUP_CALL_TIMEOUT-30}"
+if [[ ! $WARMUP_ATTEMPTS =~ ^[0-9]+$ ]] || ((10#$WARMUP_ATTEMPTS < 1 || 10#$WARMUP_ATTEMPTS > 60)); then
+  echo "ERROR: WARMUP_ATTEMPTS must be 1..60, got $WARMUP_ATTEMPTS" >&2
+  exit 1
+fi
+if [[ ! $WARMUP_INTERVAL =~ ^[0-9]+$ ]] || ((10#$WARMUP_INTERVAL < 0 || 10#$WARMUP_INTERVAL > 60)); then
+  echo "ERROR: WARMUP_INTERVAL must be 0..60, got $WARMUP_INTERVAL" >&2
+  exit 1
+fi
+if [[ ! $WARMUP_CALL_TIMEOUT =~ ^[0-9]+$ ]] || ((10#$WARMUP_CALL_TIMEOUT < 5 || 10#$WARMUP_CALL_TIMEOUT > 120)); then
+  echo "ERROR: WARMUP_CALL_TIMEOUT must be 5..120, got $WARMUP_CALL_TIMEOUT" >&2
+  exit 1
+fi
+# Worst-case budget: ATTEMPTS x (4 kubectl calls x CALL_TIMEOUT +
+# INTERVAL) — 5 x (120 + 5) = 625s, under half of the 30-minute k8s job
+# timeout (the budget pin in e2e/readiness-guard-test.sh enforces this
+# mechanically).
+
 WORKDIR="$(mktemp -d)"
 # Initialized before the trap: an early failure must not trip `set -u`
 # in the trap itself.
@@ -160,6 +183,38 @@ contexts:
 current-context: e2e
 EOF
 K="$WORKDIR/bin/kubectl"
+
+# --- 0. DB warmup through apiserver (bounded retry, loud on exhaustion) ---
+# /readyz and the rine TCP+/health gates never touch the database, so the
+# first real write pays for first connection, schema init, and pool
+# warmup — the same cold-start shape that flaked official-client e2e on
+# Oracle (TASK-23). Prove the apiserver->rine->DB path with a throwaway
+# ConfigMap round (create/read-back/delete in `default`, synchronous
+# apiserver+etcd deletes, cleaned every round so retries are idempotent)
+# before the suite proper. Namespaces are never used here: with no
+# kube-controller-manager running, namespace termination hangs.
+# (Knobs validated once at the top of this script, before downloads.)
+warm_round() {
+  timeout "$WARMUP_CALL_TIMEOUT" "$K" delete configmap rine-warmup-probe -n default --ignore-not-found >/dev/null 2>&1 || return 1
+  timeout "$WARMUP_CALL_TIMEOUT" "$K" create configmap rine-warmup-probe -n default --from-literal=k=v >/dev/null 2>&1 || return 1
+  [[ $(timeout "$WARMUP_CALL_TIMEOUT" "$K" get configmap rine-warmup-probe -n default -o jsonpath='{.data.k}' 2>/dev/null) == v ]] || return 1
+  timeout "$WARMUP_CALL_TIMEOUT" "$K" delete configmap rine-warmup-probe -n default >/dev/null 2>&1 || return 1
+  return 0
+}
+warm_ok=""
+for ((i = 1; i <= 10#$WARMUP_ATTEMPTS; i++)); do
+  if warm_round; then
+    warm_ok=1
+    echo "warmup ok: apiserver->rine->DB round $i/$WARMUP_ATTEMPTS"
+    break
+  fi
+  echo "warmup attempt $i/$WARMUP_ATTEMPTS failed, retrying in ${WARMUP_INTERVAL}s"
+  sleep "$WARMUP_INTERVAL"
+done
+if [[ -z $warm_ok ]]; then
+  echo "ERROR: DB warmup through apiserver failed after $WARMUP_ATTEMPTS attempt(s)" >&2
+  exit 1
+fi
 
 echo "--- 1. Namespace/ConfigMap/Secret CRUD ---"
 "$K" create namespace rinee2e
