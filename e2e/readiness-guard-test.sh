@@ -528,28 +528,31 @@ EOF
   fi
   return 0
 }
+# Shared knob for the override fixtures below (Sonar S1192: one
+# literal, not one per fixture/needle).
+OVERRIDE_KNOB="READINESS_ATTEMPTS"
 OVERRIDE_CI="$(mktemp "$STUBS/ci-override.XXXXXX")"
 sed '0,/^env:/s//env:\n  READINESS_ATTEMPTS: "100"/' "$CI_YML" >"$OVERRIDE_CI"
-neg_ci_fixture "block-mapping override is detected" "READINESS_ATTEMPTS" "$OVERRIDE_CI"
+neg_ci_fixture "block-mapping override is detected" "$OVERRIDE_KNOB" "$OVERRIDE_CI"
 FLOW_CI="$(mktemp "$STUBS/ci-flow.XXXXXX")"
 cp "$CI_YML" "$FLOW_CI"
 printf '\n  env: {READINESS_ATTEMPTS: "100"}\n' >>"$FLOW_CI"
-neg_ci_fixture "flow-mapping override is detected" "READINESS_ATTEMPTS" "$FLOW_CI"
+neg_ci_fixture "flow-mapping override is detected" "$OVERRIDE_KNOB" "$FLOW_CI"
 EXPORT_CI="$(mktemp "$STUBS/ci-export.XXXXXX")"
 cp "$CI_YML" "$EXPORT_CI"
 printf '          export READINESS_ATTEMPTS=100\n' >>"$EXPORT_CI"
-neg_ci_fixture "run-block export override is detected" "READINESS_ATTEMPTS" "$EXPORT_CI"
+neg_ci_fixture "run-block export override is detected" "$OVERRIDE_KNOB" "$EXPORT_CI"
 INLINE_CI="$(mktemp "$STUBS/ci-inline.XXXXXX")"
 cp "$CI_YML" "$INLINE_CI"
 printf '          run: READINESS_ATTEMPTS=100 bash e2e/readiness.sh\n' >>"$INLINE_CI"
-neg_ci_fixture "inline assignment override is detected" "READINESS_ATTEMPTS" "$INLINE_CI"
+neg_ci_fixture "inline assignment override is detected" "$OVERRIDE_KNOB" "$INLINE_CI"
 # A `$GITHUB_ENV` heredoc append (`KNOB<<EOF`) carries no `=` or `:`,
 # so the `[:=]`-only shape sails through while the job inherits the
 # override for every later step. The pre-fix shape exits 0 here.
 HEREDOC_CI="$(mktemp "$STUBS/ci-heredoc.XXXXXX")"
 cp "$CI_YML" "$HEREDOC_CI"
-printf '          echo "READINESS_ATTEMPTS<<EOF" >> "$GITHUB_ENV"\n' >>"$HEREDOC_CI"
-neg_ci_fixture "GITHUB_ENV heredoc override is detected" "READINESS_ATTEMPTS" "$HEREDOC_CI"
+printf "          echo \"%s<<EOF\" >> \"\$GITHUB_ENV\"\n" "$OVERRIDE_KNOB" >>"$HEREDOC_CI"
+neg_ci_fixture "GITHUB_ENV heredoc override is detected" "$OVERRIDE_KNOB" "$HEREDOC_CI"
 # A quoted `"env": {...}` flow mapping sails past the unquoted form
 # reject while packing the same unattributable override. The pre-fix
 # shape exits 0 here.
