@@ -609,8 +609,11 @@ if command -v python3 >/dev/null 2>&1; then
   # the clean-file pin below. Pure: prints offending lines, nothing
   # when clean.
   stray_probe_forms() {
-    local file="$1"
+    local file="$1" st
     grep -nE "$_CMP" "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE "^[0-9]+:[[:space:]]*_CMP='$_CMP'$" | sed -E -e "s:(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']: :g" -e "s/${_CMP}\(\)/ /g" | grep -E "$_CMP"
+    st=$?
+    ((st == 1)) && return 0
+    return "$st"
   }
   export -f stray_probe_forms
   PC_LISTENER_SECS=180
@@ -729,10 +732,14 @@ EOF
   # Excluded-looking prefixes must not hide a call either: the old
   # per-line exclusions dropped any line mentioning an assignment
   # (`PC_CALL="compare_probe"`) or a definition (`compare_probe() {`),
-  # so a call appended on the same line sailed through. Both shapes
-  # are built without literals so the fixture file alone carries them.
-  printf '%s="%s"; eval "%s \\"a\\""\n' \
-    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
+  # so a call appended on the same line sailed through. The assignment
+  # shape carries the literal `PC_CALL="compare_probe"` text the old
+  # exclusion dropped (a hole-fix: the old scan exits 0, this one
+  # exits 1) — assembled from two shell words so this file's own text
+  # never contains the contiguous literal; the definition shape is
+  # built without literals so the fixture file alone carries it.
+  printf '%s; eval "%s \\"a\\""\n' \
+    'PC_CALL="compare_''probe"' "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "assignment-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
   printf '%s() { eval "%s \\"a\\""; }\n' \
     "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
@@ -775,7 +782,8 @@ EOF
     printf '%s\n' "$content" >"$fix"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-hits="$(stray_probe_forms "$1")" || true
+hits="$(stray_probe_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: uncounted-probe scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: uncounted probe shape: [$hits]" >&2
 exit 1
@@ -801,7 +809,18 @@ EOF
     FAIL=$((FAIL + 1))
     echo "FAIL: loop-body call must count exactly 1 (executions exceed the count by design)" >&2
   fi
-  rm -f "$PC_LOOP_FIX"
+  # Execution proof for the loop residual: the single counted occurrence
+  # really runs three times (a stub probe records each execution, under
+  # `timeout` so a stuck loop fails instead of hanging the job).
+  PC_LOOP_RUN="$(mktemp)"
+  if RUNFILE="$PC_LOOP_RUN" timeout 10 bash -c "compare_probe() { printf \"x\\n\" >>\"\$RUNFILE\"; }; . \"\$1\"" _ "$PC_LOOP_FIX" \
+    && (( $(wc -l <"$PC_LOOP_RUN") == 3 )); then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: loop-body call must execute exactly 3 times (one counted occurrence, three executions)" >&2
+  fi
+  rm -f "$PC_LOOP_FIX" "$PC_LOOP_RUN"
   # Wrapper indirection (residual (d)): one countable definition-line
   # call executed through three wrapper invocations still counts 1 —
   # the name is assembled nowhere, so the occurrence scan stays blind
@@ -815,32 +834,51 @@ EOF
     FAIL=$((FAIL + 1))
     echo "FAIL: wrapper-mediated call must count exactly 1 (three executions, one countable occurrence)" >&2
   fi
-  rm -f "$PC_WRAP_FIX"
-  # Lock-in pin (passes pre- and post-fix): the value assigned to
-  # `_CMP` must name a function defined in this file — redefining the
-  # constant blinds every scan built from it, and renaming the
-  # definition orphans it. Both directions fail loudly here. The check
-  # reads the value out of the file (never compares two variables
+  # Execution proof for the wrapper residual: three wrapper invocations
+  # really execute the probe three times (same stub-recorder shape,
+  # under `timeout`).
+  PC_WRAP_RUN="$(mktemp)"
+  if RUNFILE="$PC_WRAP_RUN" timeout 10 bash -c "compare_probe() { printf \"x\\n\" >>\"\$RUNFILE\"; }; . \"\$1\"" _ "$PC_WRAP_FIX" \
+    && (( $(wc -l <"$PC_WRAP_RUN") == 3 )); then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: wrapper-mediated call must execute exactly 3 times (one counted occurrence, three executions)" >&2
+  fi
+  rm -f "$PC_WRAP_FIX" "$PC_WRAP_RUN"
+  # Constant-definition pin (passes pre- and post-fix): exactly one
+  # `_CMP='name'` line must exist, the value must be a plain identifier
+  # (never a regex — a value like `a.b` would match the wrong definition),
+  # and a function of exactly that name must be defined in this file.
+  # Redefining the constant, duplicating its definition, giving it a
+  # regex value, or renaming the function each fail loudly here. The
+  # check reads the value out of the file (never compares two variables
   # derived from the same constant, which is tautological) and runs
   # under `timeout` so a stuck read fails instead of hanging the job.
   cmp_def_matches() {
-    local file="$1" val
-    val="$(sed -n "s/^[[:space:]]*_CMP='\(.*\)'$/\1/p" "$file" | head -1)"
-    [[ -n $val ]] && grep -qE "^[[:space:]]*${val}\(\)" "$file"
+    local file="$1" val n
+    n="$(grep -cE "^[[:space:]]*_CMP='[^']*'$" "$file")"
+    ((n == 1)) || return 1
+    val="$(sed -n "s/^[[:space:]]*_CMP='\(.*\)'$/\1/p" "$file")"
+    [[ $val =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    grep -qE "^[[:space:]]*${val}\(\)([[:space:]]|\{)" "$file"
   }
   export -f cmp_def_matches
   if timeout 10 bash -c "cmp_def_matches \"\$1\"" _ "${BASH_SOURCE[0]:-$0}"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: shared probe-name constant must name a function defined in this file, got [$_CMP]" >&2
+    echo "FAIL: shared probe-name constant must be defined exactly once with a plain name matching a function defined in this file, got [$_CMP]" >&2
   fi
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
   # definition, and countable invocations — nothing uncounted may
   # hide here.
-  PC_STRAY_SELF="$(stray_probe_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
-  if [[ -z $PC_STRAY_SELF ]]; then
+  PC_STRAY_SELF="$(stray_probe_forms "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_STRAY_SELF_ST=$?
+  if ((PC_STRAY_SELF_ST != 0)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: uncounted-probe scan crashed on this file (status $PC_STRAY_SELF_ST): [$PC_STRAY_SELF]" >&2
+  elif [[ -z $PC_STRAY_SELF ]]; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -856,35 +894,258 @@ EOF
   # current shell (`then`/`do`/`else`/`if`/`while`/`until`/`elif`,
   # `!`/`time`/`eval`/`command`/`coproc`), and env-prefixed commands
   # (`FOO=1 $PC_CALL ...`, where a space separates the value from the
-  # command). Quoted data uses (`printf ...` args, the assignment)
-  # never sit in command position and stay clean — the `[$]`/`[{]`
-  # spellings keep the pattern itself free of an expandable `$VAR`
-  # token. Full-line comments are dropped BEFORE backslash
-  # continuations are joined: a data argument on a continuation line
-  # belongs to its logical line (`printf ...`), so it never looks
-  # command-positioned, while a command split across lines still joins
-  # into one flaggable command — and a call hiding behind a comment
-  # continuation can join a data argument into its logical line, but a
-  # trailing `\` inside a `#` comment does not continue (the comment
-  # eats its own backslash): joining is comment-aware, quote-aware
-  # (`#` inside quotes never starts a comment), and the next line then
-  # runs on its own and stays flaggable. `:` is a no-op builtin, never
-  # a command position (and `:`-led prose like `echo "x: $VAR"` is
+  # command). Quoted separators are masked before matching (a
+  # quote-aware pass turns `;`/`&`/`|`/`(`/`)` inside single quotes and
+  # inside double quotes — except `$(...)`/backquote execution
+  # contexts, which really run — into spaces), so quoted data uses
+  # (`echo "; $PC_CALL"`, `printf ...` args, the assignment) never sit
+  # in command position and stay clean — the `[$]`/`[{]` spellings keep
+  # the pattern itself free of an expandable `$VAR` token. Full-line
+  # comments are dropped BEFORE backslash continuations are joined: a
+  # data argument on a continuation line belongs to its logical line
+  # (`printf ...`), so it never looks command-positioned, while a
+  # command split across lines still joins into one flaggable
+  # command. Joining is comment-aware and quote-aware (`#` inside
+  # quotes never starts a comment), and a trailing `\` inside a `#`
+  # comment does not continue (the comment eats its own backslash) —
+  # the next line then runs on its own and stays flaggable. Joining is
+  # also parity-aware: an even trailing-backslash count (`printf x\\`)
+  # is an escaped backslash, not a continuation, so the next line
+  # stands alone and stays flaggable. `:` is a no-op builtin, never a
+  # command position (and `:`-led prose like `echo "x: $VAR"` is
   # data): it is not a trigger. Redirect prefixes (`2>/dev/null
-  # $PC_CALL ...`), `time -p`, and eval with a quoted span (`eval
-  # '$PC_CALL "a"'` — eval expands and runs its args) are command
-  # positions and must fail loudly. Direct assignment (`Y=$PC_CALL`,
-  # no space) carries no invocation marker and stays in the
-  # visible-in-review residual class, pinned clean. The child runs the
-  # REAL scan and must exit exactly 1 naming the variable; pre-fix (no
-  # scan) it exits 0 and the expectation goes red.
+  # $PC_CALL ...`), `time -p`, backquote spans (`` `$PC_CALL` `` —
+  # always executed unless single-quoted), `trap` actions
+  # (`trap '$PC_CALL ...' EXIT` runs at the signal; list modes
+  # `trap -l`/`-p` never execute and stay clean), empty-quote prefixes
+  # (`""$PC_CALL ...` joins into one executing word; `"" $PC_CALL`
+  # with a space is a plain argument and stays clean), and
+  # quote/backslash/`$IFS`-obfuscated eval (`e''val`, `eval --`,
+  # `eval$IFS...`, `'eval'` — normalization strips the disguise, then
+  # a plain `eval` + variable match applies; `eval "echo $PC_CALL"`
+  # runs echo, not the probe, and stays clean) are command positions
+  # and must fail loudly. `trap` flags only when the variable sits in
+  # command position inside the action (bare/quoted/braced word,
+  # command-position `eval` whose first argument is the variable, or a
+  # backquote span carrying it): a mere argument (`trap 'echo $PC_CALL'`
+  # — `echo` runs, the probe never does) stays clean. Direct assignment (`Y=$PC_CALL`, no space)
+  # carries no invocation marker and stays in the visible-in-review
+  # residual class, pinned clean. The child runs the REAL scan and
+  # must exit exactly 1 naming the variable; pre-fix (no scan) it
+  # exits 0 and the expectation goes red. Shapes already caught by the
+  # previous scan are lock-in pins (flag pre- and post-fix).
   var_call_forms() {
     local file="$1"
-    grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && /\\$/) { sub(/\\$/, "", line); next } print line; line = "" }' | grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))|eval[[:space:]]*[\"'][[:space:]]*([$]PC_CALL|[$][{]PC_CALL([}]|[^A-Za-z0-9_}][^}]*}))([^A-Za-z0-9_]|$)"
+    { grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && match($0, /\\+$/)) { if (length(substr($0, RSTART)) % 2 == 1) { sub(/\\$/, "", line); next } } print line; line = "" }' | python3 -c '
+import sys
+SEPS = set(";|&()")
+QSEPS = set(";|&()=")
+def mask_line(s):
+    out = []
+    stack = ["code"]
+    i = 0
+    n = len(s)
+    DQ = chr(34)
+    SQ = chr(39)
+    BQ = chr(96)
+    BS = chr(92)
+    while i < n:
+        c = s[i]
+        mode = stack[-1]
+        if mode == "sq":
+            if c == SQ:
+                out.append(c)
+                stack.pop()
+            elif c in QSEPS:
+                out.append(" ")
+            else:
+                out.append(c)
+            i += 1
+        elif mode == "bq":
+            if c == BS and i + 1 < n:
+                out.append(c)
+                out.append(s[i + 1])
+                i += 2
+            elif c == BQ:
+                out.append(c)
+                stack.pop()
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        elif mode == "dq":
+            if c == BS and i + 1 < n:
+                out.append(c)
+                out.append(s[i + 1])
+                i += 2
+            elif c == DQ:
+                out.append(c)
+                stack.pop()
+                i += 1
+            elif c == BQ:
+                out.append(c)
+                stack.append("bq")
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "(":
+                out.append(c)
+                out.append("(")
+                stack.append("code")
+                i += 2
+            elif c in QSEPS:
+                out.append(" ")
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        else:
+            if c == BS and i + 1 < n:
+                out.append(c)
+                out.append(s[i + 1])
+                i += 2
+            elif c == SQ:
+                out.append(c)
+                stack.append("sq")
+                i += 1
+            elif c == DQ:
+                out.append(c)
+                stack.append("dq")
+                i += 1
+            elif c == BQ:
+                out.append(c)
+                stack.append("bq")
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "(":
+                out.append(c)
+                out.append("(")
+                stack.append("code")
+                i += 2
+            elif c == ")" and len(stack) > 1:
+                out.append(c)
+                stack.pop()
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+    return "".join(out)
+for line in sys.stdin:
+    sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
+' |
+grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"\"|'')*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))([^A-Za-z0-9_]|$)"
+      SCAN_TARGET="$file" python3 <<'PYEOF'
+import os, re
+path = os.environ["SCAN_TARGET"]
+VM = "$" + "PC_CALL"
+VB = "${" + "PC_CALL"
+text = open(path).read().split("\n")
+pos = r"(?:^|[;&|(){}:]|!(?=\s)|\$\(|(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_]))"
+p_evalvar = re.compile(pos + r"""\s*eval(?:\s+--)?\s*["']?\s*(?:[$]PC_CALL|[$][{]PC_CALL)""")
+p_trap = re.compile(r"""\btrap(?:\s+--)?\s+""")
+def commented(line):
+    q = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q:
+            if c == "\\":
+                i += 1
+            elif c == q:
+                q = ""
+        elif c == "\"" or c == chr(39):
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            return True
+        i += 1
+    return False
+def norm(s):
+    s = s.replace("${IFS}", " ").replace("$IFS", " ")
+    out = ""
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s) and s[i + 1] != " ":
+            out += s[i + 1]
+            i += 2
+        elif c == "\"" or c == chr(39):
+            i += 1
+        else:
+            out += c
+            i += 1
+    return out
+def backquote_hit(line):
+    sq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if sq:
+            if c == chr(39):
+                sq = False
+            i += 1
+        elif c == chr(39):
+            sq = True
+            i += 1
+        elif c == chr(96):
+            j = i + 1
+            while j < n:
+                if line[j] == "\\":
+                    j += 2
+                elif line[j] == chr(96):
+                    break
+                else:
+                    j += 1
+            span = line[i:j]
+            if VM in span or VB in span:
+                return True
+            i = j + 1 if j < n else n
+        else:
+            i += 1
+    return False
+VES = "\\$" + "PC_CALL"
+VEB = "\\${" + "PC_CALL"
+p_trapcmd = re.compile(r"(?:^|[;&|()])\s*[\"']?\s*(?:" + VES + "|" + VEB + r"\}?|eval(?:\s+--)?\s*[\"']?\s*(?:" + VES + "|" + VEB + r"\}?))")
+def trap_action(line):
+    m = p_trap.search(line)
+    if not m:
+        return ""
+    rest = line[m.end():]
+    if re.match(r"""\s*(-|""|'')(\s|$)""", rest):
+        return ""
+    if re.match(r"""\s*-[lLp](\s|$)""", rest):
+        return ""
+    return rest
+buf = ""
+start = 0
+for num, line in enumerate(text, 1):
+    if not buf:
+        start = num
+        buf = line
+    else:
+        buf += line
+    cur = line
+    m = re.search(r"""\\+$""", cur)
+    if m and len(m.group(0)) % 2 == 1 and not commented(cur):
+        buf = buf[:-1]
+        continue
+    if not re.match(r"""^[ \t]*#""", buf):
+        nl = norm(buf)
+        if p_evalvar.search(nl):
+            print("%d:%s" % (start, buf))
+        elif backquote_hit(buf):
+            print("%d:%s" % (start, buf))
+        else:
+            act = trap_action(buf)
+            if p_trapcmd.search(act) or backquote_hit(act):
+                print("%d:%s" % (start, buf))
+    buf = ""
+PYEOF
+    }
   }
   export -f var_call_forms
-  PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
-  if [[ -z $PC_VAR_SELF ]]; then
+  PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
+  if ((PC_VAR_SELF_ST != 0)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: indirect-invocation scan crashed on this file (status $PC_VAR_SELF_ST): [$PC_VAR_SELF]" >&2
+  elif [[ -z $PC_VAR_SELF ]]; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -967,6 +1228,37 @@ EOF
     "$(printf 'eval '\''%cPC_CALL "a"'\''' '$')"
   var_probe_case "eval double-quoted variable call is rejected" \
     "$(printf 'eval "%cPC_CALL \\"a\\""' '$')"
+  # Obfuscated-eval shapes (all execute the variable; the previous scan
+  # only matched a literal `eval` word, so these are hole-fixes that
+  # exit 0 pre-fix and exit 1 naming the variable post-fix).
+  var_probe_case "quote-split eval variable call is rejected" \
+    "$(printf 'e%c%cval %cPC_CALL "a"' "'" "'" '$')"
+  var_probe_case "eval-dashdash variable call is rejected" \
+    "$(printf 'eval -- %cPC_CALL "a"' '$')"
+  var_probe_case "eval-IFS-joined variable call is rejected" \
+    "$(printf 'eval%cIFS%cPC_CALL "a"' '$' '$')"
+  # Backquote and trap positions (both execute; hole-fixes).
+  var_probe_case "backquoted variable call is rejected" \
+    "$(printf 'echo \x60%cPC_CALL "a"\x60' '$')"
+  var_probe_case "trap-action variable call is rejected" \
+    "$(printf 'trap '\''%cPC_CALL "a"'\'' EXIT' '$')"
+  # Empty-quote prefix (hole-fix: joins into one executing word).
+  var_probe_case "empty-quote-prefixed variable call is rejected" \
+    "$(printf '\"\"%cPC_CALL "a"' '$')"
+  # Quoted-eval spelling (lock-in: the previous scan already flags the
+  # `eval'...` span; pins that behavior).
+  var_probe_case "single-quoted eval word variable call is rejected" \
+    "$(printf '%ceval%c %cPC_CALL "a"' "'" "'" '$')"
+  # Even-backslash continuation (hole-fix: an even trailing-backslash
+  # count is an escaped backslash, not a continuation — the previous
+  # joiner merged the lines and the standalone call went silent).
+  var_probe_case "even-backslash standalone call is rejected" \
+    "$(printf 'printf x\\\\\n  %cPC_CALL "a"' '$')"
+  # Mid-line comment continuation (lock-in: the previous joiner never
+  # joined comment lines at all, so the standalone call already
+  # flagged; pins that the comment-aware joiner keeps it standalone).
+  var_probe_case "comment-continuation standalone call is rejected" \
+    "$(printf 'printf x # comment \\\n  %cPC_CALL "a"' '$')"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
@@ -979,7 +1271,8 @@ EOF
     printf '%s\n' "$content" >"$fix"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-hits="$(var_call_forms "$1")" || true
+hits="$(var_call_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: indirect-invocation scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: indirect probe invocation: [$hits]" >&2
 exit 1
@@ -996,6 +1289,30 @@ EOF
   }
   var_clean_case "direct assignment stays clean" \
     "$(printf 'Y=%cPC_CALL' '$')"
+  # Quoted-separator data (the masking pass turns quoted `;`/`&`/`|`/
+  # `(`/`)` into spaces, so these never sit in command position).
+  var_clean_case "quoted-semicolon data stays clean" \
+    "$(printf 'echo \"; %cPC_CALL\" \"a\"' '$')"
+  var_clean_case "quoted-pipe data stays clean" \
+    "$(printf 'echo \"a|%cPC_CALL\"' '$')"
+  var_clean_case "quoted-paren data stays clean" \
+    "$(printf 'echo \"(%cPC_CALL)\"' '$')"
+  var_clean_case "single-quoted separator data stays clean" \
+    "$(printf 'echo \x27; %cPC_CALL\x27' '$')"
+  # Trap list modes and single-quoted backquotes never execute.
+  var_clean_case "trap-print mode stays clean" \
+    "trap -p"
+  var_clean_case "trap-list mode stays clean" \
+    "trap -l"
+  # A trap action that only passes the variable as an argument
+  # (`echo` runs; the probe itself never executes).
+  var_clean_case "trap echo-argument stays clean" \
+    "$(printf 'trap \x27echo %cPC_CALL\x27 EXIT' '$')"
+  var_clean_case "single-quoted backquote data stays clean" \
+    "$(printf 'echo \x27\x60%cPC_CALL\x60\x27' '$')"
+  # Empty quotes plus a space separate the command from its argument.
+  var_clean_case "spaced empty-quote argument stays clean" \
+    "$(printf '\"\" %cPC_CALL \"a\"' '$')"
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then
     FAIL=$((FAIL + 1))
