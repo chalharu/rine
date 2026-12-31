@@ -1004,10 +1004,19 @@ carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns i
 # flow hit the probe is meant to prove absent.
 RESIDUAL_CI="$(mktemp "$STUBS/ci-residual.XXXXXX")"
 cp "$CI_YML" "$RESIDUAL_CI"
-printf "          run: echo \"\$A\" >> \$GITHUB_ENV\n" >>"$RESIDUAL_CI"
-printf '          run: command -v source\n' >>"$RESIDUAL_CI"
-printf '          run: date | read\n' >>"$RESIDUAL_CI"
-residual_out="$(timeout 30 bash -c 'k="$(ci_knob_overrides "$1" 2>&1)" || true; f="$(ci_flow_env_forms "$1" 2>&1)" || true; c="$(ci_unscannable_forms "$1" 2>&1)" || true; hits="$k$f$c"; [[ -z $hits ]]' bash "$RESIDUAL_CI" 2>&1)"
+{
+printf "          run: echo \"\$A\" >> \$GITHUB_ENV\n"
+printf '          run: command -v source\n'
+printf '          run: date | read\n'
+} >>"$RESIDUAL_CI"
+residual_script="$(mktemp "$STUBS/residual.XXXXXX")"
+cat >"$residual_script" <<'EOF'
+k="$(ci_knob_overrides "$1" 2>&1)" || true
+f="$(ci_flow_env_forms "$1" 2>&1)" || true
+c="$(ci_unscannable_forms "$1" 2>&1)" || true
+hits="$k$f$c"; [[ -z $hits ]]
+EOF
+residual_out="$(timeout 30 bash "$residual_script" "$RESIDUAL_CI" 2>&1)"
 residual_st=$?
 if ((residual_st != 0)); then
   FAIL=$((FAIL + 1))
