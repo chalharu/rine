@@ -584,19 +584,95 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # the shell carriers (`eval`, `${!` indirection, `source`/dot-source
 # in any statement position — line start, `;{}&|()` separators,
 # `then`/`do`/`else`/`if`/`elif`/`while`/`until`, `!`/`command`/
-# `builtin`/`time` prefixes — and in quote/backslash/`$IFS`-obfuscated
-# spellings, `declare`/`typeset`/`local` namerefs (`-n`) and exports
-# (`-x`, with optional `--`), `printf -v` and `readonly` assignments,
-# `export $NAME` and quoted `export "K=V"` / `export 'K=V'` (with
-# optional `--`)) are rejected. Full-line `#` comments are dropped
-# first, so prose mentioning these words (e.g. `above). The`) never
-# counts — only code positions do. Pure: prints `line:content` hits,
-# nothing when clean.
+# `builtin`/`time`/`coproc` prefixes, `$(...)` substitution, env
+# (`FOO=1 source ...`) and redirect (`2>/dev/null source ...`)
+# prefixes, and `read` assignments — plus `declare`/`typeset`/`local`
+# namerefs (`-n`) and exports (`-x`, with optional `--`), `printf -v`
+# and `readonly` assignments, `export $NAME` and quoted
+# `export "K=V"` / `export 'K=V'` (with optional `--`)) are rejected.
+# Quote/backslash/`$IFS` obfuscation (`e""val`, `s\ource`, `'.'`,
+# `"printf"`, `sou''rce`, `source$IFS`) and continuation-split words
+# (`sou\` + `rce`) are caught by a normalization branch: lines are
+# joined comment-aware (a `\` inside a `#` comment does not continue),
+# quotes/single-backslashes are stripped and `$IFS` becomes a space,
+# then plain words match — the raw word-boundary spellings stay as
+# defense in depth. `command -v`/`-V` (describe-only, never executes)
+# stays clean, as does a literal-name assignment (`export FOO='bar'`,
+# `let FOO=1+2`, `FOO=source`): those carry the knob literal, so the
+# KNOB scan owns them (pinned by the split pins below). Full-line `#`
+# comments are dropped, so prose mentioning these words (e.g.
+# `above). The`) never counts — only code positions do. Pure: prints
+# `line:content` hits, nothing when clean.
 ci_unscannable_forms() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|[$][{]!|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$ci"
-    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$ci"; } | grep -vE '^[0-9]+:[[:space:]]*#'
+  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|[$][{]!|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$ci"
+    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$ci"
+    SCAN_TARGET="$ci" python3 <<'PYEOF'
+import os, re
+path = os.environ["SCAN_TARGET"]
+text = open(path).read().split("\n")
+pos = r"(?:^|[;&|(){}:`]|!(?=\s)|\$\(|(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_]))"
+p_cmd = re.compile(pos + r"\s*(?:eval|source)(?=\s|$)|" + pos + r"\s*\.(?=\s|$)")
+p_env = re.compile(r"(?:^|[;&|(){}:])\s*[A-Za-z_][A-Za-z0-9_]*=[^;&|]*\s+(?:eval|source|\.|read)(?=\s|$)")
+p_red = re.compile(r"(?:^|[;&|(){}:])\s*[0-9]*[<>]+\S*\s+(?:eval|source|\.|read)(?=\s|$)")
+sep = r"(?:^|[;&|(){}:`]|!(?=\s)|\$\()"
+kw = r"(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_])"
+pos2 = r"(?:" + sep + "|" + kw + ")"
+p_decl = re.compile(r"(?<![A-Za-z0-9_=-])(?:declare|typeset|local)(?:\s+--)?\s+[^;&|]*-[A-Za-z]*[nx]|(?<![A-Za-z0-9_=-])(?:declare|typeset|local|readonly)(?:\s+--)?\s+[^;&|]*=")
+p_expdyn = re.compile(r"(?<![A-Za-z0-9_=-])export(?:\s+--)?\s+(?:[$]|[^;&|]*[$])")
+p_printf = re.compile(pos + r"\s*printf\s+-[A-Za-z]*v")
+p_read = re.compile(r"run:\s*read\b|" + pos2 + r"\s*read(?=\s+\S)")
+def commented(line):
+    q = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if q:
+            if c == "\\":
+                i += 1
+            elif c == q:
+                q = ""
+        elif c == "\"" or c == chr(39):
+            q = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;&|()"):
+            return True
+        i += 1
+    return False
+def norm(s):
+    s = s.replace("${IFS}", " ").replace("$IFS", " ")
+    out = ""
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s) and s[i + 1] != " ":
+            out += s[i + 1]
+            i += 2
+        elif c == "\"" or c == chr(39):
+            i += 1
+        else:
+            out += c
+            i += 1
+    return out
+buf = ""
+start = 0
+for n, line in enumerate(text, 1):
+    if not buf:
+        start = n
+        buf = line
+    else:
+        buf += line
+    cur = line
+    if cur.endswith("\\") and not commented(cur):
+        buf = buf[:-1]
+        continue
+    if not re.match(r"^[ \t]*#", buf):
+        nl = norm(buf)
+        if p_cmd.search(nl) or p_env.search(nl) or p_red.search(nl) or p_read.search(nl) or p_decl.search(nl) or p_expdyn.search(nl) or p_printf.search(nl):
+            print("%d:%s" % (start, buf))
+    buf = ""
+PYEOF
+  } | grep -vE '^[0-9]+:[[:space:]]*#'
   return 0
 }
 export -f ci_unscannable_forms
@@ -800,27 +876,137 @@ EXPDDQ_CI="$(mktemp "$STUBS/ci-expddq.XXXXXX")"
 cp "$CI_YML" "$EXPDDQ_CI"
 printf '          run: export -- "RINE_WARMUP_X=1"\n' >>"$EXPDDQ_CI"
 neg_carrier_fixture "dashdash quoted-export carrier is rejected" 'export -- "' "$EXPDDQ_CI"
+# Obfuscation and extended positions (TASK-25 round 6): quote/backslash/
+# `$IFS` spellings, continuation-split words, `coproc`/`command`
+# positions, `time -p`, env/redirect-prefixed sources, `read`
+# assignments, and `$(...)` evals all execute with no knob literal, so
+# each must fail loudly. Pre-fix shapes (raw word scan only) exit 0 on
+# the previous scan; the status-1 expectation goes red there and green
+# here.
+QQEVAL_CI="$(mktemp "$STUBS/ci-qqeval.XXXXXX")"
+cp "$CI_YML" "$QQEVAL_CI"
+printf '          run: e""val "export ${K}_ATTEMPTS=100"\n' >>"$QQEVAL_CI"
+neg_carrier_fixture "double-quote-split eval carrier is rejected" 'e""val' "$QQEVAL_CI"
+WBSRC_CI="$(mktemp "$STUBS/ci-wbsrc.XXXXXX")"
+cp "$CI_YML" "$WBSRC_CI"
+printf '          run: s\\ource ./env.sh\n' >>"$WBSRC_CI"
+neg_carrier_fixture "mid-word backslash source carrier is rejected" 's\ource' "$WBSRC_CI"
+DQSRC_CI="$(mktemp "$STUBS/ci-dqsrc.XXXXXX")"
+cp "$CI_YML" "$DQSRC_CI"
+printf "          run: '.' ./env.sh\n" >>"$DQSRC_CI"
+neg_carrier_fixture "single-quoted dot-source carrier is rejected" "'.'" "$DQSRC_CI"
+DQDOTSRC_CI="$(mktemp "$STUBS/ci-dqdotsrc.XXXXXX")"
+cp "$CI_YML" "$DQDOTSRC_CI"
+printf '          run: "." ./env.sh\n' >>"$DQDOTSRC_CI"
+neg_carrier_fixture "double-quoted dot-source carrier is rejected" '"."' "$DQDOTSRC_CI"
+ENVSRC_CI="$(mktemp "$STUBS/ci-envsrc.XXXXXX")"
+cp "$CI_YML" "$ENVSRC_CI"
+printf '          run: FOO=1 source ./env.sh\n' >>"$ENVSRC_CI"
+neg_carrier_fixture "env-prefixed source carrier is rejected" "FOO=1 source" "$ENVSRC_CI"
+REDIRSRC_CI="$(mktemp "$STUBS/ci-redirsrc.XXXXXX")"
+cp "$CI_YML" "$REDIRSRC_CI"
+printf '          run: 2>/dev/null source ./env.sh\n' >>"$REDIRSRC_CI"
+neg_carrier_fixture "redirect-prefixed source carrier is rejected" "2>/dev/null source" "$REDIRSRC_CI"
+CONTSRC_CI="$(mktemp "$STUBS/ci-contsrc.XXXXXX")"
+cp "$CI_YML" "$CONTSRC_CI"
+printf '          run: sou\\\n' >>"$CONTSRC_CI"
+printf 'rce ./env.sh\n' >>"$CONTSRC_CI"
+neg_carrier_fixture "continuation-split source carrier is rejected" "source ./env.sh" "$CONTSRC_CI"
+COPSRC_CI="$(mktemp "$STUBS/ci-copsrc.XXXXXX")"
+cp "$CI_YML" "$COPSRC_CI"
+printf '          run: coproc source ./env.sh\n' >>"$COPSRC_CI"
+neg_carrier_fixture "coproc-position source carrier is rejected" "coproc source" "$COPSRC_CI"
+CMDSRC_CI="$(mktemp "$STUBS/ci-cmdsrc.XXXXXX")"
+cp "$CI_YML" "$CMDSRC_CI"
+printf '          run: command source ./env.sh\n' >>"$CMDSRC_CI"
+neg_carrier_fixture "command-position source carrier is rejected" "command source" "$CMDSRC_CI"
+TIMEPSRC_CI="$(mktemp "$STUBS/ci-timepsrc.XXXXXX")"
+cp "$CI_YML" "$TIMEPSRC_CI"
+printf '          run: time -p source ./env.sh\n' >>"$TIMEPSRC_CI"
+neg_carrier_fixture "time-p source carrier is rejected" "time -p source" "$TIMEPSRC_CI"
+READSRC_CI="$(mktemp "$STUBS/ci-readsrc.XXXXXX")"
+cp "$CI_YML" "$READSRC_CI"
+printf '          run: read -r RINE_WARMUP_X\n' >>"$READSRC_CI"
+neg_carrier_fixture "read-assignment carrier is rejected" "read -r" "$READSRC_CI"
+QDECL_CI="$(mktemp "$STUBS/ci-qdecl.XXXXXX")"
+cp "$CI_YML" "$QDECL_CI"
+printf "          run: dec''lare -x RINE_WARMUP_X=1\n" >>"$QDECL_CI"
+neg_carrier_fixture "quote-split declare carrier is rejected" "dec''lare" "$QDECL_CI"
+QEXP_CI="$(mktemp "$STUBS/ci-qexp.XXXXXX")"
+cp "$CI_YML" "$QEXP_CI"
+printf "          run: expo''rt \$KNOB_NAME=100\n" >>"$QEXP_CI"
+neg_carrier_fixture "quote-split dynamic-export carrier is rejected" "expo''rt" "$QEXP_CI"
+QCOPROC_CI="$(mktemp "$STUBS/ci-qcoproc.XXXXXX")"
+cp "$CI_YML" "$QCOPROC_CI"
+printf "          run: cop''roc source ./env.sh\n" >>"$QCOPROC_CI"
+neg_carrier_fixture "quote-split coproc carrier is rejected" "cop''roc" "$QCOPROC_CI"
+SUBEVAL_CI="$(mktemp "$STUBS/ci-subeval.XXXXXX")"
+cp "$CI_YML" "$SUBEVAL_CI"
+printf '          run: $(eval echo hi)\n' >>"$SUBEVAL_CI"
+neg_carrier_fixture "subshell eval carrier is rejected" '$(eval' "$SUBEVAL_CI"
+PFSPLIT_CI="$(mktemp "$STUBS/ci-pfsplit.XXXXXX")"
+cp "$CI_YML" "$PFSPLIT_CI"
+printf "          run: prin''tf -v RINE_WARMUP_X value\n" >>"$PFSPLIT_CI"
+neg_carrier_fixture "quote-split printf-v carrier is rejected" "prin''tf" "$PFSPLIT_CI"
+# Boundary pin (expects exit 0, passes pre- and post-fix): literal-name
+# assignments carry their knob literal, so the KNOB scan (not the
+# carrier scan) owns them — verified above on the same shapes. The
+# carrier scan must stay silent on both; if it ever learns literal
+# names, this pin goes red and the split note must move with it.
+carrier_clean_case() {
+  local desc="$1" fci="$2"
+  local out st script
+  script="$(mktemp "$STUBS/carrierclean.XXXXXX")"
+  cat >"$script" <<'EOF'
+hits="$(ci_unscannable_forms "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: ci.yml uses unscannable override carriers: [$hits]" >&2
+exit 1
+EOF
+  out="$(timeout 30 bash "$script" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the scan must fail fast, never hang"
+  elif ((st != 0)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: accepted split shape should stay outside the carrier contract ($desc), got $st (out: $out)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+LITEXP_CI="$(mktemp "$STUBS/ci-litexp.XXXXXX")"
+cp "$CI_YML" "$LITEXP_CI"
+printf "          run: export RINE_WARMUP_X='bar'\n" >>"$LITEXP_CI"
+carrier_clean_case "literal export stays carrier-clean (knob scan owns it)" "$LITEXP_CI"
+LITLET_CI="$(mktemp "$STUBS/ci-litlet.XXXXXX")"
+cp "$CI_YML" "$LITLET_CI"
+printf '          run: let RINE_WARMUP_X=1+2\n' >>"$LITLET_CI"
+carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns it)" "$LITLET_CI"
 # Accepted residual, pinned at its boundary: fully variable-built
 # content with no knob literal AND none of the carrier syntaxes above
 # (e.g. `echo "$A" >> $GITHUB_ENV` where the payload is assembled
 # across lines, so even the carrier line carries no marker), plus
-# quote-split spellings of the remaining declaration words
-# (`dec''lare`, `expo''rt`, `read''only`, ... — `source`/`eval` splits
-# are covered above; a single-quoted literal value with no expansion
-# (`export FOO='bar'`) stays clean) and exotic prefixes such as
-# `coproc`, which runs contained in a subshell anyway. None of these
-# has a single-line marker for this textual
-# scan. ci.yml is one short file and every change is PR-reviewed, so
-# such a construction would be positive evidence in the diff itself;
-# the scan contract covers every form that carries a knob literal plus
-# the carrier syntaxes above. This probe pins the boundary: the
-# residual shape stays clean under EACH scan (exit 0) — extending the
-# scan later must consciously update this probe. Each scan runs on its
-# own (no `&&` chain), so a clean knob result cannot mask a carrier or
+# describe-only `command -v`/`-V` (never executes) and a bare `read`
+# with no assignment target (sets only REPLY, never a knob). None of
+# these has a single-line marker for this textual scan. Literal-name
+# assignments (`export FOO='bar'`, `let FOO=1+2`) are NOT residual —
+# they carry the knob literal, so the KNOB scan owns them; the carrier
+# scan stays silent on them by design, pinned by the split pins above.
+# ci.yml is one short file and every change is PR-reviewed, so such a
+# construction would be positive evidence in the diff itself; the scan
+# contract covers every form that carries a knob literal plus the
+# carrier syntaxes above. This probe pins the boundary: the residual
+# shape stays clean under EACH scan (exit 0) — extending the scan
+# later must consciously update this probe. Each scan runs on its own
+# (no `&&` chain), so a clean knob result cannot mask a carrier or
 # flow hit the probe is meant to prove absent.
 RESIDUAL_CI="$(mktemp "$STUBS/ci-residual.XXXXXX")"
 cp "$CI_YML" "$RESIDUAL_CI"
 printf "          run: echo \"\$A\" >> \$GITHUB_ENV\n" >>"$RESIDUAL_CI"
+printf '          run: command -v source\n' >>"$RESIDUAL_CI"
+printf '          run: date | read\n' >>"$RESIDUAL_CI"
 residual_out="$(timeout 30 bash -c 'k="$(ci_knob_overrides "$1" 2>&1)" || true; f="$(ci_flow_env_forms "$1" 2>&1)" || true; c="$(ci_unscannable_forms "$1" 2>&1)" || true; hits="$k$f$c"; [[ -z $hits ]]' bash "$RESIDUAL_CI" 2>&1)"
 residual_st=$?
 if ((residual_st != 0)); then

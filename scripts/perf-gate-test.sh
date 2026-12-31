@@ -582,6 +582,17 @@ if command -v python3 >/dev/null 2>&1; then
     local file="$1"
     grep -oE "(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']" "$file" | wc -l | tr -d '[:space:]'
   }
+  export -f probe_count
+  # probe_count_is <file> <expected>: the count runs under `timeout`
+  # so a stuck scan fails instead of hanging the job, and must equal
+  # the expectation exactly. The child re-establishes `_CMP` from an
+  # argument (never `export _CMP`, which would add a second constant
+  # line the stray exclusion must not learn to ignore).
+  probe_count_is() {
+    local file="$1" expected="$2" got
+    got="$(timeout 10 bash -c '_CMP="$1"; shift; probe_count "$1"' _ "$_CMP" "$file")" || return 1
+    [[ $got == "$expected" ]]
+  }
   # stray_probe_forms <file>: any compare_probe mention that is not a
   # full-line comment, this file's constant definition, or the real
   # function definition, and is not a countable invocation is an
@@ -624,7 +635,7 @@ if command -v python3 >/dev/null 2>&1; then
   PC_COUNT_FIX="$(mktemp)"
   printf '  %s "a" "b" "c"\n  %s "d" "e" "f"\n  %s "g" "h" "i"\n' \
     "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
-  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+  if probe_count_is "$PC_COUNT_FIX" 3; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -635,7 +646,7 @@ if command -v python3 >/dev/null 2>&1; then
   # 1 here and the listener budget passed vacuously.
   printf '  %s "a" "b" "c"\n    %s "d" "e" "f"\n\t%s "g" "h" "i"\n' \
     "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
-  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+  if probe_count_is "$PC_COUNT_FIX" 3; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -646,7 +657,7 @@ if command -v python3 >/dev/null 2>&1; then
   # the pre-fix double-quote-anchored shape counted 0 of these 3.
   printf "  %s 'a' 'b' 'c'\n  if %s \"d\" \"e\" \"f\"; then :; fi\n\tif ! %s \"g\" \"h\" \"i\"; then :; fi\n" \
     "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
-  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+  if probe_count_is "$PC_COUNT_FIX" 3; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -657,7 +668,7 @@ if command -v python3 >/dev/null 2>&1; then
   # line-start-anchored shape counted 0 of these 3.
   printf ':; %s "a" "b" "c"\nFOO=1 BAR=2 %s "d" "e" "f"\nwhile :; do %s "g" "h" "i"; break; done\n' \
     "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
-  if [[ $(probe_count "$PC_COUNT_FIX") == 3 ]]; then
+  if probe_count_is "$PC_COUNT_FIX" 3; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -668,7 +679,7 @@ if command -v python3 >/dev/null 2>&1; then
   # the listener budget.
   printf '  %s "a" "b" "c"; %s "d" "e" "f"\n' \
     "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
-  if [[ $(probe_count "$PC_COUNT_FIX") == 2 ]]; then
+  if probe_count_is "$PC_COUNT_FIX" 2; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
@@ -732,6 +743,9 @@ EOF
   printf 'grep -cE x f; eval "%s \\"a\\""\n' \
     "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "grep -cE-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
+  printf 'grep -oE x f; eval "%s \\"a\\""\n' \
+    "$PC_CALL" >"$PC_STRAY_FIX"
+  stray_probe_case "grep -oE-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
   # Boundary pin for the constant-definition exclusion (lock-in, passes
   # pre- and post-fix): the exclusion is byte-exact with an end
   # anchor, so a call appended to the definition line breaks the
@@ -748,8 +762,11 @@ EOF
   # loop body counts 1 while executing N times — the count (1 here)
   # never equals the executions, so the listener budget covers one
   # round only by construction; (c) redefining the shared constant
-  # blinds every scan built from it — the equivalence pin below fails
-  # loudly if `_CMP` ever stops equalling the invocation name.
+  # blinds every scan built from it — the definition-match pin below
+  # fails loudly if `_CMP` ever stops naming a defined function;
+  # (d) a wrapper function called N times counts 1 while executing N
+  # times — same construction as (b) through a named indirection, so
+  # the listener budget covers one round here too.
   stray_clean_case() {
     local desc="$1"
     local content="$2"
@@ -778,18 +795,45 @@ EOF
   PC_LOOP_FIX="$(mktemp)"
   printf 'for i in 1 2 3; do %s "a" "b" "c"; done\n' \
     "$PC_CALL" >"$PC_LOOP_FIX"
-  if [[ $(probe_count "$PC_LOOP_FIX") == 1 ]]; then
+  if probe_count_is "$PC_LOOP_FIX" 1; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: loop-body call must count exactly 1 (executions exceed the count by design), got $(probe_count "$PC_LOOP_FIX")" >&2
+    echo "FAIL: loop-body call must count exactly 1 (executions exceed the count by design)" >&2
   fi
   rm -f "$PC_LOOP_FIX"
-  if [[ "$PC_CALL" == "$_CMP" ]]; then
+  # Wrapper indirection (residual (d)): one countable definition-line
+  # call executed through three wrapper invocations still counts 1 —
+  # the name is assembled nowhere, so the occurrence scan stays blind
+  # to the multiplicity by design.
+  PC_WRAP_FIX="$(mktemp)"
+  printf 'wrap() { %s "a" "b" "c"; }\nwrap; wrap; wrap\n' \
+    "$PC_CALL" >"$PC_WRAP_FIX"
+  if probe_count_is "$PC_WRAP_FIX" 1; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: shared probe-name constant must equal the invocation name, got [$_CMP]" >&2
+    echo "FAIL: wrapper-mediated call must count exactly 1 (three executions, one countable occurrence)" >&2
+  fi
+  rm -f "$PC_WRAP_FIX"
+  # Lock-in pin (passes pre- and post-fix): the value assigned to
+  # `_CMP` must name a function defined in this file — redefining the
+  # constant blinds every scan built from it, and renaming the
+  # definition orphans it. Both directions fail loudly here. The check
+  # reads the value out of the file (never compares two variables
+  # derived from the same constant, which is tautological) and runs
+  # under `timeout` so a stuck read fails instead of hanging the job.
+  cmp_def_matches() {
+    local file="$1" val
+    val="$(sed -n "s/^[[:space:]]*_CMP='\(.*\)'$/\1/p" "$file" | head -1)"
+    [[ -n $val ]] && grep -qE "^[[:space:]]*${val}\(\)" "$file"
+  }
+  export -f cmp_def_matches
+  if timeout 10 bash -c 'cmp_def_matches "$1"' _ "${BASH_SOURCE[0]:-$0}"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: shared probe-name constant must name a function defined in this file, got [$_CMP]" >&2
   fi
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
@@ -820,15 +864,23 @@ EOF
   # belongs to its logical line (`printf ...`), so it never looks
   # command-positioned, while a command split across lines still joins
   # into one flaggable command — and a call hiding behind a comment
-  # continuation can no longer ride the joined line into the comment
-  # filter. Direct assignment (`Y=$PC_CALL`, no space) carries no
-  # invocation marker and stays in the visible-in-review residual
-  # class, pinned clean. The child runs the REAL scan and must exit
-  # exactly 1 naming the variable; pre-fix (no scan) it exits 0 and
-  # the expectation goes red.
+  # continuation can join a data argument into its logical line, but a
+  # trailing `\` inside a `#` comment does not continue (the comment
+  # eats its own backslash): joining is comment-aware, quote-aware
+  # (`#` inside quotes never starts a comment), and the next line then
+  # runs on its own and stays flaggable. `:` is a no-op builtin, never
+  # a command position (and `:`-led prose like `echo "x: $VAR"` is
+  # data): it is not a trigger. Redirect prefixes (`2>/dev/null
+  # $PC_CALL ...`), `time -p`, and eval with a quoted span (`eval
+  # '$PC_CALL "a"'` — eval expands and runs its args) are command
+  # positions and must fail loudly. Direct assignment (`Y=$PC_CALL`,
+  # no space) carries no invocation marker and stays in the
+  # visible-in-review residual class, pinned clean. The child runs the
+  # REAL scan and must exit exactly 1 naming the variable; pre-fix (no
+  # scan) it exits 0 and the expectation goes red.
   var_call_forms() {
     local file="$1"
-    grep -vE '^[[:space:]]*#' "$file" | awk '{ if (/\\$/) { sub(/\\$/, ""); printf "%s", $0; next } print }' | grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time[[:space:]]+|eval[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+)[[:space:]]*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}])([^A-Za-z0-9_]|$)"
+    grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && /\\$/) { sub(/\\$/, "", line); next } print line; line = "" }' | grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))|eval[[:space:]]*[\"'][[:space:]]*([$]PC_CALL|[$][{]PC_CALL([}]|[^A-Za-z0-9_}][^}]*}))([^A-Za-z0-9_]|$)"
   }
   export -f var_call_forms
   PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
@@ -893,6 +945,28 @@ EOF
     "$(printf 'FOO=1 %cPC_CALL "a"' '$')"
   var_probe_case "comment-continuation variable call is rejected" \
     "$(printf '# lead comment \\\n  %cPC_CALL "a"' '$')"
+  var_probe_case "do-position variable call is rejected" \
+    "$(printf 'for i in 1; do %cPC_CALL "a"; done' '$')"
+  var_probe_case "else-position variable call is rejected" \
+    "$(printf 'if x; then y; else %cPC_CALL "a"; fi' '$')"
+  var_probe_case "while-position variable call is rejected" \
+    "$(printf 'while %cPC_CALL "a"; do break; done' '$')"
+  var_probe_case "until-position variable call is rejected" \
+    "$(printf 'until %cPC_CALL "a"; do break; done' '$')"
+  var_probe_case "elif-position variable call is rejected" \
+    "$(printf 'if a; then b; elif %cPC_CALL "a"; then c; fi' '$')"
+  var_probe_case "command-position variable call is rejected" \
+    "$(printf 'command %cPC_CALL "a"' '$')"
+  var_probe_case "coproc-position variable call is rejected" \
+    "$(printf 'coproc %cPC_CALL "a"' '$')"
+  var_probe_case "redirect-prefixed variable call is rejected" \
+    "$(printf '2>/dev/null %cPC_CALL "a"' '$')"
+  var_probe_case "time-p variable call is rejected" \
+    "$(printf 'time -p %cPC_CALL "a"' '$')"
+  var_probe_case "eval single-quoted variable call is rejected" \
+    "$(printf 'eval '\''%cPC_CALL "a"'\''' '$')"
+  var_probe_case "eval double-quoted variable call is rejected" \
+    "$(printf 'eval "%cPC_CALL \\"a\\""' '$')"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
