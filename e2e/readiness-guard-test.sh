@@ -695,7 +695,7 @@ printf '          run: if [ -f ./env.sh ]; then source ./env.sh; fi\n' >>"$THENS
 neg_carrier_fixture "then-position source carrier is rejected" "then source" "$THENSRC_CI"
 DOSRC_CI="$(mktemp "$STUBS/ci-dosrc.XXXXXX")"
 cp "$CI_YML" "$DOSRC_CI"
-printf '          run: for f in ./env.sh; do source "$f"; done\n' >>"$DOSRC_CI"
+printf '          run: for f in ./env.sh; do source "%cf"; done\n' '$' >>"$DOSRC_CI"
 neg_carrier_fixture "do-position source carrier is rejected" "do source" "$DOSRC_CI"
 ELSESRC_CI="$(mktemp "$STUBS/ci-elsesrc.XXXXXX")"
 cp "$CI_YML" "$ELSESRC_CI"
