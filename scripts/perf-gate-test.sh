@@ -774,7 +774,7 @@ EOF
     fi
   }
   stray_clean_case "assembled name stays outside the scan contract" \
-    'p1="compare_pro"; p2="be"; eval "${p1}${p2} \"x\""'
+    "$(printf '%s%c%s%c%s' 'p1="compare_pro"; p2="be"; eval "' '$' '{p1}' '$' '{p2} \"x\"')"
   PC_LOOP_FIX="$(mktemp)"
   printf 'for i in 1 2 3; do %s "a" "b" "c"; done\n' \
     "$PC_CALL" >"$PC_LOOP_FIX"
