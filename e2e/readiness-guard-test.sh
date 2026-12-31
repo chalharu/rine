@@ -549,6 +549,7 @@ EOF
 # Shared knob for the override fixtures below (Sonar S1192: one
 # literal, not one per fixture/needle).
 OVERRIDE_KNOB="READINESS_ATTEMPTS"
+WARMUP_KNOB="WARMUP_ATTEMPTS"
 OVERRIDE_CI="$(mktemp "$STUBS/ci-override.XXXXXX")"
 sed '0,/^env:/s//env:\n  READINESS_ATTEMPTS: "100"/' "$CI_YML" >"$OVERRIDE_CI"
 neg_ci_fixture "block-mapping override is detected" "$OVERRIDE_KNOB" "$OVERRIDE_CI"
@@ -1744,24 +1745,24 @@ carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns i
 # word), and the extended knob scan fires — pinned by the split pins.
 MAPFILE_CI="$(mktemp "$STUBS/ci-mapfile.XXXXXX")"
 cp "$CI_YML" "$MAPFILE_CI"
-printf '          run: mapfile -t WARMUP_ATTEMPTS\n' >>"$MAPFILE_CI"
-carrier_clean_case "literal mapfile-assignment stays carrier-clean (knob scan owns it)" "$MAPFILE_CI" "WARMUP_ATTEMPTS"
+printf "          run: mapfile -t $WARMUP_KNOB\\n" >>"$MAPFILE_CI"
+carrier_clean_case "literal mapfile-assignment stays carrier-clean (knob scan owns it)" "$MAPFILE_CI" "$WARMUP_KNOB"
 ARITHOP_CI="$(mktemp "$STUBS/ci-arithop.XXXXXX")"
 cp "$CI_YML" "$ARITHOP_CI"
-printf '          run: (( WARMUP_ATTEMPTS += 5 ))\n' >>"$ARITHOP_CI"
-carrier_clean_case "literal arithmetic-assignment stays carrier-clean (knob scan owns it)" "$ARITHOP_CI" "WARMUP_ATTEMPTS"
+printf "          run: (( $WARMUP_KNOB += 5 ))\\n" >>"$ARITHOP_CI"
+carrier_clean_case "literal arithmetic-assignment stays carrier-clean (knob scan owns it)" "$ARITHOP_CI" "$WARMUP_KNOB"
 ARITHPP_CI="$(mktemp "$STUBS/ci-arithpp.XXXXXX")"
 cp "$CI_YML" "$ARITHPP_CI"
-printf '          run: (( WARMUP_ATTEMPTS++ ))\n' >>"$ARITHPP_CI"
-carrier_clean_case "literal arithmetic-increment stays carrier-clean (knob scan owns it)" "$ARITHPP_CI" "WARMUP_ATTEMPTS"
+printf "          run: (( $WARMUP_KNOB++ ))\\n" >>"$ARITHPP_CI"
+carrier_clean_case "literal arithmetic-increment stays carrier-clean (knob scan owns it)" "$ARITHPP_CI" "$WARMUP_KNOB"
 BAREOP_CI="$(mktemp "$STUBS/ci-bareop.XXXXXX")"
 cp "$CI_YML" "$BAREOP_CI"
-printf '          run: WARMUP_ATTEMPTS+=5\n' >>"$BAREOP_CI"
-carrier_clean_case "literal operator-assignment stays carrier-clean (knob scan owns it)" "$BAREOP_CI" "WARMUP_ATTEMPTS"
+printf "          run: $WARMUP_KNOB+=5\\n" >>"$BAREOP_CI"
+carrier_clean_case "literal operator-assignment stays carrier-clean (knob scan owns it)" "$BAREOP_CI" "$WARMUP_KNOB"
 LETPP_CI="$(mktemp "$STUBS/ci-letpp.XXXXXX")"
 cp "$CI_YML" "$LETPP_CI"
-printf '          run: let WARMUP_ATTEMPTS++\n' >>"$LETPP_CI"
-carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it)" "$LETPP_CI" "WARMUP_ATTEMPTS"
+printf "          run: let $WARMUP_KNOB++\\n" >>"$LETPP_CI"
+carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it)" "$LETPP_CI" "$WARMUP_KNOB"
 # Accepted residual, pinned at its boundary. Each EXECUTING shape below
 # was verified to REALLY EXECUTE (see the execution proofs after this
 # probe) yet carries no knob literal and none of the carrier syntaxes

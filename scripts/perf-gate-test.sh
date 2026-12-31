@@ -942,7 +942,7 @@ EOF
   # 127 and the expectation goes red. Shapes already caught by the
   # previous scan are lock-in pins (flag pre- and post-fix).
   var_call_forms() {
-    local file="$1" masked2 sA sB sC
+    local file="$1" masked2 sa sb sc
     # Mask into a temp file (never a blind pipe): a missing input,
     # a broken pipe, or a masker crash returns loudly instead of an
     # empty stream that reads as clean. Joiner exit 1 (comment- or
@@ -1045,11 +1045,11 @@ for line in sys.stdin:
     sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
 ' || exit 9; } >"$masked2"
     )
-    sA=$?
-    if ((sA != 0 && sA != 1)); then rm -f "$masked2"; return "$sA"; fi
+    sa=$?
+    if ((sa != 0 && sa != 1)); then rm -f "$masked2"; return "$sa"; fi
     ( set -o pipefail
       grep -E '[$]PC_CALL|[{]PC_CALL' "$masked2" | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"\"|'')*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))([^A-Za-z0-9_]|$)"
-    ); sB=$?
+    ); sb=$?
       SCAN_TARGET="$file" python3 <<'PYEOF'
 import os, re
 path = os.environ["SCAN_TARGET"]
@@ -1308,10 +1308,10 @@ for num, line in enumerate(text, 1):
     buf = ""
 
 PYEOF
-    sC=$?
+    sc=$?
     rm -f "$masked2"
-    (( sB <= 1 )) || return 2
-    return "$sC"
+    (( sb <= 1 )) || return 2
+    return "$sc"
   }
   export -f var_call_forms
   PC_VAR_SELF="$(timeout 30 bash -c 'var_call_forms "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
