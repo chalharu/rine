@@ -582,14 +582,21 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # items — only the alias-smuggling shapes (merge keys, aliases as
 # mapping values, including `_`- or digit-leading anchor names) and
 # the shell carriers (`eval`, `${!` indirection, `source`/dot-source
-# in any statement position, `declare`/`typeset`/`local -n` namerefs,
-# `export $NAME` and quoted `export "K=V"`) are rejected. Pure: prints
-# offending `line:content` hits, nothing when clean.
+# in any statement position — line start, `;{}&|()` separators,
+# `then`/`do`/`else`/`if`/`elif`/`while`/`until`, `!`/`command`/
+# `builtin`/`time` prefixes — and in quote/backslash/`$IFS`-obfuscated
+# spellings, `declare`/`typeset`/`local` namerefs (`-n`) and exports
+# (`-x`, with optional `--`), `printf -v` and `readonly` assignments,
+# `export $NAME` and quoted `export "K=V"` / `export 'K=V'` (with
+# optional `--`)) are rejected. Full-line `#` comments are dropped
+# first, so prose mentioning these words (e.g. `above). The`) never
+# counts — only code positions do. Pure: prints `line:content` hits,
+# nothing when clean.
 ci_unscannable_forms() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|[$][{]!|(^|[;&|:(]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*source([[:space:]]|$)|(^|[;&|:(]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*[.][[:space:]]+\S|(declare|typeset|local)[[:space:]]+[^;&|]*-[A-Za-z]*n|export[[:space:]]+[$"]' "$ci"
-  grep -nE "export[[:space:]]+'" "$ci"
+  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|[$][{]!|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$ci"
+    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$ci"; } | grep -vE '^[0-9]+:[[:space:]]*#'
   return 0
 }
 export -f ci_unscannable_forms
@@ -642,6 +649,12 @@ EVAL_CI="$(mktemp "$STUBS/ci-eval.XXXXXX")"
 cp "$CI_YML" "$EVAL_CI"
 printf "          run: eval \"export \${K}_ATTEMPTS=100\"\n" >>"$EVAL_CI"
 neg_carrier_fixture "eval carrier is rejected" "eval" "$EVAL_CI"
+EVALSPLIT_CI="$(mktemp "$STUBS/ci-evalsplit.XXXXXX")"
+cp "$CI_YML" "$EVALSPLIT_CI"
+printf "          run: e''val \"export \${K}_ATTEMPTS=100\"\n" >>"$EVALSPLIT_CI"
+neg_carrier_fixture "quote-split eval carrier is rejected" "e''val" "$EVALSPLIT_CI"
+# (`"eval"` and `\eval` need no fixture: the plain-word boundary
+# already flags them, verified by replay on the previous scan.)
 INDIRECT_CI="$(mktemp "$STUBS/ci-indirect.XXXXXX")"
 cp "$CI_YML" "$INDIRECT_CI"
 printf "          run: export \${!PREFIX_*}\n" >>"$INDIRECT_CI"
@@ -717,25 +730,98 @@ EXPSQ_CI="$(mktemp "$STUBS/ci-expsq.XXXXXX")"
 cp "$CI_YML" "$EXPSQ_CI"
 printf "          run: export 'RINE_WARMUP_X=1'\n" >>"$EXPSQ_CI"
 neg_carrier_fixture "single-quoted export carrier is rejected" "export '" "$EXPSQ_CI"
+# Statement positions, word obfuscation, and declaration synonyms
+# (TASK-25 round 5): each shape executes in the current shell with no
+# knob literal, so each must fail loudly. Pre-fix shapes (statement
+# positions beyond `;`/`&`/`|`/`:`, quoted/backslash/`$IFS` source
+# words, `-x`/`--`/`printf -v`/`readonly`) exit 0 on the previous scan;
+# the status-1 expectation goes red there and green here.
+IFSRC_CI="$(mktemp "$STUBS/ci-ifsrc.XXXXXX")"
+cp "$CI_YML" "$IFSRC_CI"
+printf '          run: if source ./env.sh; then :; fi\n' >>"$IFSRC_CI"
+neg_carrier_fixture "if-position source carrier is rejected" "if source" "$IFSRC_CI"
+ELIFSRC_CI="$(mktemp "$STUBS/ci-elifsrc.XXXXXX")"
+cp "$CI_YML" "$ELIFSRC_CI"
+printf '          run: if a; then b; elif source ./env.sh; then c; fi\n' >>"$ELIFSRC_CI"
+neg_carrier_fixture "elif-position source carrier is rejected" "elif source" "$ELIFSRC_CI"
+WHILESRC_CI="$(mktemp "$STUBS/ci-whilesrc.XXXXXX")"
+cp "$CI_YML" "$WHILESRC_CI"
+printf '          run: while source ./env.sh; do break; done\n' >>"$WHILESRC_CI"
+neg_carrier_fixture "while-position source carrier is rejected" "while source" "$WHILESRC_CI"
+UNTILSRC_CI="$(mktemp "$STUBS/ci-untilsrc.XXXXXX")"
+cp "$CI_YML" "$UNTILSRC_CI"
+printf '          run: until source ./env.sh; do break; done\n' >>"$UNTILSRC_CI"
+neg_carrier_fixture "until-position source carrier is rejected" "until source" "$UNTILSRC_CI"
+CASESRC_CI="$(mktemp "$STUBS/ci-casesrc.XXXXXX")"
+cp "$CI_YML" "$CASESRC_CI"
+printf '          run: case x in a) source ./env.sh;; esac\n' >>"$CASESRC_CI"
+neg_carrier_fixture "case-branch source carrier is rejected" ") source" "$CASESRC_CI"
+BRACESRC_CI="$(mktemp "$STUBS/ci-bracesrc.XXXXXX")"
+cp "$CI_YML" "$BRACESRC_CI"
+printf '          run: { source ./env.sh; }\n' >>"$BRACESRC_CI"
+neg_carrier_fixture "brace-group source carrier is rejected" "{ source" "$BRACESRC_CI"
+QSRC_CI="$(mktemp "$STUBS/ci-qsrc.XXXXXX")"
+cp "$CI_YML" "$QSRC_CI"
+printf '          run: "source" ./env.sh\n' >>"$QSRC_CI"
+neg_carrier_fixture "quoted-word source carrier is rejected" '"source"' "$QSRC_CI"
+BSSRC_CI="$(mktemp "$STUBS/ci-bssrc.XXXXXX")"
+cp "$CI_YML" "$BSSRC_CI"
+printf '          run: \\source ./env.sh\n' >>"$BSSRC_CI"
+neg_carrier_fixture "backslash-word source carrier is rejected" '\source' "$BSSRC_CI"
+SPLITSRC_CI="$(mktemp "$STUBS/ci-splitsrc.XXXXXX")"
+cp "$CI_YML" "$SPLITSRC_CI"
+printf "          run: sou''rce ./env.sh\n" >>"$SPLITSRC_CI"
+neg_carrier_fixture "quote-split source carrier is rejected" "sou" "$SPLITSRC_CI"
+IFSSRC_CI="$(mktemp "$STUBS/ci-ifssrc.XXXXXX")"
+cp "$CI_YML" "$IFSSRC_CI"
+printf "          run: source\$IFS./env.sh\n" >>"$IFSSRC_CI"
+neg_carrier_fixture "IFS-split source carrier is rejected" 'source$' "$IFSSRC_CI"
+DECLX_CI="$(mktemp "$STUBS/ci-declx.XXXXXX")"
+cp "$CI_YML" "$DECLX_CI"
+printf '          run: declare -x RINE_WARMUP_X=1\n' >>"$DECLX_CI"
+neg_carrier_fixture "declare-export carrier is rejected" "declare -x" "$DECLX_CI"
+DECLDD_CI="$(mktemp "$STUBS/ci-decldd.XXXXXX")"
+cp "$CI_YML" "$DECLDD_CI"
+printf '          run: declare -- -x RINE_WARMUP_X=1\n' >>"$DECLDD_CI"
+neg_carrier_fixture "declare-dashdash carrier is rejected" "declare --" "$DECLDD_CI"
+PRINTFV_CI="$(mktemp "$STUBS/ci-printfv.XXXXXX")"
+cp "$CI_YML" "$PRINTFV_CI"
+printf '          run: printf -v RINE_WARMUP_X value\n' >>"$PRINTFV_CI"
+neg_carrier_fixture "printf-v carrier is rejected" "printf -v" "$PRINTFV_CI"
+READONLY_CI="$(mktemp "$STUBS/ci-readonly.XXXXXX")"
+cp "$CI_YML" "$READONLY_CI"
+printf '          run: readonly RINE_WARMUP_X=1\n' >>"$READONLY_CI"
+neg_carrier_fixture "readonly-assignment carrier is rejected" "readonly" "$READONLY_CI"
+EXPDD_CI="$(mktemp "$STUBS/ci-expdd.XXXXXX")"
+cp "$CI_YML" "$EXPDD_CI"
+printf "          run: export -- \$KNOB_NAME\n" >>"$EXPDD_CI"
+neg_carrier_fixture "dashdash indirect-export carrier is rejected" "export --" "$EXPDD_CI"
+EXPDDQ_CI="$(mktemp "$STUBS/ci-expddq.XXXXXX")"
+cp "$CI_YML" "$EXPDDQ_CI"
+printf '          run: export -- "RINE_WARMUP_X=1"\n' >>"$EXPDDQ_CI"
+neg_carrier_fixture "dashdash quoted-export carrier is rejected" 'export -- "' "$EXPDDQ_CI"
 # Accepted residual, pinned at its boundary: fully variable-built
-# content with no knob literal AND none of the carrier syntaxes above,
-# and command prefixes outside the covered position set (`if`/`while`,
-# `case`-branch `)`, or brace-group `{` directly followed by `source`
-# on the same line — the multiline norm is covered via line-start
-# matching — and exotic prefixes such as `coproc`, which runs
-# contained in a subshell anyway). None of these
+# content with no knob literal AND none of the carrier syntaxes above
 # (e.g. `echo "$A" >> $GITHUB_ENV` where the payload is assembled
-# across lines, so even the carrier line carries no marker) has no
-# single-line marker for any textual scan. ci.yml is one short file
-# and every change is PR-reviewed, so such a construction would be
-# positive evidence in the diff itself; the scan contract covers every
-# form that carries a knob literal plus the carrier syntaxes above.
-# This probe pins the boundary: the residual shape stays clean (exit
-# 0) — extending the scan later must consciously update this probe.
+# across lines, so even the carrier line carries no marker), plus
+# quote-split spellings of the remaining declaration words
+# (`dec''lare`, `expo''rt`, `read''only`, ... — `source`/`eval` splits
+# are covered above; a single-quoted literal value with no expansion
+# (`export FOO='bar'`) stays clean) and exotic prefixes such as
+# `coproc`, which runs contained in a subshell anyway. None of these
+# has a single-line marker for this textual
+# scan. ci.yml is one short file and every change is PR-reviewed, so
+# such a construction would be positive evidence in the diff itself;
+# the scan contract covers every form that carries a knob literal plus
+# the carrier syntaxes above. This probe pins the boundary: the
+# residual shape stays clean under EACH scan (exit 0) — extending the
+# scan later must consciously update this probe. Each scan runs on its
+# own (no `&&` chain), so a clean knob result cannot mask a carrier or
+# flow hit the probe is meant to prove absent.
 RESIDUAL_CI="$(mktemp "$STUBS/ci-residual.XXXXXX")"
 cp "$CI_YML" "$RESIDUAL_CI"
 printf "          run: echo \"\$A\" >> \$GITHUB_ENV\n" >>"$RESIDUAL_CI"
-residual_out="$(timeout 30 bash -c 'hits="$(ci_knob_overrides "$1" && ci_flow_env_forms "$1" && ci_unscannable_forms "$1")" || true; [[ -z $hits ]]' bash "$RESIDUAL_CI" 2>&1)"
+residual_out="$(timeout 30 bash -c 'k="$(ci_knob_overrides "$1" 2>&1)" || true; f="$(ci_flow_env_forms "$1" 2>&1)" || true; c="$(ci_unscannable_forms "$1" 2>&1)" || true; hits="$k$f$c"; [[ -z $hits ]]' bash "$RESIDUAL_CI" 2>&1)"
 residual_st=$?
 if ((residual_st != 0)); then
   FAIL=$((FAIL + 1))

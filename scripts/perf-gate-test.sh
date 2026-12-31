@@ -726,10 +726,75 @@ EOF
   printf '%s() { eval "%s \\"a\\""; }\n' \
     "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "definition-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
+  # Regression pin for the removed `grep -[co]E` line-drop: both the
+  # `-oE` and `-cE` spellings must flag a hidden call (the old code
+  # dropped the whole line on either spelling and exited 0).
+  printf 'grep -cE x f; eval "%s \\"a\\""\n' \
+    "$PC_CALL" >"$PC_STRAY_FIX"
+  stray_probe_case "grep -cE-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
+  # Boundary pin for the constant-definition exclusion (lock-in, passes
+  # pre- and post-fix): the exclusion is byte-exact with an end
+  # anchor, so a call appended to the definition line breaks the
+  # anchor and is still flagged. If the exclusion ever widens to a
+  # line-drop again, this pin goes silent (exit 0) and fails loudly.
+  printf '%s=%c%s%c; eval "%s \\"a\\""\n' \
+    "_CMP" "'" "$PC_CALL" "'" "$PC_CALL" >"$PC_STRAY_FIX"
+  stray_probe_case "definition-line call stays flaggable" "eval" "$PC_STRAY_FIX"
   rm -f "$PC_STRAY_FIX"
+  # Documented stray residuals (no literal `compare_probe` anywhere,
+  # so no occurrence scan can see them; each pin locks the boundary):
+  # (a) assembled names (`p1`+`p2`) execute the probe with zero hits —
+  # the scan stays empty (exit 0) by design; (b) a countable call in a
+  # loop body counts 1 while executing N times — the count (1 here)
+  # never equals the executions, so the listener budget covers one
+  # round only by construction; (c) redefining the shared constant
+  # blinds every scan built from it — the equivalence pin below fails
+  # loudly if `_CMP` ever stops equalling the invocation name.
+  stray_clean_case() {
+    local desc="$1"
+    local content="$2"
+    local fix script out st
+    fix="$(mktemp)"
+    printf '%s\n' "$content" >"$fix"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+hits="$(stray_probe_forms "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: uncounted probe shape: [$hits]" >&2
+exit 1
+EOF
+    out="$(timeout 10 bash "$script" "$fix" 2>&1)"
+    st=$?
+    rm -f "$fix" "$script"
+    if ((st != 0)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: documented stray residual should stay outside the scan contract ($desc), got $st (out: $out)" >&2
+    else
+      PASS=$((PASS + 1))
+    fi
+  }
+  stray_clean_case "assembled name stays outside the scan contract" \
+    'p1="compare_pro"; p2="be"; eval "${p1}${p2} \"x\""'
+  PC_LOOP_FIX="$(mktemp)"
+  printf 'for i in 1 2 3; do %s "a" "b" "c"; done\n' \
+    "$PC_CALL" >"$PC_LOOP_FIX"
+  if [[ $(probe_count "$PC_LOOP_FIX") == 1 ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: loop-body call must count exactly 1 (executions exceed the count by design), got $(probe_count "$PC_LOOP_FIX")" >&2
+  fi
+  rm -f "$PC_LOOP_FIX"
+  if [[ "$PC_CALL" == "$_CMP" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: shared probe-name constant must equal the invocation name, got [$_CMP]" >&2
+  fi
   # Clean-file stray pin (accepted boundary): the real file's only
-  # mentions are comments, the definition, the counter, the shared
-  # name, and countable invocations — nothing uncounted may hide here.
+  # literals are comments, the function definition, the constant
+  # definition, and countable invocations — nothing uncounted may
+  # hide here.
   PC_STRAY_SELF="$(stray_probe_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
   if [[ -z $PC_STRAY_SELF ]]; then
     PASS=$((PASS + 1))
@@ -737,25 +802,33 @@ EOF
     FAIL=$((FAIL + 1))
     echo "FAIL: uncounted probe shape in this file: [$PC_STRAY_SELF]" >&2
   fi
-  # Indirect-invocation reject: `$PC_CALL`, `"$PC_CALL"` or
-  # `${PC_CALL}` in command position runs the probe while every textual
-  # counter stays blind (the name appears only as a variable), so each
-  # shape must fail loudly here. Quoted data uses (`printf ...` args,
-  # the assignment) never sit in command position and stay clean — the
-  # `[$]`/`[{]` spellings keep the pattern itself free of an expandable
-  # `$VAR` token, and full-line comments stay exempt. Backslash
-  # continuations are joined first: a data argument on a continuation
-  # line belongs to its logical line (`printf ...`), so it never looks
+  # Indirect-invocation reject: `$PC_CALL` in any spelling
+  # (`$PC_CALL`, `"$PC_CALL"`, `${PC_CALL}`, `"${PC_CALL}"`,
+  # `${PC_CALL:-...}` and other `${PC_CALL<op>...}` expansions) in
+  # command position runs the probe while every textual counter stays
+  # blind (the name appears only as a variable), so each shape must
+  # fail loudly here. Positions cover line start, `;{}&|()`
+  # separators, the keyword/command prefixes that execute in the
+  # current shell (`then`/`do`/`else`/`if`/`while`/`until`/`elif`,
+  # `!`/`time`/`eval`/`command`/`coproc`), and env-prefixed commands
+  # (`FOO=1 $PC_CALL ...`, where a space separates the value from the
+  # command). Quoted data uses (`printf ...` args, the assignment)
+  # never sit in command position and stay clean — the `[$]`/`[{]`
+  # spellings keep the pattern itself free of an expandable `$VAR`
+  # token. Full-line comments are dropped BEFORE backslash
+  # continuations are joined: a data argument on a continuation line
+  # belongs to its logical line (`printf ...`), so it never looks
   # command-positioned, while a command split across lines still joins
-  # into one flaggable command. An env-prefixed variable
-  # (`FOO=1 $PC_CALL ...`) is out of scope: no marker distinguishes it
-  # from a plain assignment, so it stays in the visible-in-review
-  # residual class. The child runs the REAL scan and must exit exactly
-  # 1 naming the variable; pre-fix (no scan) it exits 0 and the
-  # expectation goes red.
+  # into one flaggable command — and a call hiding behind a comment
+  # continuation can no longer ride the joined line into the comment
+  # filter. Direct assignment (`Y=$PC_CALL`, no space) carries no
+  # invocation marker and stays in the visible-in-review residual
+  # class, pinned clean. The child runs the REAL scan and must exit
+  # exactly 1 naming the variable; pre-fix (no scan) it exits 0 and
+  # the expectation goes red.
   var_call_forms() {
     local file="$1"
-    awk '{ if (/\\$/) { sub(/\\$/, ""); printf "%s", $0; next } print }' "$file" | grep -E '[$]PC_CALL|[{]PC_CALL[}]' | grep -vE '^[[:space:]]*#' | grep -E "(^|[;{}&|()])[[:space:]]*([$]PC_CALL|\"[$]PC_CALL\"|[$][{]PC_CALL[}])([^A-Za-z0-9_]|$)"
+    grep -vE '^[[:space:]]*#' "$file" | awk '{ if (/\\$/) { sub(/\\$/, ""); printf "%s", $0; next } print }' | grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time[[:space:]]+|eval[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+)[[:space:]]*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}])([^A-Za-z0-9_]|$)"
   }
   export -f var_call_forms
   PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
@@ -802,6 +875,53 @@ EOF
     "$(printf '  "%cPC_CALL" "a" "b" "c"' '$')"
   var_probe_case "braced variable call is rejected" \
     "$(printf '  %c{PC_CALL} "a" "b" "c"' '$')"
+  var_probe_case "quoted braced variable call is rejected" \
+    "$(printf '  "%c{PC_CALL}" "a" "b" "c"' '$')"
+  var_probe_case "default-expansion variable call is rejected" \
+    "$(printf '  %c{PC_CALL:-"a" "b" "c"}' '$')"
+  var_probe_case "then-position variable call is rejected" \
+    "$(printf 'then %cPC_CALL "a"' '$')"
+  var_probe_case "if-position variable call is rejected" \
+    "$(printf 'if %cPC_CALL "a"; then :; fi' '$')"
+  var_probe_case "bang-position variable call is rejected" \
+    "$(printf '! %cPC_CALL "a"' '$')"
+  var_probe_case "time-position variable call is rejected" \
+    "$(printf 'time %cPC_CALL "a"' '$')"
+  var_probe_case "eval-position variable call is rejected" \
+    "$(printf 'eval %cPC_CALL "a"' '$')"
+  var_probe_case "env-prefixed variable call is rejected" \
+    "$(printf 'FOO=1 %cPC_CALL "a"' '$')"
+  var_probe_case "comment-continuation variable call is rejected" \
+    "$(printf '# lead comment \\\n  %cPC_CALL "a"' '$')"
+  # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
+  # assignment carries no invocation marker, so the residual stays
+  # clean. If the scan ever learns `=VAR`, this pin goes red and the
+  # residual note must move with it.
+  var_clean_case() {
+    local desc="$1"
+    local content="$2"
+    local fix script out st
+    fix="$(mktemp)"
+    printf '%s\n' "$content" >"$fix"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+hits="$(var_call_forms "$1")" || true
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: indirect probe invocation: [$hits]" >&2
+exit 1
+EOF
+    out="$(timeout 10 bash "$script" "$fix" 2>&1)"
+    st=$?
+    rm -f "$fix" "$script"
+    if ((st != 0)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: accepted residual shape should stay outside the scan contract ($desc), got $st (out: $out)" >&2
+    else
+      PASS=$((PASS + 1))
+    fi
+  }
+  var_clean_case "direct assignment stays clean" \
+    "$(printf 'Y=%cPC_CALL' '$')"
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then
     FAIL=$((FAIL + 1))
