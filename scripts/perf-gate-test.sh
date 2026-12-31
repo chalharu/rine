@@ -617,7 +617,7 @@ if command -v python3 >/dev/null 2>&1; then
   }
   export -f stray_probe_forms
   PC_LISTENER_SECS=180
-  PC_PROBES="$(probe_count "${BASH_SOURCE[0]:-$0}")" || true
+  PC_PROBES="$(timeout 30 bash -c 'probe_count "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
   if [[ ! $PC_PROBES =~ ^[0-9]+$ ]] || ((PC_PROBES < 1)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: probe count extraction broken (got [$PC_PROBES]): the listener pin cannot prove its budget" >&2
@@ -691,14 +691,16 @@ if command -v python3 >/dev/null 2>&1; then
   # Uncountable-shape reject: an obfuscated call no textual counter can
   # attribute must fail loudly instead of passing as a smaller probe
   # budget. The child runs the REAL stray scan and must exit exactly 1
-  # naming the shape; pre-fix (no stray scan) it exits 0 and the
+  # naming the shape; a scan crash exits 2 (propagated, never masked),
+  # and pre-fix (no stray scan) the child exits 127 and the
   # expectation goes red.
   stray_probe_case() {
     local desc="$1" needle="$2" fix="$3"
     local out st script
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-hits="$(stray_probe_forms "$1")" || true
+hits="$(stray_probe_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: stray scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: uncounted probe shape: [$hits]" >&2
 exit 1
@@ -846,35 +848,39 @@ EOF
     echo "FAIL: wrapper-mediated call must execute exactly 3 times (one counted occurrence, three executions)" >&2
   fi
   rm -f "$PC_WRAP_FIX" "$PC_WRAP_RUN"
-  # Constant-definition pin (passes pre- and post-fix): exactly one
-  # `_CMP='name'` line must exist, the value must be a plain identifier
-  # (never a regex — a value like `a.b` would match the wrong definition),
-  # and a function of exactly that name must be defined in this file.
-  # Redefining the constant, duplicating its definition, giving it a
-  # regex value, or renaming the function each fail loudly here. The
-  # check reads the value out of the file (never compares two variables
-  # derived from the same constant, which is tautological) and runs
-  # under `timeout` so a stuck read fails instead of hanging the job.
+  # Constant-definition pin (passes pre- and post-fix): the file must
+  # bind `_CMP` to the literal probe name exactly once — the one plain
+  # `_CMP='compare_probe'` line — with no second binding in any spelling
+  # (a repeated line, an unquoted value, or an `export`/`declare`/
+  # `typeset`/`local`/`readonly` rebinding each blind the scans while
+  # the old count stays 1), and a function of exactly that literal name
+  # must be defined in this file (a defined-but-different name would
+  # satisfy an indirection check while the scans count the wrong word).
+  # The expected name is hardcoded, not read from the file: reading the
+  # value and then comparing it to itself is tautological, and reading
+  # it and matching a same-named definition lets an attacker rename both
+  # sides together. The pin runs under `timeout` so a stuck read fails
+  # instead of hanging the job.
   cmp_def_matches() {
-    local file="$1" val n
-    n="$(grep -cE "^[[:space:]]*_CMP='[^']*'$" "$file")"
+    local file="$1" n any
+    n="$(grep -cE "^[[:space:]]*_CMP='"'compare_''probe'"'$" "$file")"
     ((n == 1)) || return 1
-    val="$(sed -n "s/^[[:space:]]*_CMP='\(.*\)'$/\1/p" "$file")"
-    [[ $val =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
-    grep -qE "^[[:space:]]*${val}\(\)([[:space:]]|\{)" "$file"
+    any="$(grep -cE "^[[:space:]]*(export[[:space:]]+|declare[[:space:]]+|typeset[[:space:]]+|local[[:space:]]+|readonly[[:space:]]+)?_CMP=" "$file")"
+    ((any == 1)) || return 1
+    grep -qE "^[[:space:]]*"'compare_''probe'"\(\)([[:space:]]|\{)" "$file"
   }
   export -f cmp_def_matches
   if timeout 10 bash -c "cmp_def_matches \"\$1\"" _ "${BASH_SOURCE[0]:-$0}"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: shared probe-name constant must be defined exactly once with a plain name matching a function defined in this file, got [$_CMP]" >&2
+    echo "FAIL: shared probe-name constant must be the single literal binding _CMP='"'compare_''probe'"' with that function defined in this file, got [$_CMP]" >&2
   fi
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
   # definition, and countable invocations — nothing uncounted may
   # hide here.
-  PC_STRAY_SELF="$(stray_probe_forms "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_STRAY_SELF_ST=$?
+  PC_STRAY_SELF="$(timeout 30 bash -c 'stray_probe_forms "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_STRAY_SELF_ST=$?
   if ((PC_STRAY_SELF_ST != 0)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: uncounted-probe scan crashed on this file (status $PC_STRAY_SELF_ST): [$PC_STRAY_SELF]" >&2
@@ -931,12 +937,20 @@ EOF
   # — `echo` runs, the probe never does) stays clean. Direct assignment (`Y=$PC_CALL`, no space)
   # carries no invocation marker and stays in the visible-in-review
   # residual class, pinned clean. The child runs the REAL scan and
-  # must exit exactly 1 naming the variable; pre-fix (no scan) it
-  # exits 0 and the expectation goes red. Shapes already caught by the
+  # must exit exactly 1 naming the variable; a scan crash exits 2
+  # (propagated, never masked), and pre-fix (no scan) the child exits
+  # 127 and the expectation goes red. Shapes already caught by the
   # previous scan are lock-in pins (flag pre- and post-fix).
   var_call_forms() {
-    local file="$1"
-    { grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && match($0, /\\+$/)) { if (length(substr($0, RSTART)) % 2 == 1) { sub(/\\$/, "", line); next } } print line; line = "" }' | python3 -c '
+    local file="$1" masked2 sA sB sC
+    # Mask into a temp file (never a blind pipe): a missing input,
+    # a broken pipe, or a masker crash returns loudly instead of an
+    # empty stream that reads as clean. Joiner exit 1 (comment- or
+    # empty-only input selects no lines) is normal and keeps an
+    # empty mask file.
+    masked2="$(mktemp)" || return 2
+    ( set -o pipefail
+      grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && match($0, /\\+$/)) { if (length(substr($0, RSTART)) % 2 == 1) { sub(/\\$/, "", line); next } } print line; line = "" }' | { python3 -c '
 import sys
 SEPS = set(";|&()")
 QSEPS = set(";|&()=")
@@ -1029,17 +1043,27 @@ def mask_line(s):
     return "".join(out)
 for line in sys.stdin:
     sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
-' |
-grep -E '[$]PC_CALL|[{]PC_CALL' | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"\"|'')*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))([^A-Za-z0-9_]|$)"
+' || exit 9; } >"$masked2"
+    )
+    sA=$?
+    if ((sA != 0 && sA != 1)); then rm -f "$masked2"; return "$sA"; fi
+    ( set -o pipefail
+      grep -E '[$]PC_CALL|[{]PC_CALL' "$masked2" | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"\"|'')*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))([^A-Za-z0-9_]|$)"
+    ); sB=$?
       SCAN_TARGET="$file" python3 <<'PYEOF'
 import os, re
 path = os.environ["SCAN_TARGET"]
 VM = "$" + "PC_CALL"
 VB = "${" + "PC_CALL"
 text = open(path).read().split("\n")
+VES = "\\$" + "PC_CALL"
+VEB = "\\${" + "PC_CALL"
 pos = r"(?:^|[;&|(){}:]|!(?=\s)|\$\(|(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_]))"
 p_evalvar = re.compile(pos + r"""\s*eval(?:\s+--)?\s*["']?\s*(?:[$]PC_CALL|[$][{]PC_CALL)""")
+p_evalword = re.compile(pos + r"""\s*(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:[0-9]*[<>]+\s*\S*\s*)*eval(?![A-Za-z0-9_])""")
+p_varpos = re.compile(r"(?:^|[;&|()])\s*(?:" + VES + "|" + VEB + r"\}?)")
 p_trap = re.compile(r"""\btrap(?:\s+--)?\s+""")
+p_trapcmd2 = re.compile(r"(?:^|[;&|()])\s*(?:(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|\S+)|command)(?![A-Za-z0-9_])\s+)*" + r"(?:" + VES + "|" + VEB + r"\}?|eval(?:\s+--)?\s*(?:" + VES + "|" + VEB + r"\}?))")
 def commented(line):
     q = ""
     i = 0
@@ -1056,8 +1080,137 @@ def commented(line):
             return True
         i += 1
     return False
-def norm(s):
-    s = s.replace("${IFS}", " ").replace("$IFS", " ")
+def ansidecode(s):
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "$" and i + 1 < n and (s[i + 1] == chr(39) or s[i + 1] == "\""):
+            q = s[i + 1]
+            j = i + 2
+            buf = ""
+            closed = False
+            while j < n:
+                c = s[j]
+                if c == "\\" and j + 1 < n:
+                    d = s[j + 1]
+                    if d == "x" and j + 3 < n and all(k in "0123456789abcdefABCDEF" for k in s[j + 2:j + 4]):
+                        buf += chr(int(s[j + 2:j + 4], 16))
+                        j += 4
+                    elif d == "u" and j + 5 < n and all(k in "0123456789abcdefABCDEF" for k in s[j + 2:j + 6]):
+                        buf += chr(int(s[j + 2:j + 6], 16))
+                        j += 6
+                    elif d in "01234567":
+                        k = j + 1
+                        while k < n and k < j + 4 and s[k] in "01234567":
+                            k += 1
+                        buf += chr(int(s[j + 1:k], 8) % 256)
+                        j = k
+                    else:
+                        buf += d
+                        j += 2
+                elif c == q:
+                    closed = True
+                    j += 1
+                    break
+                else:
+                    buf += c
+                    j += 1
+            out += buf
+            i = j if closed else n
+        else:
+            out += s[i]
+            i += 1
+    return out
+def ifs_ansi(s):
+    s = re.sub(r"\$\{IFS[^}]*\}", " ", s)
+    s = s.replace("$IFS", " ")
+    return ansidecode(s)
+def maskline(s):
+    qseps = set(";|&()=")
+    out = ""
+    stack = ["code"]
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        mode = stack[-1]
+        if mode == "sq":
+            if c == chr(39):
+                out += c
+                stack.pop()
+            elif c in qseps:
+                out += " "
+            else:
+                out += c
+            i += 1
+        elif mode == "bq":
+            if c == "\\" and i + 1 < n:
+                out += c
+                out += s[i + 1]
+                i += 2
+            elif c == chr(96):
+                out += c
+                stack.pop()
+                i += 1
+            else:
+                out += c
+                i += 1
+        elif mode == "dq":
+            if c == "\\" and i + 1 < n:
+                out += c
+                out += s[i + 1]
+                i += 2
+            elif c == chr(34):
+                out += c
+                stack.pop()
+                i += 1
+            elif c == chr(96):
+                out += c
+                stack.append("bq")
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "(":
+                out += c
+                out += "("
+                stack.append("code")
+                i += 2
+            elif c in qseps:
+                out += " "
+                i += 1
+            else:
+                out += c
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                out += c
+                out += s[i + 1]
+                i += 2
+            elif c == chr(39):
+                out += c
+                stack.append("sq")
+                i += 1
+            elif c == chr(34):
+                out += c
+                stack.append("dq")
+                i += 1
+            elif c == chr(96):
+                out += c
+                stack.append("bq")
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "(":
+                out += c
+                out += "("
+                stack.append("code")
+                i += 2
+            elif c == ")" and len(stack) > 1:
+                out += c
+                stack.pop()
+                i += 1
+            else:
+                out += c
+                i += 1
+    return out
+def strip1(s):
     out = ""
     i = 0
     while i < len(s):
@@ -1071,6 +1224,8 @@ def norm(s):
             out += c
             i += 1
     return out
+def norm(s):
+    return strip1(maskline(ifs_ansi(s)))
 def backquote_hit(line):
     sq = False
     i = 0
@@ -1100,9 +1255,12 @@ def backquote_hit(line):
         else:
             i += 1
     return False
-VES = "\\$" + "PC_CALL"
-VEB = "\\${" + "PC_CALL"
-p_trapcmd = re.compile(r"(?:^|[;&|()])\s*[\"']?\s*(?:" + VES + "|" + VEB + r"\}?|eval(?:\s+--)?\s*[\"']?\s*(?:" + VES + "|" + VEB + r"\}?))")
+def eval_payload_hit(t):
+    for m in p_evalword.finditer(t):
+        payload = re.sub(r"^\s*--(?=\s|$)", "", t[m.end():])
+        if p_varpos.search(norm(payload)):
+            return True
+    return False
 def trap_action(line):
     m = p_trap.search(line)
     if not m:
@@ -1128,20 +1286,35 @@ for num, line in enumerate(text, 1):
         continue
     if not re.match(r"""^[ \t]*#""", buf):
         nl = norm(buf)
-        if p_evalvar.search(nl):
+        praw = strip1(ifs_ansi(buf))
+        if p_evalvar.search(nl) or eval_payload_hit(praw):
             print("%d:%s" % (start, buf))
         elif backquote_hit(buf):
             print("%d:%s" % (start, buf))
         else:
-            act = trap_action(buf)
-            if p_trapcmd.search(act) or backquote_hit(act):
+            m = p_trap.search(praw)
+            hit = False
+            if m:
+                rest = praw[m.end():]
+                if not re.match(r"""\s*(-|""|'')(\s|$)""", rest) and not re.match(r"""\s*-[lLp](\s|$)""", rest):
+                    if p_trapcmd2.search(norm(rest)) or eval_payload_hit(rest):
+                        hit = True
+            if not hit:
+                act = trap_action(buf)
+                if act and backquote_hit(act):
+                    hit = True
+            if hit:
                 print("%d:%s" % (start, buf))
     buf = ""
+
 PYEOF
-    }
+    sC=$?
+    rm -f "$masked2"
+    (( sB <= 1 )) || return 2
+    return "$sC"
   }
   export -f var_call_forms
-  PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
+  PC_VAR_SELF="$(timeout 30 bash -c 'var_call_forms "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
   if ((PC_VAR_SELF_ST != 0)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: indirect-invocation scan crashed on this file (status $PC_VAR_SELF_ST): [$PC_VAR_SELF]" >&2
@@ -1159,7 +1332,8 @@ PYEOF
     printf '%s\n' "$content" >"$fix"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-hits="$(var_call_forms "$1")" || true
+hits="$(var_call_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: indirect-invocation scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: indirect probe invocation: [$hits]" >&2
 exit 1
@@ -1229,8 +1403,9 @@ EOF
   var_probe_case "eval double-quoted variable call is rejected" \
     "$(printf 'eval "%cPC_CALL \\"a\\""' '$')"
   # Obfuscated-eval shapes (all execute the variable; the previous scan
-  # only matched a literal `eval` word, so these are hole-fixes that
-  # exit 0 pre-fix and exit 1 naming the variable post-fix).
+  # only matched a literal `eval` word, so these are hole-fixes: the
+  # previous scan exits 0 on them (empty output), the pre-fix child
+  # exits 127, and post-fix the child exits 1 naming the variable).
   var_probe_case "quote-split eval variable call is rejected" \
     "$(printf 'e%c%cval %cPC_CALL "a"' "'" "'" '$')"
   var_probe_case "eval-dashdash variable call is rejected" \
@@ -1259,6 +1434,53 @@ EOF
   # flagged; pins that the comment-aware joiner keeps it standalone).
   var_probe_case "comment-continuation standalone call is rejected" \
     "$(printf 'printf x # comment \\\n  %cPC_CALL "a"' '$')"
+  # Eval-payload shapes (hole-fixes: the variable reaches the probe only
+  # after the eval word re-parses its arguments, so the old scan — no
+  # payload walk, quote-blind word match — exits 0 with empty output).
+  var_probe_case "eval-payload variable call is rejected" \
+    "$(printf 'run: eval %cecho x; %cPC_CALL "a"%c' "'" '$' "'")"
+  var_probe_case "redirect-prefixed eval-payload call is rejected" \
+    "$(printf 'run: 2>f eval %cecho x; %cPC_CALL "a"%c' "'" '$' "'")"
+  var_probe_case "IFS-subscript eval-payload call is rejected" \
+    "$(printf 'run: eval%c{IFS:0:1}%cecho x; %cPC_CALL "a"%c' '$' "'" '$' "'")"
+  # Env/redirect-prefixed eval words (the old word-boundary grep already
+  # flags the bare shapes below, so these are lock-ins; the payload
+  # walk now confirms them on the python stage too).
+  var_probe_case "env-prefixed eval variable call is rejected" \
+    "$(printf 'run: FOO=1 eval "%cPC_CALL" "a"' '$')"
+  var_probe_case "env-prefixed eval-payload call is rejected" \
+    "$(printf 'run: FOO=1 eval %cecho x; %cPC_CALL "a"%c' "'" '$' "'")"
+  var_probe_case "redirect-prefixed eval call is rejected" \
+    "$(printf 'run: 2>f eval "%cPC_CALL" "a"' '$')"
+  # Disguised eval words (hole-fixes: the old normalization kept the
+  # ANSI-C span and the IFS subscript literal, so the word never
+  # matched and the old scan exits 0 with empty output).
+  var_probe_case "ANSI-C eval word variable call is rejected" \
+    "$(printf 'run: %c%ceval%c "%cPC_CALL" "a"' '$' "'" "'" '$')"
+  # Trap-action prefixes and disguised trap words (all hole-fixes:
+  # the old command-position check knew no env/command prefix, and
+  # the old word match needed a literal trap word).
+  var_probe_case "trap env-prefixed variable call is rejected" \
+    "$(printf 'run: trap %cFOO=1 %cPC_CALL "a"%c EXIT' "'" '$' "'")"
+  var_probe_case "trap command env-prefixed call is rejected" \
+    "$(printf 'run: trap %ccommand FOO=1 %cPC_CALL "a"%c EXIT' "'" '$' "'")"
+  var_probe_case "trap empty-quote-prefixed call is rejected" \
+    "$(printf 'run: trap %c""%cPC_CALL "a"%c EXIT' "'" '$' "'")"
+  var_probe_case "quote-split trap word call is rejected" \
+    "$(printf 'run: t%c%crap %c%cPC_CALL "a"%c EXIT' "'" "'" "'" '$' "'")"
+  var_probe_case "ANSI-C trap word call is rejected" \
+    "$(printf 'run: %c%ctrap%c %c%cPC_CALL "a"%c EXIT' '$' "'" "'" "'" '$' "'")"
+  # Lock-ins: the old scan already flags these (bare env/redirect eval
+  # via the word-boundary grep, IFS-subscript direct eval via the `}`
+  # anchor, trap command/braced via the raw word matches).
+  var_probe_case "IFS-subscript eval word call is rejected" \
+    "$(printf 'run: %c{IFS:0:1}eval "%cPC_CALL" "a"' '$' '$')"
+  var_probe_case "IFS-subscript eval call is rejected" \
+    "$(printf 'run: eval%c{IFS:0:1}%cPC_CALL "a"' '$' '$')"
+  var_probe_case "trap command-prefixed call is rejected" \
+    "$(printf 'run: trap %ccommand %cPC_CALL "a"%c EXIT' "'" '$' "'")"
+  var_probe_case "trap braced variable call is rejected" \
+    "$(printf 'run: trap %c%c{PC_CALL}%c "a"%c EXIT' "'" '$' "'" "'")"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
@@ -1314,7 +1536,7 @@ EOF
   var_clean_case "spaced empty-quote argument stays clean" \
     "$(printf '\"\" %cPC_CALL \"a\"' '$')"
   : >"$PC_COUNT_FIX"
-  if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then
+  if timeout 10 bash -c 'set -o pipefail; probe_count "$1" >/dev/null 2>&1' _ "$PC_COUNT_FIX"; then
     FAIL=$((FAIL + 1))
     echo "FAIL: probe_count should fail loudly on zero invocations, never return 0 as a budget" >&2
   else

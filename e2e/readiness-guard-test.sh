@@ -464,7 +464,7 @@ neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPT
 ci_knob_overrides() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1" st
-  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*[:=<]|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
+  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|[+*/%-]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|(^|[;&|(){}:])[[:space:]]*let[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|mapfile([^A-Za-z0-9_]|$)[^;&|#\n]*[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
   st=$?
   ((st == 1)) && return 0
   return "$st"
@@ -486,7 +486,7 @@ ci_flow_env_forms() {
   return "$st"
 }
 export -f ci_flow_env_forms
-override_hits="$(ci_knob_overrides "$CI_YML" 2>&1)"; override_st=$?
+override_hits="$(timeout 30 bash -c 'ci_knob_overrides "$1"' _ "$CI_YML" 2>&1)"; override_st=$?
 if ((override_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: knob scan crashed on ci.yml (status $override_st, out: $override_hits)"
@@ -496,7 +496,7 @@ else
   FAIL=$((FAIL + 1))
   echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see (override bypass): [$override_hits]"
 fi
-flow_hits="$(ci_flow_env_forms "$CI_YML" 2>&1)"; flow_st=$?
+flow_hits="$(timeout 30 bash -c 'ci_flow_env_forms "$1"' _ "$CI_YML" 2>&1)"; flow_st=$?
 if ((flow_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: flow scan crashed on ci.yml (status $flow_st, out: $flow_hits)"
@@ -508,9 +508,10 @@ else
 fi
 # Negative fixtures (strict status 1, timeout-pinned): each drives the
 # REAL scan chain (knob + flow-form reject) and must fail with exactly
-# status 1 — anything else fails the expectation: a hang (124), or a
-# pre-fix child whose scan is missing (exit 0: `|| true` absorbs the
-# command-not-found and the empty hits take the exit-0 path).
+# status 1 — anything else fails the expectation: a hang (124), a scan
+# crash (exit 2, propagated, never masked), or a pre-fix child whose
+# scan is missing (exit 127: the command is not found and the status-1
+# expectation goes red).
 # The child prints its evidence; the parent checks status and
 # needle. Pre-fix (line-start-anchored knob scan, no flow-form reject)
 # the flow/export/inline probes have nothing to fail on: the child
@@ -521,8 +522,9 @@ neg_ci_fixture() {
   local out st script
   script="$(mktemp "$STUBS/negci.XXXXXX")"
   cat >"$script" <<'EOF'
-hits="$(ci_knob_overrides "$1")" || true
-flow="$(ci_flow_env_forms "$1")" || true
+hits="$(ci_knob_overrides "$1")"; st=$?
+flow="$(ci_flow_env_forms "$1")"; fs=$?
+if ((st != 0 || fs != 0)); then echo "FAIL: knob/flow scan crashed (knob=$st flow=$fs): [$hits$flow]" >&2; exit 2; fi
 if [[ -z $hits && -z $flow ]]; then exit 0; fi
 [[ -n $hits ]] && echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see: [$hits]" >&2
 [[ -n $flow ]] && echo "FAIL: ci.yml uses flow-mapping env the scans cannot attribute: [$flow]" >&2
@@ -602,8 +604,10 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # `FOO=1 echo source` where the carrier word is the command's argument),
 # redirect prefixes (`2>/dev/null source ...`, `> f source`, stacked
 # `2> f 3> g`, env-combined `FOO=1 2>f`, mid-command `echo a > f source`),
-# `read` with an assignment target (bare `read` sets only REPLY and stays
-# clean), `printf -v` (including env/redirect-prefixed),
+# `read` with an assignment target (a quote-aware walk skips option
+# clusters and their arguments, so a bare `read` or an option-only
+# `read -r` / `read -p "prompt"` sets only REPLY and stays clean),
+# `printf -v` (including env/redirect-prefixed),
 # `declare`/`typeset`/`local` namerefs (`-n`) and exports (`-x`, with
 # optional `--`), `readonly` assignments, `export $NAME` and quoted
 # `export "K=V"` / `export 'K=V'` (with optional `--`)) are rejected.
@@ -614,17 +618,23 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # first, lines are joined comment-aware AND parity-aware (a `\` inside
 # a `#` comment does not continue; an even trailing-backslash count is
 # an escaped backslash, not a continuation), quotes/single-backslashes
-# are stripped and `$IFS` becomes a space, then plain words match —
-# the raw word-boundary spellings stay as defense in depth. Quoted
-# separators are masked before matching (a quote-aware pass turns
-# `;`/`&`/`|`/`(`/`)`/`=` inside single quotes and inside double quotes
-# — except `$(...)`/backquote execution contexts, which really run —
-# into spaces), so quoted data (`echo '; source'`) never sits in
+# are stripped and `$IFS` (including `${IFS:...}` subscripts) becomes
+# a space, then plain words match — the tolerant raw spellings stay as
+# defense in depth. Quoted separators are masked before matching (a
+# quote-aware pass turns `;`/`&`/`|`/`(`/`)`/`=` inside single quotes
+# and inside double quotes — except `$(...)`/backquote execution
+# contexts, which really run — into spaces), so quoted data
+# (`echo '; source'`, `echo 'eval'`, `echo '${!x}'`) never sits in
 # command position and stays clean; the tolerant raw grep reads masked
-# input while the word-boundary raw grep keeps raw input. `trap`
-# matches only when the action carries a carrier word in command
-# position (or a backquote/`$(...)` span carrying one): list modes
-# (`-l`/`-p`) and carrier-free actions (`trap "echo hi"`) stay clean.
+# input. Bare-word `eval` and `${!` live in the normalized python
+# match (command-position `eval`, squote-aware `${!`), not in the raw
+# grep, so quoted data never trips a word-boundary alternative. `trap`
+# actions are walked quote-aware on the ANSI-C/`$IFS`-resolved line:
+# env/redirection/`command` prefixes are skipped, then the first word
+# must be a carrier (`eval`, `source`/dot, target-carrying `read`,
+# `printf -v`) in any command of the action, or a `$(...)` span must
+# carry one; list modes (`-l`/`-p`) and carrier-free actions
+# (`trap "echo hi"`) stay clean.
 # Backquote spans are collected quote-aware (single-quoted backquotes
 # are data and stay clean). `command -v`/`-V` (describe-only, never executes)
 # stays clean, as does a literal-name assignment (`export FOO='bar'`,
@@ -733,8 +743,8 @@ def mask_line(s):
 for line in sys.stdin:
     sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
 ' <"$ci" >"$masked" || { rm -f "$masked"; return 2; }
-  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|[$][{]!|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$masked"
-    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$masked"
+  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$masked" || (( $? == 1 )) || exit 2
+    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$masked" || (( $? == 1 )) || exit 2
     SCAN_TARGET="$ci" python3 <<'PYEOF'
 import os, re
 path = os.environ["SCAN_TARGET"]
@@ -745,16 +755,215 @@ cmdany = r"(?:eval|source|\.|read|printf\s+-[A-Za-z]*v)"
 envpfx = r"[A-Za-z_][A-Za-z0-9_]*=(?:[^;&|\s]|\"[^\"]*\"|'[^']*')*"
 p_cmd = re.compile(pos + r"\s*" + cmdline + r"(?=\s|$)")
 p_env = re.compile(r"(?:^|[;&|(){}:])\s*(?:" + envpfx + r"\s+)+" + cmdany + r"(?=\s|$)")
-p_red = re.compile(r"(?:^|[;&|(){}:])\s*(?:[^;&|]*?\s+)?(?:" + envpfx + r"\s+)*(?:[0-9]*[<>]+\s*\S*\s*)+" + cmdany + r"(?=\s|$)")
+p_red = re.compile(r"(?:^|[;&|(){}:])\s*(?:[^;&|]*?\s+)?(?:(?:" + envpfx + r"|[0-9]*[<>]+\s*\S*)\s+)+" + cmdany + r"(?=\s|$)")
 sep = r"(?:^|[;&|(){}:]|!(?=\s)|\$\()"
 kw = r"(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_])"
 pos2 = r"(?:" + sep + "|" + kw + ")"
 p_decl = re.compile(r"(?<![A-Za-z0-9_=-])(?:declare|typeset|local)(?:\s+--)?\s+[^;&|]*-[A-Za-z]*[nx]|(?<![A-Za-z0-9_=-])(?:declare|typeset|local|readonly)(?:\s+--)?\s+[^;&|]*=")
 p_expdyn = re.compile(r"(?<![A-Za-z0-9_=-])export(?:\s+--)?\s+(?:[$]|[^;&|]*[$])")
 p_printf = re.compile(pos + r"\s*printf\s+-[A-Za-z]*v")
-p_read = re.compile(r"run:\s*read(?=\s+\S)|" + pos2 + r"\s*read(?=\s+\S)")
+p_readword = re.compile(pos2 + r"\s*read(?![A-Za-z0-9_])")
+def read_word(s, i):
+    n = len(s)
+    parts = []
+    q = ""
+    j = i
+    while j < n:
+        c = s[j]
+        if q:
+            if c == "\\" and j + 1 < n:
+                parts.append(s[j + 1])
+                j += 2
+            elif c == q:
+                q = ""
+                j += 1
+            else:
+                parts.append(c)
+                j += 1
+        elif c == "\\" and j + 1 < n:
+            parts.append(s[j + 1])
+            j += 2
+        elif c == "'" or c == '"':
+            q = c
+            j += 1
+        elif c in " \t;&|()":
+            break
+        else:
+            parts.append(c)
+            j += 1
+    return "".join(parts), j
+def read_has_target(rest):
+    i = 0
+    n = len(rest)
+    opts = True
+    while True:
+        while i < n and rest[i] in " \t":
+            i += 1
+        if i >= n:
+            return False
+        if rest[i] in ";|&()#":
+            return False
+        word, i = read_word(rest, i)
+        if opts and len(word) > 1 and word[0] == "-" and word != "--" and re.match(r"^[A-Za-z-]+$", word[1:]):
+            body = word[1:]
+            k = 0
+            while k < len(body) and body[k] in "ersa":
+                k += 1
+            if k < len(body) and body[k] in "pdnNtu":
+                if k == len(body) - 1:
+                    while i < n and rest[i] in " \t":
+                        i += 1
+                    if i < n and rest[i] not in ";|&()#":
+                        _, i = read_word(rest, i)
+            elif k < len(body):
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", body[k:]):
+                    return True
+                return False
+            continue
+        if opts and word == "--":
+            opts = False
+            continue
+        opts = False
+        if re.match(r"^[0-9]*[<>]+", word):
+            while i < n and rest[i] in " \t":
+                i += 1
+            if i < n and rest[i] not in ";|&()#":
+                _, i = read_word(rest, i)
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", word):
+            return True
+        return False
+def indir_hit(line):
+    q = ""
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if q == "'":
+            if c == "'":
+                q = ""
+            i += 1
+        elif q == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == '"':
+                q = ""
+                i += 1
+            elif c == "$" and line[i:i + 3] == "${!":
+                return True
+            else:
+                i += 1
+        elif c == "'":
+            q = "'"
+            i += 1
+        elif c == '"':
+            q = '"'
+            i += 1
+        elif c == "$" and line[i:i + 3] == "${!":
+            return True
+        else:
+            i += 1
+    return False
+def skip_spaces(s, i):
+    n = len(s)
+    while i < n and s[i] in " \t":
+        i += 1
+    return i
+def redir_span(s, i):
+    m = re.match(r"[0-9]*[<>]+", s[i:])
+    if not m:
+        return None
+    j = skip_spaces(s, i + len(m.group(0)))
+    if j >= len(s) or s[j] in ";|&()#":
+        return None
+    _, j = read_word(s, j)
+    return j
+def action_has_carrier(core):
+    i = 0
+    n = len(core)
+    cmd_start = True
+    while True:
+        i = skip_spaces(core, i)
+        if i >= n:
+            return False
+        if core[i] in ";|&()":
+            cmd_start = True
+            i += 1
+            continue
+        if core[i] == "#":
+            return False
+        if not cmd_start:
+            _, i = read_word(core, i)
+            continue
+        while True:
+            i = skip_spaces(core, i)
+            rs = redir_span(core, i)
+            if rs is not None:
+                i = rs
+                continue
+            w, k = read_word(core, i)
+            raw = core[i:k]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+                if re.search(r"\$\(\s*(eval|source|\.)", w):
+                    return True
+                i = k
+                continue
+            if w == "command":
+                i = k
+                continue
+            break
+        if w in ("eval", "source", "."):
+            return True
+        if w == "printf" and re.match(r"\s+-[A-Za-z]*v(?![A-Za-z])", core[k:]):
+            return True
+        if w == "read" and read_has_target(core[k:]):
+            return True
+        cmd_start = False
+        i = k
+def action_core(rest):
+    i = skip_spaces(rest, 0)
+    if i < len(rest) and rest[i] in "'\"":
+        w, _ = read_word(rest, i)
+        return w
+    return rest[i:]
+def trap_action_hit(rl):
+    for m in re.finditer(pos2 + r"\s*", rl):
+        i = m.end()
+        while True:
+            i = skip_spaces(rl, i)
+            if i >= len(rl):
+                i = -1
+                break
+            rs = redir_span(rl, i)
+            if rs is not None:
+                i = rs
+                continue
+            w, k = read_word(rl, i)
+            raw = rl[i:k]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
+                if re.search(r"\$\(\s*(eval|source|\.)", w):
+                    return True
+                i = k
+                continue
+            if w == "command":
+                i = k
+                continue
+            break
+        if i == -1:
+            continue
+        if w != "trap":
+            continue
+        rest = rl[k:]
+        if re.match(r"\s*--(?=\s|$)", rest):
+            rest = re.sub(r"^\s*--", "", rest)
+        if re.match(r"""\s*(-|""|'')(\s|$)""", rest) or re.match(r"""\s*-[lLp](\s|$)""", rest):
+            continue
+        if re.search(r"\$\(\s*(eval|source|\.)", rest):
+            return True
+        if action_has_carrier(action_core(rest)):
+            return True
+    return False
 p_trap = re.compile(r"""\btrap(?:\s+--)?\s+""")
-p_trapcmd = re.compile(r"(?:^|[;&|()])\s*" + cmdany + r"(?=\s|$)|(?:^|[;&|()])[^;&|()]*?\$\(\s*(?:eval|source|\.)")
 p_bqspan = re.compile(r"(?:^|[;&|()])\s*(?:" + cmdany + r")(?=\s|$)")
 def commented(line):
     q = ""
@@ -907,14 +1116,13 @@ def stripquotes(s):
             out += c
             i += 1
     return out
+def resolved(s):
+    s = ansidecode(s)
+    return re.sub(r"\$\{IFS[^}]*\}", " ", s).replace("$IFS", " ")
 def norm(s):
-    s = ansidecode(s)
-    s = s.replace("${IFS}", " ").replace("$IFS", " ")
-    return stripquotes(maskline(s))
+    return stripquotes(maskline(resolved(s)))
 def masked(s):
-    s = ansidecode(s)
-    s = s.replace("${IFS}", " ").replace("$IFS", " ")
-    return maskline(s)
+    return maskline(resolved(s))
 def bq_spans(line):
     spans = []
     q = ""
@@ -994,8 +1202,6 @@ def trap_core(line):
             out.append(s[i])
             i += 1
     return "".join(out)
-    w = re.match(r"""\S+""", s)
-    return w.group(0) if w else ""
 def trailing_bs(s):
     m = re.search(r"""\\+$""", s)
     return len(m.group(0)) if m else 0
@@ -1014,36 +1220,42 @@ for n, line in enumerate(text, 1):
     if not re.match(r"""^[ \t]*#""", buf):
         nl = norm(buf)
         ml = masked(buf)
+        rl = resolved(buf)
         hit = False
-        if p_cmd.search(nl) or p_env.search(ml) or p_red.search(ml) or p_read.search(nl) or p_decl.search(nl) or p_expdyn.search(nl) or p_printf.search(nl):
+        if p_cmd.search(nl) or p_env.search(ml) or p_red.search(ml) or p_decl.search(nl) or p_expdyn.search(nl) or p_printf.search(nl) or indir_hit(buf):
             hit = True
+        if not hit:
+            rm = p_readword.search(ml)
+            if rm and read_has_target(ml[rm.end():]):
+                hit = True
         if not hit:
             for span in bq_spans(buf):
                 if p_bqspan.search(norm(span)):
                     hit = True
                     break
         if not hit:
+            if trap_action_hit(rl):
+                hit = True
+        if not hit:
             act = trap_core(buf)
             if act:
-                nact = norm(act)
-                if p_trapcmd.search(nact):
-                    hit = True
-                else:
-                    for span in bq_spans(act):
-                        if p_bqspan.search(norm(span)):
-                            hit = True
-                            break
+                for span in bq_spans(act):
+                    if p_bqspan.search(norm(span)):
+                        hit = True
+                        break
         if hit:
             print("%d:%s" % (start, buf))
     buf = ""
 PYEOF
+    s3=$?
+    exit "$s3"
   } | grep -vE '^[0-9]+:[[:space:]]*#'
   st="${PIPESTATUS[0]}"
   rm -f "$masked"
   return "$st"
 }
 export -f ci_unscannable_forms
-carrier_hits="$(ci_unscannable_forms "$CI_YML" 2>&1)"; carrier_st=$?
+carrier_hits="$(timeout 30 bash -c 'ci_unscannable_forms "$1"' _ "$CI_YML" 2>&1)"; carrier_st=$?
 if ((carrier_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: carrier scan crashed on ci.yml (status $carrier_st, out: $carrier_hits)"
@@ -1054,15 +1266,17 @@ else
   echo "FAIL: ci.yml uses unscannable override carriers (merge key, alias value, eval, indirection): [$carrier_hits]"
 fi
 # Negative fixtures (strict status 1, timeout-pinned): each carrier
-# shape must fail loudly with its own text named. Pre-fix (no carrier
-# scan) every child exits 0 and the status-1 expectation goes red.
+# shape must fail loudly with its own text named. A scan crash exits 2
+# (propagated, never masked); pre-fix (no carrier scan) every child
+# exits 127 and the status-1 expectation goes red.
 neg_carrier_fixture() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local desc="$1" needle="$2" fci="$3"
   local out st script
   script="$(mktemp "$STUBS/negcarrier.XXXXXX")"
   cat >"$script" <<'EOF'
-hits="$(ci_unscannable_forms "$1")" || true
+hits="$(ci_unscannable_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: carrier scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: ci.yml uses unscannable override carriers: [$hits]" >&2
 exit 1
@@ -1099,8 +1313,8 @@ EVALSPLIT_CI="$(mktemp "$STUBS/ci-evalsplit.XXXXXX")"
 cp "$CI_YML" "$EVALSPLIT_CI"
 printf "          run: e''val \"export \${K}_ATTEMPTS=100\"\n" >>"$EVALSPLIT_CI"
 neg_carrier_fixture "quote-split eval carrier is rejected" "e''val" "$EVALSPLIT_CI"
-# (`"eval"` and `\eval` need no fixture: the plain-word boundary
-# already flags them, verified by replay on the previous scan.)
+# (`"eval"` and `\eval` need no fixture: the scan flags both,
+# verified by replay on the current scan.)
 INDIRECT_CI="$(mktemp "$STUBS/ci-indirect.XXXXXX")"
 cp "$CI_YML" "$INDIRECT_CI"
 printf "          run: export \${!PREFIX_*}\n" >>"$INDIRECT_CI"
@@ -1417,6 +1631,58 @@ BQPF_CI="$(mktemp "$STUBS/ci-bqpf.XXXXXX")"
 cp "$CI_YML" "$BQPF_CI"
 printf "          run: \`printf -v WARMUP_ATTEMPTS v\`\n" >>"$BQPF_CI"
 neg_carrier_fixture "backquote printf-v carrier is rejected" "printf -v" "$BQPF_CI"
+# Redirect-then-env and trap-action prefixes (TASK-25 round 8): the old
+# env/redirect match only allowed env words BEFORE redirections and the
+# old trap check knew no prefixes, so every shape below exits 0 there
+# (hole-fixes) while the merged loop and the quote-aware trap walk flag
+# them here.
+REDIRENV_CI="$(mktemp "$STUBS/ci-redirenv.XXXXXX")"
+cp "$CI_YML" "$REDIRENV_CI"
+printf '          run: >f FOO=1 source ./env.sh\n' >>"$REDIRENV_CI"
+neg_carrier_fixture "redirect-then-env source carrier is rejected" ">f FOO=1 source" "$REDIRENV_CI"
+TRAPENV_CI="$(mktemp "$STUBS/ci-trapenv.XXXXXX")"
+cp "$CI_YML" "$TRAPENV_CI"
+printf "          run: trap 'FOO=1 source ./env.sh' EXIT\n" >>"$TRAPENV_CI"
+neg_carrier_fixture "trap-action env-prefixed source carrier is rejected" "trap 'FOO=1 source" "$TRAPENV_CI"
+TRAPREDIR_CI="$(mktemp "$STUBS/ci-trapredir.XXXXXX")"
+cp "$CI_YML" "$TRAPREDIR_CI"
+printf "          run: trap '>f source ./env.sh' EXIT\n" >>"$TRAPREDIR_CI"
+neg_carrier_fixture "trap-action redirect-prefixed source carrier is rejected" "trap '>f source" "$TRAPREDIR_CI"
+TRAPANSI_CI="$(mktemp "$STUBS/ci-trapansi.XXXXXX")"
+cp "$CI_YML" "$TRAPANSI_CI"
+printf "          run: $'trap' 'source ./env.sh' EXIT\n" >>"$TRAPANSI_CI"
+neg_carrier_fixture "ANSI-C trap word carrier is rejected" "$'trap'" "$TRAPANSI_CI"
+TRAPSPLITW_CI="$(mktemp "$STUBS/ci-trapsplitw.XXXXXX")"
+cp "$CI_YML" "$TRAPSPLITW_CI"
+printf "          run: t''rap 'source ./env.sh' EXIT\n" >>"$TRAPSPLITW_CI"
+neg_carrier_fixture "quote-split trap word carrier is rejected" "t''rap" "$TRAPSPLITW_CI"
+TRAPANSIACT_CI="$(mktemp "$STUBS/ci-trapansiact.XXXXXX")"
+cp "$CI_YML" "$TRAPANSIACT_CI"
+printf "          run: trap $'source ./env.sh' EXIT\n" >>"$TRAPANSIACT_CI"
+neg_carrier_fixture "ANSI-C trap action carrier is rejected" "$'source" "$TRAPANSIACT_CI"
+# `${IFS:...}` subscript plus ANSI-C (hole-fix: the old normalization
+# knew only the bare `${IFS}`/`$IFS` spellings, and only the bare word
+# reaches the old grep, so the composed shape below exits 0 there).
+IFSANSI_CI="$(mktemp "$STUBS/ci-ifsansi.XXXXXX")"
+cp "$CI_YML" "$IFSANSI_CI"
+printf "          run: $'source'\${IFS:0:1}./env.sh\n" >>"$IFSANSI_CI"
+neg_carrier_fixture "ANSI-C plus IFS-subscript source carrier is rejected" "$'source'\${IFS" "$IFSANSI_CI"
+# Lock-ins (flagged by the previous scan too, via the raw grep): the
+# `${IFS:...}` subscript next to a bare word, and the trap forms with
+# one, already trip the old word match; these pin that the normalized
+# python stage confirms them too.
+IFSSUB_CI="$(mktemp "$STUBS/ci-ifssub.XXXXXX")"
+cp "$CI_YML" "$IFSSUB_CI"
+printf '          run: ${IFS:0:1}source ./env.sh\n' >>"$IFSSUB_CI"
+neg_carrier_fixture "IFS-subscript source carrier is rejected" '${IFS:0:1}source' "$IFSSUB_CI"
+TRAPIFS_CI="$(mktemp "$STUBS/ci-trapifs.XXXXXX")"
+cp "$CI_YML" "$TRAPIFS_CI"
+printf "          run: trap '\${IFS:0:1}source ./env.sh' EXIT\n" >>"$TRAPIFS_CI"
+neg_carrier_fixture "trap-action IFS-subscript carrier is rejected" '${IFS:0:1}source' "$TRAPIFS_CI"
+TRAPIFSSUB_CI="$(mktemp "$STUBS/ci-trapifssub.XXXXXX")"
+cp "$CI_YML" "$TRAPIFSSUB_CI"
+printf "          run: trap 'source\${IFS:0:1}./env.sh' EXIT\n" >>"$TRAPIFSSUB_CI"
+neg_carrier_fixture "trap-action IFS-subscript separator carrier is rejected" 'source${IFS' "$TRAPIFSSUB_CI"
 # Boundary pin (expects exit 0, passes pre- and post-fix): literal-name
 # assignments carry their knob literal, so the KNOB scan (not the
 # carrier scan) owns them. Each pin proves BOTH halves on the same
@@ -1445,7 +1711,8 @@ EOF
   else
     script="$(mktemp "$STUBS/knobfires.XXXXXX")"
     cat >"$script" <<'EOF'
-hits="$(ci_knob_overrides "$1")" || true
+hits="$(ci_knob_overrides "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: knob scan crashed (status $st): [$hits]" >&2; exit 2; fi
 if [[ -n $hits ]]; then echo "$hits"; exit 0; fi
 echo "FAIL: ci.yml knob overrides: expected a hit" >&2
 exit 1
@@ -1470,6 +1737,31 @@ LITLET_CI="$(mktemp "$STUBS/ci-litlet.XXXXXX")"
 cp "$CI_YML" "$LITLET_CI"
 printf '          run: let WARMUP_ATTEMPTS=1+2\n' >>"$LITLET_CI"
 carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns it)" "$LITLET_CI" "WARMUP_ATTEMPTS"
+# Literal-name knob assignments the old scan misses (hole-fixes): the
+# old `[:=<]`-anchored match sees no assignment in `mapfile` targets,
+# `((...))` arithmetic, or operator-assignments, so each shape below
+# exits 0 there. The carrier scan stays silent on all five (no carrier
+# word), and the extended knob scan fires — pinned by the split pins.
+MAPFILE_CI="$(mktemp "$STUBS/ci-mapfile.XXXXXX")"
+cp "$CI_YML" "$MAPFILE_CI"
+printf '          run: mapfile -t WARMUP_ATTEMPTS\n' >>"$MAPFILE_CI"
+carrier_clean_case "literal mapfile-assignment stays carrier-clean (knob scan owns it)" "$MAPFILE_CI" "WARMUP_ATTEMPTS"
+ARITHOP_CI="$(mktemp "$STUBS/ci-arithop.XXXXXX")"
+cp "$CI_YML" "$ARITHOP_CI"
+printf '          run: (( WARMUP_ATTEMPTS += 5 ))\n' >>"$ARITHOP_CI"
+carrier_clean_case "literal arithmetic-assignment stays carrier-clean (knob scan owns it)" "$ARITHOP_CI" "WARMUP_ATTEMPTS"
+ARITHPP_CI="$(mktemp "$STUBS/ci-arithpp.XXXXXX")"
+cp "$CI_YML" "$ARITHPP_CI"
+printf '          run: (( WARMUP_ATTEMPTS++ ))\n' >>"$ARITHPP_CI"
+carrier_clean_case "literal arithmetic-increment stays carrier-clean (knob scan owns it)" "$ARITHPP_CI" "WARMUP_ATTEMPTS"
+BAREOP_CI="$(mktemp "$STUBS/ci-bareop.XXXXXX")"
+cp "$CI_YML" "$BAREOP_CI"
+printf '          run: WARMUP_ATTEMPTS+=5\n' >>"$BAREOP_CI"
+carrier_clean_case "literal operator-assignment stays carrier-clean (knob scan owns it)" "$BAREOP_CI" "WARMUP_ATTEMPTS"
+LETPP_CI="$(mktemp "$STUBS/ci-letpp.XXXXXX")"
+cp "$CI_YML" "$LETPP_CI"
+printf '          run: let WARMUP_ATTEMPTS++\n' >>"$LETPP_CI"
+carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it)" "$LETPP_CI" "WARMUP_ATTEMPTS"
 # Accepted residual, pinned at its boundary. Each EXECUTING shape below
 # was verified to REALLY EXECUTE (see the execution proofs after this
 # probe) yet carries no knob literal and none of the carrier syntaxes
@@ -1479,14 +1771,23 @@ carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns i
 #   carries no marker);
 # - describe-only `command -v`/`-V` (never executes);
 # - a bare `read` with no assignment target (sets only REPLY, which a
-#   pipeline subshell discards anyway, never a knob);
+#   pipeline subshell discards anyway, never a knob), including
+#   option-only forms (`read -r`, `read -t 5`, `read -p "prompt"` — a
+#   multi-word prompt stays loud: quote-stripping merges it with the
+#   following word, so the scan cannot tell it from a target);
 # - dynamic shell assignments with no literal name: `let $A=...`,
-#   `(( $A ... ))`, `env $A=... cmd`, `mapfile` (the target array is a
-#   lowercase shell variable, never a knob literal). `read` with a
-#   target (`read -r X`, `read -a $A`) stays REJECTED — it assigns.
-# - quoted separator data (`echo '; source ...'`): quotes are never
-#   command positions (pinned by the masking pass, no execution proof
-#   needed — `echo` obviously runs).
+#   `(( $A ... ))`, `env $A=... cmd`, `mapfile -t LINES` (the target
+#   array is a lowercase shell variable, never a knob literal).
+#   Literal-name forms (`mapfile -t WARMUP_ATTEMPTS`,
+#   `(( WARMUP_ATTEMPTS += 5 ))`, `(( WARMUP_ATTEMPTS++ ))`,
+#   `WARMUP_ATTEMPTS+=5`, `let WARMUP_ATTEMPTS++`) are NOT residual —
+#   they assign the knob, so the KNOB scan rejects them (pinned by the
+#   knob negs below). `read` with a target (`read -r X`, `read -a $A`)
+#   stays REJECTED — it assigns.
+# - quoted separator data (`echo '; source ...'`) and quoted carrier
+#   words (`echo 'eval'`, `echo "eval"`, `echo '${!x}'`): quotes are
+#   never command positions (pinned by the masking pass, no execution
+#   proof needed — `echo` obviously runs).
 # A `coproc` prefix with no carrier word is accepted on the same basis
 # (no knob literal, no carrier word); the earlier "subshell" rationale
 # was wrong — a coproc CAN redirect-append to a file — so acceptance
@@ -1518,6 +1819,13 @@ printf "          run: A=WARMUP_ATTEMPTS; env \"\$A=42\" bash -c \"exit 0\"\\n"
 printf '          run: printf "a\\nb\\n" | mapfile -t LINES\n'
 printf '          run: printf "hi\\n" | { read; }\n'
 printf "          run: echo '; source ./env.sh'\n"
+printf "          run: echo 'eval'\n"
+printf '          run: echo "eval"\n'
+printf "          run: echo '\${!x}'\n"
+printf '          run: read -r\n'
+printf '          run: read -t 5\n'
+printf "          run: read -p \"prompt\"\n"
+printf '          run: date | read -r\n'
 } >>"$RESIDUAL_CI"
 residual_script="$(mktemp "$STUBS/residual.XXXXXX")"
 cat >"$residual_script" <<'EOF'
@@ -1550,6 +1858,10 @@ let "$A=1+2"
 env "$A=42" bash -c '[[ $WARMUP_ATTEMPTS == 42 ]]' || exit 12
 printf 'a\nb\n' | { mapfile -t LINES; [[ ${#LINES[@]} == 2 ]]; } || exit 13
 printf 'hi\n' | { read; [[ $REPLY == hi ]]; } || exit 14
+printf 'hi\n' | { read -r; [[ $REPLY == hi ]]; } || exit 17
+printf 'hi\n' | { read -t 5; [[ $REPLY == hi ]]; } || exit 18
+read -p "prompt" <<< "hi" || exit 19
+[[ $REPLY == hi ]] || exit 20
 command -V echo >/dev/null || exit 15
 command -v echo >/dev/null || exit 16
 EOF
