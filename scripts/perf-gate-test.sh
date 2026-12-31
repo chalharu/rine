@@ -590,7 +590,7 @@ if command -v python3 >/dev/null 2>&1; then
   # line the stray exclusion must not learn to ignore).
   probe_count_is() {
     local file="$1" expected="$2" got
-    got="$(timeout 10 bash -c '_CMP="$1"; shift; probe_count "$1"' _ "$_CMP" "$file")" || return 1
+    got="$(timeout 10 bash -c "_CMP=\"$_CMP\"; probe_count \"\$1\"" _ "$file")" || return 1
     [[ $got == "$expected" ]]
   }
   # stray_probe_forms <file>: any compare_probe mention that is not a
@@ -829,7 +829,7 @@ EOF
     [[ -n $val ]] && grep -qE "^[[:space:]]*${val}\(\)" "$file"
   }
   export -f cmp_def_matches
-  if timeout 10 bash -c 'cmp_def_matches "$1"' _ "${BASH_SOURCE[0]:-$0}"; then
+  if timeout 10 bash -c "cmp_def_matches \"\$1\"" _ "${BASH_SOURCE[0]:-$0}"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
