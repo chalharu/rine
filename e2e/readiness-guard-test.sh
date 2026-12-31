@@ -486,7 +486,7 @@ ci_flow_env_forms() {
   return "$st"
 }
 export -f ci_flow_env_forms
-override_hits="$(timeout 30 bash -c 'ci_knob_overrides "$1"' _ "$CI_YML" 2>&1)"; override_st=$?
+override_hits="$(timeout 30 bash -c "ci_knob_overrides \"\$1\"" _ "$CI_YML" 2>&1)"; override_st=$?
 if ((override_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: knob scan crashed on ci.yml (status $override_st, out: $override_hits)"
@@ -496,7 +496,7 @@ else
   FAIL=$((FAIL + 1))
   echo "FAIL: ci.yml sets warmup knobs the budget pins cannot see (override bypass): [$override_hits]"
 fi
-flow_hits="$(timeout 30 bash -c 'ci_flow_env_forms "$1"' _ "$CI_YML" 2>&1)"; flow_st=$?
+flow_hits="$(timeout 30 bash -c "ci_flow_env_forms \"\$1\"" _ "$CI_YML" 2>&1)"; flow_st=$?
 if ((flow_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: flow scan crashed on ci.yml (status $flow_st, out: $flow_hits)"
@@ -1256,7 +1256,7 @@ PYEOF
   return "$st"
 }
 export -f ci_unscannable_forms
-carrier_hits="$(timeout 30 bash -c 'ci_unscannable_forms "$1"' _ "$CI_YML" 2>&1)"; carrier_st=$?
+carrier_hits="$(timeout 30 bash -c "ci_unscannable_forms \"\$1\"" _ "$CI_YML" 2>&1)"; carrier_st=$?
 if ((carrier_st != 0)); then
   FAIL=$((FAIL + 1))
   echo "FAIL: carrier scan crashed on ci.yml (status $carrier_st, out: $carrier_hits)"
@@ -1674,16 +1674,16 @@ neg_carrier_fixture "ANSI-C plus IFS-subscript source carrier is rejected" "$'so
 # python stage confirms them too.
 IFSSUB_CI="$(mktemp "$STUBS/ci-ifssub.XXXXXX")"
 cp "$CI_YML" "$IFSSUB_CI"
-printf '          run: ${IFS:0:1}source ./env.sh\n' >>"$IFSSUB_CI"
-neg_carrier_fixture "IFS-subscript source carrier is rejected" '${IFS:0:1}source' "$IFSSUB_CI"
+printf "          run: \${IFS:0:1}source ./env.sh\\n" >>"$IFSSUB_CI"
+neg_carrier_fixture "IFS-subscript source carrier is rejected" "\${IFS:0:1}source" "$IFSSUB_CI"
 TRAPIFS_CI="$(mktemp "$STUBS/ci-trapifs.XXXXXX")"
 cp "$CI_YML" "$TRAPIFS_CI"
 printf "          run: trap '\${IFS:0:1}source ./env.sh' EXIT\n" >>"$TRAPIFS_CI"
-neg_carrier_fixture "trap-action IFS-subscript carrier is rejected" '${IFS:0:1}source' "$TRAPIFS_CI"
+neg_carrier_fixture "trap-action IFS-subscript carrier is rejected" "\${IFS:0:1}source" "$TRAPIFS_CI"
 TRAPIFSSUB_CI="$(mktemp "$STUBS/ci-trapifssub.XXXXXX")"
 cp "$CI_YML" "$TRAPIFSSUB_CI"
 printf "          run: trap 'source\${IFS:0:1}./env.sh' EXIT\n" >>"$TRAPIFSSUB_CI"
-neg_carrier_fixture "trap-action IFS-subscript separator carrier is rejected" 'source${IFS' "$TRAPIFSSUB_CI"
+neg_carrier_fixture "trap-action IFS-subscript separator carrier is rejected" "source\${IFS" "$TRAPIFSSUB_CI"
 # Boundary pin (expects exit 0, passes pre- and post-fix): literal-name
 # assignments carry their knob literal, so the KNOB scan (not the
 # carrier scan) owns them. Each pin proves BOTH halves on the same
@@ -1745,23 +1745,23 @@ carrier_clean_case "literal let-assignment stays carrier-clean (knob scan owns i
 # word), and the extended knob scan fires — pinned by the split pins.
 MAPFILE_CI="$(mktemp "$STUBS/ci-mapfile.XXXXXX")"
 cp "$CI_YML" "$MAPFILE_CI"
-printf "          run: mapfile -t $WARMUP_KNOB\\n" >>"$MAPFILE_CI"
+printf '          run: mapfile -t %s\n' "$WARMUP_KNOB" >>"$MAPFILE_CI"
 carrier_clean_case "literal mapfile-assignment stays carrier-clean (knob scan owns it)" "$MAPFILE_CI" "$WARMUP_KNOB"
 ARITHOP_CI="$(mktemp "$STUBS/ci-arithop.XXXXXX")"
 cp "$CI_YML" "$ARITHOP_CI"
-printf "          run: (( $WARMUP_KNOB += 5 ))\\n" >>"$ARITHOP_CI"
+printf '          run: (( %s += 5 ))\n' "$WARMUP_KNOB" >>"$ARITHOP_CI"
 carrier_clean_case "literal arithmetic-assignment stays carrier-clean (knob scan owns it)" "$ARITHOP_CI" "$WARMUP_KNOB"
 ARITHPP_CI="$(mktemp "$STUBS/ci-arithpp.XXXXXX")"
 cp "$CI_YML" "$ARITHPP_CI"
-printf "          run: (( $WARMUP_KNOB++ ))\\n" >>"$ARITHPP_CI"
+printf '          run: (( %s++ ))\n' "$WARMUP_KNOB" >>"$ARITHPP_CI"
 carrier_clean_case "literal arithmetic-increment stays carrier-clean (knob scan owns it)" "$ARITHPP_CI" "$WARMUP_KNOB"
 BAREOP_CI="$(mktemp "$STUBS/ci-bareop.XXXXXX")"
 cp "$CI_YML" "$BAREOP_CI"
-printf "          run: $WARMUP_KNOB+=5\\n" >>"$BAREOP_CI"
+printf '          run: %s+=5\n' "$WARMUP_KNOB" >>"$BAREOP_CI"
 carrier_clean_case "literal operator-assignment stays carrier-clean (knob scan owns it)" "$BAREOP_CI" "$WARMUP_KNOB"
 LETPP_CI="$(mktemp "$STUBS/ci-letpp.XXXXXX")"
 cp "$CI_YML" "$LETPP_CI"
-printf "          run: let $WARMUP_KNOB++\\n" >>"$LETPP_CI"
+printf '          run: let %s++\n' "$WARMUP_KNOB" >>"$LETPP_CI"
 carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it)" "$LETPP_CI" "$WARMUP_KNOB"
 # Accepted residual, pinned at its boundary. Each EXECUTING shape below
 # was verified to REALLY EXECUTE (see the execution proofs after this

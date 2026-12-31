@@ -617,7 +617,7 @@ if command -v python3 >/dev/null 2>&1; then
   }
   export -f stray_probe_forms
   PC_LISTENER_SECS=180
-  PC_PROBES="$(timeout 30 bash -c 'probe_count "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
+  PC_PROBES="$(timeout 30 bash -c "probe_count \"\$1\"" _ "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
   if [[ ! $PC_PROBES =~ ^[0-9]+$ ]] || ((PC_PROBES < 1)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: probe count extraction broken (got [$PC_PROBES]): the listener pin cannot prove its budget" >&2
@@ -880,7 +880,7 @@ EOF
   # literals are comments, the function definition, the constant
   # definition, and countable invocations — nothing uncounted may
   # hide here.
-  PC_STRAY_SELF="$(timeout 30 bash -c 'stray_probe_forms "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_STRAY_SELF_ST=$?
+  PC_STRAY_SELF="$(timeout 30 bash -c "stray_probe_forms \"\$1\"" _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_STRAY_SELF_ST=$?
   if ((PC_STRAY_SELF_ST != 0)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: uncounted-probe scan crashed on this file (status $PC_STRAY_SELF_ST): [$PC_STRAY_SELF]" >&2
@@ -1314,7 +1314,7 @@ PYEOF
     return "$sc"
   }
   export -f var_call_forms
-  PC_VAR_SELF="$(timeout 30 bash -c 'var_call_forms "$1"' _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
+  PC_VAR_SELF="$(timeout 30 bash -c "var_call_forms \"\$1\"" _ "${BASH_SOURCE[0]:-$0}" 2>&1)"; PC_VAR_SELF_ST=$?
   if ((PC_VAR_SELF_ST != 0)); then
     FAIL=$((FAIL + 1))
     echo "FAIL: indirect-invocation scan crashed on this file (status $PC_VAR_SELF_ST): [$PC_VAR_SELF]" >&2
@@ -1536,7 +1536,7 @@ EOF
   var_clean_case "spaced empty-quote argument stays clean" \
     "$(printf '\"\" %cPC_CALL \"a\"' '$')"
   : >"$PC_COUNT_FIX"
-  if timeout 10 bash -c 'set -o pipefail; probe_count "$1" >/dev/null 2>&1' _ "$PC_COUNT_FIX"; then
+  if timeout 10 bash -c "set -o pipefail; probe_count \"\$1\" >/dev/null 2>&1" _ "$PC_COUNT_FIX"; then
     FAIL=$((FAIL + 1))
     echo "FAIL: probe_count should fail loudly on zero invocations, never return 0 as a budget" >&2
   else
