@@ -559,6 +559,12 @@ if command -v python3 >/dev/null 2>&1; then
   # a shorter deadline would trade the flake for false timeout
   # failures). (Pre-fix: 55s listener vs 2x60s probes.)
   PC_PROBE_TIMEOUT=60
+  # Shared probe name: the scanner patterns below expand it instead of
+  # spelling it, so the scanner's own lines never contain a literal
+  # (literals appear only in comments, this definition, real
+  # invocations, and the exact-line exclusion in the stray scan).
+  _CMP='compare_probe'
+  export _CMP
   # probe_count <file>: number of compare_probe invocations in <file>.
   # The listener pin below reads this count from the test itself
   # (never hand-copied): adding a compare_probe call without extending
@@ -574,21 +580,26 @@ if command -v python3 >/dev/null 2>&1; then
   # non-word char before it and whitespace plus a quote after it.
   probe_count() {
     local file="$1"
-    grep -oE "(^|[^A-Za-z0-9_\"'./-])compare_probe[[:space:]]+[\"']" "$file" | wc -l | tr -d '[:space:]'
+    grep -oE "(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']" "$file" | wc -l | tr -d '[:space:]'
   }
   # stray_probe_forms <file>: any compare_probe mention that is not a
-  # full-line comment, the function definition, the counter pattern or
-  # the shared name below, and is not a countable invocation is an
+  # full-line comment, this file's constant definition, or the real
+  # function definition, and is not a countable invocation is an
   # uncounted shape (obfuscated call, stray text) and fails loudly
-  # here instead of silently under-provisioning the listener. The
-  # countable occurrences are stripped per line first, so an obfuscated
-  # call hiding next to a real one on the same line is still caught.
-  # Full-line comments may mention the name freely — that is the
-  # accepted boundary, pinned by the clean-file pin below. Pure: prints
-  # offending lines, nothing when clean.
+  # here instead of silently under-provisioning the listener.
+  # Exclusions are per-occurrence, never whole lines: the countable
+  # shape and the definition shape are stripped from each line first,
+  # so an obfuscated call hiding anywhere on an excluded-looking line
+  # (e.g. after `grep -oE ...`, or inside a same-line definition) is
+  # still caught. The constant definition is the only line-dropped
+  # exclusion, and it is byte-exact with an end anchor — any appended
+  # call breaks the anchor and gets flagged. Full-line comments may
+  # mention the name freely — that is the accepted boundary, pinned by
+  # the clean-file pin below. Pure: prints offending lines, nothing
+  # when clean.
   stray_probe_forms() {
     local file="$1"
-    grep -nE 'compare_probe' "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE 'compare_probe\(\) \{|grep -[co]E|PC_CALL="compare_probe"' | sed -E "s:(^|[^A-Za-z0-9_\"'./-])compare_probe[[:space:]]+[\"']: :g" | grep -E 'compare_probe'
+    grep -nE "$_CMP" "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE "^[0-9]+:[[:space:]]*_CMP='$_CMP'$" | sed -E -e "s:(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']: :g" -e "s/${_CMP}\(\)/ /g" | grep -E "$_CMP"
   }
   export -f stray_probe_forms
   PC_LISTENER_SECS=180
@@ -609,7 +620,7 @@ if command -v python3 >/dev/null 2>&1; then
   # The fixtures build their calls through the shared name so this
   # file's own fixture text never contains a countable shape (which the
   # unanchored counter would otherwise count as extra probes).
-  PC_CALL="compare_probe"
+  PC_CALL="$_CMP"
   PC_COUNT_FIX="$(mktemp)"
   printf '  %s "a" "b" "c"\n  %s "d" "e" "f"\n  %s "g" "h" "i"\n' \
     "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_COUNT_FIX"
@@ -704,6 +715,17 @@ EOF
   printf '%s "ok" "ok" "ok"; eval "%s \\"a\\""\n' \
     "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "same-line stray shape is rejected" "eval" "$PC_STRAY_FIX"
+  # Excluded-looking prefixes must not hide a call either: the old
+  # per-line exclusions dropped any line mentioning an assignment
+  # (`PC_CALL="compare_probe"`) or a definition (`compare_probe() {`),
+  # so a call appended on the same line sailed through. Both shapes
+  # are built without literals so the fixture file alone carries them.
+  printf '%s="%s"; eval "%s \\"a\\""\n' \
+    "$PC_CALL" "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
+  stray_probe_case "assignment-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
+  printf '%s() { eval "%s \\"a\\""; }\n' \
+    "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
+  stray_probe_case "definition-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
   rm -f "$PC_STRAY_FIX"
   # Clean-file stray pin (accepted boundary): the real file's only
   # mentions are comments, the definition, the counter, the shared
@@ -715,17 +737,25 @@ EOF
     FAIL=$((FAIL + 1))
     echo "FAIL: uncounted probe shape in this file: [$PC_STRAY_SELF]" >&2
   fi
-  # Indirect-invocation reject: `$PC_CALL "args"` in command position
-  # runs the probe while every textual counter stays blind (the name
-  # appears only as a variable), so it must fail loudly here. Quoted
-  # data uses (`printf ... "$PC_CALL"`, the assignment) never sit in
-  # command position and stay clean — the `[$]` spelling keeps the
-  # pattern itself free of an expandable `$VAR` token. The child runs
-  # the REAL scan and must exit exactly 1 naming the variable;
-  # pre-fix (no scan) it exits 0 and the expectation goes red.
+  # Indirect-invocation reject: `$PC_CALL`, `"$PC_CALL"` or
+  # `${PC_CALL}` in command position runs the probe while every textual
+  # counter stays blind (the name appears only as a variable), so each
+  # shape must fail loudly here. Quoted data uses (`printf ...` args,
+  # the assignment) never sit in command position and stay clean — the
+  # `[$]`/`[{]` spellings keep the pattern itself free of an expandable
+  # `$VAR` token, and full-line comments stay exempt. Backslash
+  # continuations are joined first: a data argument on a continuation
+  # line belongs to its logical line (`printf ...`), so it never looks
+  # command-positioned, while a command split across lines still joins
+  # into one flaggable command. An env-prefixed variable
+  # (`FOO=1 $PC_CALL ...`) is out of scope: no marker distinguishes it
+  # from a plain assignment, so it stays in the visible-in-review
+  # residual class. The child runs the REAL scan and must exit exactly
+  # 1 naming the variable; pre-fix (no scan) it exits 0 and the
+  # expectation goes red.
   var_call_forms() {
     local file="$1"
-    grep -nE '[$]PC_CALL' "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | sed -E 's/"[$]PC_CALL"/ /g' | grep -E '[$]PC_CALL'
+    awk '{ if (/\\$/) { sub(/\\$/, ""); printf "%s", $0; next } print }' "$file" | grep -E '[$]PC_CALL|[{]PC_CALL[}]' | grep -vE '^[[:space:]]*#' | grep -E "(^|[;{}&|()])[[:space:]]*([$]PC_CALL|\"[$]PC_CALL\"|[$][{]PC_CALL[}])([^A-Za-z0-9_]|$)"
   }
   export -f var_call_forms
   PC_VAR_SELF="$(var_call_forms "${BASH_SOURCE[0]:-$0}" 2>&1)" || true
@@ -735,30 +765,43 @@ EOF
     FAIL=$((FAIL + 1))
     echo "FAIL: indirect probe invocation in this file: [$PC_VAR_SELF]" >&2
   fi
-  PC_VAR_FIX="$(mktemp)"
-  printf '  %cPC_CALL "a" "b" "c"\n' '$' >"$PC_VAR_FIX"
-  PC_VAR_SCRIPT="$(mktemp)"
-  cat >"$PC_VAR_SCRIPT" <<'EOF'
+  var_probe_case() {
+    local desc="$1"
+    local content="$2"
+    local fix script out st
+    fix="$(mktemp)"
+    printf '%s\n' "$content" >"$fix"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
 hits="$(var_call_forms "$1")" || true
 if [[ -z $hits ]]; then exit 0; fi
 echo "FAIL: indirect probe invocation: [$hits]" >&2
 exit 1
 EOF
-  PC_VAR_OUT="$(timeout 10 bash "$PC_VAR_SCRIPT" "$PC_VAR_FIX" 2>&1)"
-  PC_VAR_ST=$?
-  if ((PC_VAR_ST == 124)); then
-    FAIL=$((FAIL + 1))
-    echo "FAIL: indirect-invocation detection timed out: the scan must fail fast, never hang" >&2
-  elif ((PC_VAR_ST != 1)); then
-    FAIL=$((FAIL + 1))
-    echo "FAIL: indirect-invocation detection must fail with exactly status 1, got $PC_VAR_ST (out: $PC_VAR_OUT)" >&2
-  elif [[ $PC_VAR_OUT != *'PC_CALL'* ]]; then
-    FAIL=$((FAIL + 1))
-    echo "FAIL: indirect-invocation detection should name the variable, got [$PC_VAR_OUT] (status $PC_VAR_ST)" >&2
-  else
-    PASS=$((PASS + 1))
-  fi
-  rm -f "$PC_VAR_FIX" "$PC_VAR_SCRIPT"
+    out="$(timeout 10 bash "$script" "$fix" 2>&1)"
+    st=$?
+    rm -f "$fix" "$script"
+    if ((st == 124)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: indirect-invocation detection timed out ($desc): the scan must fail fast, never hang" >&2
+    elif ((st != 1)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: indirect-invocation detection must fail with exactly status 1 ($desc), got $st (out: $out)" >&2
+    elif [[ $out != *'PC_CALL'* ]]; then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: indirect-invocation detection should name the variable ($desc), got [$out] (status $st)" >&2
+    else
+      PASS=$((PASS + 1))
+    fi
+  }
+  # The fixtures are assembled from characters so the fixture builder
+  # itself never spells the variable (the temp file alone carries it).
+  var_probe_case "bare variable call is rejected" \
+    "$(printf '  %cPC_CALL "a" "b" "c"' '$')"
+  var_probe_case "quoted variable call is rejected" \
+    "$(printf '  "%cPC_CALL" "a" "b" "c"' '$')"
+  var_probe_case "braced variable call is rejected" \
+    "$(printf '  %c{PC_CALL} "a" "b" "c"' '$')"
   : >"$PC_COUNT_FIX"
   if probe_count "$PC_COUNT_FIX" >/dev/null 2>&1; then
     FAIL=$((FAIL + 1))

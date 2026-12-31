@@ -366,8 +366,10 @@ budget_pin "k8s warmup vs k8s-apiserver-sqlite" "$K_WORST" "$K8S_SQLITE_SECS"
 budget_pin "k8s warmup vs k8s-apiserver-oracle" "$K_WORST" "$K8S_ORACLE_SECS"
 # Negative fixture pins (timeout-pinned; strict status 1): each fixture
 # drives the REAL extraction+pin chain and must fail with exactly
-# status 1 — 124 (hang) and 127 (missing function) must not pass as
-# failure. The child prints its evidence; the parent checks status and
+# status 1 — anything else fails the expectation: a hang (124), or a
+# pre-fix child whose extraction is missing (exit 0: `|| true` absorbs
+# the command-not-found and the empty result takes the exit-0 path).
+# The child prints its evidence; the parent checks status and
 # needle. Broken format (hardcoded value, no -form default) fails in
 # extraction; raised defaults (100 attempts) fail in the budget rule.
 neg_budget_fixture() {
@@ -494,8 +496,10 @@ else
 fi
 # Negative fixtures (strict status 1, timeout-pinned): each drives the
 # REAL scan chain (knob + flow-form reject) and must fail with exactly
-# status 1 — 124 (hang) and 127 (missing function) must not pass as
-# failure. The child prints its evidence; the parent checks status and
+# status 1 — anything else fails the expectation: a hang (124), or a
+# pre-fix child whose scan is missing (exit 0: `|| true` absorbs the
+# command-not-found and the empty hits take the exit-0 path).
+# The child prints its evidence; the parent checks status and
 # needle. Pre-fix (line-start-anchored knob scan, no flow-form reject)
 # the flow/export/inline probes have nothing to fail on: the child
 # exits 0 and the status-1 expectation goes red.
@@ -577,13 +581,16 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # ci.yml legitimately uses `&checkout` / `*checkout` as sequence
 # items — only the alias-smuggling shapes (merge keys, aliases as
 # mapping values, including `_`- or digit-leading anchor names) and
-# the shell carriers (`eval`, `${!` indirection, `source`/dot-source,
-# `declare -n` namerefs, `export $NAME`) are rejected. Pure: prints
+# the shell carriers (`eval`, `${!` indirection, `source`/dot-source
+# in any statement position, `declare`/`typeset`/`local -n` namerefs,
+# `export $NAME` and quoted `export "K=V"`) are rejected. Pure: prints
 # offending `line:content` hits, nothing when clean.
 ci_unscannable_forms() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1"
-  grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|[$][{]!|(^|[;&|:])[[:space:]]*source([[:space:]]|$)|(^|[;&|:])[[:space:]]*[.][[:space:]]+\S|declare[[:space:]]+[^;&|]*-[A-Za-z]*n|export[[:space:]]+[$]' "$ci"
+  grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)|[$][{]!|(^|[;&|:(]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*source([[:space:]]|$)|(^|[;&|:(]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+)[[:space:]]*[.][[:space:]]+\S|(declare|typeset|local)[[:space:]]+[^;&|]*-[A-Za-z]*n|export[[:space:]]+[$"]' "$ci"
+  grep -nE "export[[:space:]]+'" "$ci"
+  return 0
 }
 export -f ci_unscannable_forms
 carrier_hits="$(ci_unscannable_forms "$CI_YML" 2>&1)" || true
@@ -670,8 +677,53 @@ EXPDOLLAR_CI="$(mktemp "$STUBS/ci-expdollar.XXXXXX")"
 cp "$CI_YML" "$EXPDOLLAR_CI"
 printf "          run: export \$KNOB_NAME=100\n" >>"$EXPDOLLAR_CI"
 neg_carrier_fixture "indirect-export carrier is rejected" 'export $' "$EXPDOLLAR_CI"
+# Statement positions and synonyms (TASK-25 round 4): a `source` tucked
+# inside a subshell/group opener or after a keyword/command prefix runs
+# in (or for `(`, may mask) the current shell, and `local`/`typeset`
+# spell the same nameref as `declare`. All must fail loudly.
+SUBSHELL_CI="$(mktemp "$STUBS/ci-subshell.XXXXXX")"
+cp "$CI_YML" "$SUBSHELL_CI"
+printf '          run: (source ./env.sh)\n' >>"$SUBSHELL_CI"
+neg_carrier_fixture "subshell source carrier is rejected" "(source" "$SUBSHELL_CI"
+SUBDOT_CI="$(mktemp "$STUBS/ci-subdot.XXXXXX")"
+cp "$CI_YML" "$SUBDOT_CI"
+printf '          run: (. ./env.sh)\n' >>"$SUBDOT_CI"
+neg_carrier_fixture "subshell dot-source carrier is rejected" "(. ." "$SUBDOT_CI"
+THENSRC_CI="$(mktemp "$STUBS/ci-thensrc.XXXXXX")"
+cp "$CI_YML" "$THENSRC_CI"
+printf '          run: if [ -f ./env.sh ]; then source ./env.sh; fi\n' >>"$THENSRC_CI"
+neg_carrier_fixture "then-position source carrier is rejected" "then source" "$THENSRC_CI"
+DOSRC_CI="$(mktemp "$STUBS/ci-dosrc.XXXXXX")"
+cp "$CI_YML" "$DOSRC_CI"
+printf '          run: for f in ./env.sh; do source "$f"; done\n' >>"$DOSRC_CI"
+neg_carrier_fixture "do-position source carrier is rejected" "do source" "$DOSRC_CI"
+ELSESRC_CI="$(mktemp "$STUBS/ci-elsesrc.XXXXXX")"
+cp "$CI_YML" "$ELSESRC_CI"
+printf '          run: if [ -f ./a.sh ]; then :; else source ./env.sh; fi\n' >>"$ELSESRC_CI"
+neg_carrier_fixture "else-position source carrier is rejected" "else source" "$ELSESRC_CI"
+LOCALN_CI="$(mktemp "$STUBS/ci-localn.XXXXXX")"
+cp "$CI_YML" "$LOCALN_CI"
+printf '          run: local -n ref=WARMUP_X\n' >>"$LOCALN_CI"
+neg_carrier_fixture "local-nameref carrier is rejected" "local -n" "$LOCALN_CI"
+TYPESN_CI="$(mktemp "$STUBS/ci-typesn.XXXXXX")"
+cp "$CI_YML" "$TYPESN_CI"
+printf '          run: typeset -n ref=WARMUP_X\n' >>"$TYPESN_CI"
+neg_carrier_fixture "typeset-nameref carrier is rejected" "typeset -n" "$TYPESN_CI"
+EXPQ_CI="$(mktemp "$STUBS/ci-expq.XXXXXX")"
+cp "$CI_YML" "$EXPQ_CI"
+printf '          run: export "RINE_WARMUP_X=1"\n' >>"$EXPQ_CI"
+neg_carrier_fixture "double-quoted export carrier is rejected" 'export "' "$EXPQ_CI"
+EXPSQ_CI="$(mktemp "$STUBS/ci-expsq.XXXXXX")"
+cp "$CI_YML" "$EXPSQ_CI"
+printf "          run: export 'RINE_WARMUP_X=1'\n" >>"$EXPSQ_CI"
+neg_carrier_fixture "single-quoted export carrier is rejected" "export '" "$EXPSQ_CI"
 # Accepted residual, pinned at its boundary: fully variable-built
-# content with no knob literal AND none of the carrier syntaxes above
+# content with no knob literal AND none of the carrier syntaxes above,
+# and command prefixes outside the covered position set (`if`/`while`,
+# `case`-branch `)`, or brace-group `{` directly followed by `source`
+# on the same line — the multiline norm is covered via line-start
+# matching — and exotic prefixes such as `coproc`, which runs
+# contained in a subshell anyway). None of these
 # (e.g. `echo "$A" >> $GITHUB_ENV` where the payload is assembled
 # across lines, so even the carrier line carries no marker) has no
 # single-line marker for any textual scan. ci.yml is one short file
