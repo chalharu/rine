@@ -464,7 +464,7 @@ neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPT
 ci_knob_overrides() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1" st
-  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|[+*/%-]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))|(^|[;&|(){}:])[[:space:]]*let[[:space:]]+[\"']?((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))[\"']?|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#\n]*[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?([^A-Za-z0-9_]|$)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\[[A-Za-z0-9_+$:{}.() *?-]*\][[:space:]]*([-+*/%]?=|(\+\+|--))|(^|[;&|(){}:])[[:space:]]*(for|select)[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))[^()]*\)\)|(^|[;&|(){}:])[[:space:]]*exec[[:space:]]+\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*coproc[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*getopts[[:space:]]+[^;&|#]+[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*printf[[:space:]]+(-[A-Za-z]*v[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?|-v(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT))([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*read([[:space:]]+(-[A-Za-z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[A-Za-z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zabcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
+  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|[+*/%-]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))|(^|[;&|(){}:])[[:space:]]*let[[:space:]]+[\"']?((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))[\"']?|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#\n]*[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?([^A-Za-z0-9_]|$)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\[[A-Za-z0-9_+$:{}.() *?-]*\][[:space:]]*([-+*/%]?=|(\+\+|--))|(^|[;&|(){}:])[[:space:]]*(for|select)[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--))[^()]*\)\)|(^|[;&|(){}:])[[:space:]]*exec[[:space:]]+\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*coproc[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*getopts[[:space:]]+[^;&|#]+[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*printf[[:space:]]+(-[A-Za-z]*v[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?|-v(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT))([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
   st=$?
   ((st == 1)) && return 0
   return "$st"
@@ -541,6 +541,34 @@ EOF
   elif [[ $out != *"$needle"* ]]; then
     FAIL=$((FAIL + 1))
     echo "FAIL: $desc output should contain [$needle], got [$out] (status $st)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+# Knob-clean pin (expects exit 0, pre and post): the knob scan must
+# stay silent on a shape that carries a knob literal without
+# assigning it. The child runs the real knob scan and must print
+# nothing; a scan crash fails loudly, like every clean child.
+knob_clean_case() {
+  local desc="$1" fci="$2"
+  local out st script
+  script="$(mktemp "$STUBS/knobclean.XXXXXX")"
+  cat >"$script" <<'EOF'
+hits="$(ci_knob_overrides "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: knob scan crashed (status $st): [$hits]" >&2; exit 2; fi
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: knob scan flags a non-assigning shape: [$hits]" >&2
+exit 1
+EOF
+  out="$(timeout 30 bash "$script" "$fci" 2>&1)"
+  st=$?
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the scan must fail fast, never hang"
+  elif ((st != 0)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc must stay clean with exactly status 0, got $st (out: $out)"
   else
     PASS=$((PASS + 1))
   fi
@@ -655,6 +683,26 @@ READDD_CI="$(mktemp "$STUBS/ci-readdd.XXXXXX")"
 cp "$CI_YML" "$READDD_CI"
 printf '          run: read -- %s\n' "$WARMUP_KNOB" >>"$READDD_CI"
 neg_ci_fixture "read-after-dashdash override is detected" "$WARMUP_KNOB" "$READDD_CI"
+READARRKNOB_CI="$(mktemp "$STUBS/ci-readarrknob.XXXXXX")"
+cp "$CI_YML" "$READARRKNOB_CI"
+printf '          run: read -a %s\n' "$WARMUP_KNOB" >>"$READARRKNOB_CI"
+neg_ci_fixture "array read override is detected" "$WARMUP_KNOB" "$READARRKNOB_CI"
+READLATER_CI="$(mktemp "$STUBS/ci-readlater.XXXXXX")"
+cp "$CI_YML" "$READLATER_CI"
+printf '          run: read first %s\n' "$WARMUP_KNOB" >>"$READLATER_CI"
+neg_ci_fixture "later-target read override is detected" "$WARMUP_KNOB" "$READLATER_CI"
+# Array mode ignores later names (`read -a arr K` leaves K unset,
+# verified by the execution proof below), so the knob scan stays
+# silent on it by design — while the carrier scan still flags the
+# read-target syntax (split of responsibilities, pinned both sides).
+READIGNORED_CI="$(mktemp "$STUBS/ci-readignored.XXXXXX")"
+cp "$CI_YML" "$READIGNORED_CI"
+printf '          run: read -a arr %s\n' "$WARMUP_KNOB" >>"$READIGNORED_CI"
+knob_clean_case "array-ignored knob stays knob-clean" "$READIGNORED_CI"
+LETQUOTED_CI="$(mktemp "$STUBS/ci-letquoted.XXXXXX")"
+cp "$CI_YML" "$LETQUOTED_CI"
+printf '          run: let "%s++"\n' "$WARMUP_KNOB" >>"$LETQUOTED_CI"
+neg_ci_fixture "quoted let-increment override is detected" "$WARMUP_KNOB" "$LETQUOTED_CI"
 # Execution proofs for the round-10 mechanisms: each shape really
 # assigns a knob-named variable (the scan flags text; the shell proves
 # the assignment). Subshells under `timeout`, strict exit status.
@@ -690,6 +738,20 @@ knob_assign_case "read with option assigns" \
   'read -r WARMUP_ATTEMPTS <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
 knob_assign_case "read after -- assigns" \
   'read -- WARMUP_ATTEMPTS <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+knob_assign_case "quoted let-increment assigns" \
+  'WARMUP_ATTEMPTS=0; let "WARMUP_ATTEMPTS++"; [[ $WARMUP_ATTEMPTS == 1 ]]'
+knob_assign_case "array read assigns the knob array" \
+  'unset WARMUP_ATTEMPTS; read -a WARMUP_ATTEMPTS <<<"x y"; [[ ${WARMUP_ATTEMPTS[1]} == y ]]'
+knob_assign_case "array read ignores later names" \
+  'unset WARMUP_ATTEMPTS; read -a arr WARMUP_ATTEMPTS <<<"x y"; [[ -z ${WARMUP_ATTEMPTS+x} ]]'
+knob_assign_case "later read target assigns the knob" \
+  'read _first WARMUP_ATTEMPTS <<<"x y"; [[ $WARMUP_ATTEMPTS == y ]]'
+knob_assign_case "quoted indirection target assigns the knob" \
+  'unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read "$b" <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+knob_assign_case "array indirection target assigns the knob array" \
+  'unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read -a "$b" <<<"x y"; [[ ${WARMUP_ATTEMPTS[1]} == y ]]'
+knob_assign_case "single-quoted indirection target assigns nothing" \
+  'b=WARMUP_ATTEMPTS; read '"'"'$b'"'"' <<<"hi" 2>/dev/null; [[ -z ${WARMUP_ATTEMPTS+x} ]]'
 # A quoted `"env": {...}` flow mapping sails past the unquoted form
 # reject while packing the same unattributable override. The pre-fix
 # shape exits 0 here.
@@ -730,7 +792,10 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # clusters and their arguments, so a bare `read` or an option-only
 # `read -r` / `read -p "prompt"` / `read -i text` / `read -ri text`
 # sets only REPLY and stays clean; a prompt or option text followed by
-# a real target still flags),
+# a real target still flags; a live-`$` target (`read "$b"`,
+# `read -a $arr`) is indirection the shell assigns through, so it
+# flags too, while a single-quoted or escaped `$` (`read '$b'`) is a
+# literal name the shell rejects and stays clean),
 # mid-command redirects (an unquoted redirect after the command word
 # with a carrier word later on the segment — `echo a > f source`,
 # attached `a>f`, `echo a 2>&1 source` — fails loud as an unbounded
@@ -1533,6 +1598,15 @@ def read_word(s, i):
             parts.append(c)
             j += 1
     return "".join(parts), j
+def read_target_live_dollar(s, start):
+    # A `$` inside a read target is indirection (`read "$b"`,
+    # `read -a $arr`): the shell expands it to the real variable
+    # name and assigns it. Single-quoted or backslash-escaped `$`
+    # (`read '$b'`) is a literal name the shell rejects, never an
+    # assignment. analyze_word's liveness flags tell the two apart.
+    raw, _ = read_word_raw(s, start)
+    d, lv = analyze_word(raw)
+    return any(c == "$" and live for c, live in zip(d, lv))
 def read_has_target(rest):
     OPTARGS = set("adinNptu")
     NOARGS = set("ers")
@@ -1546,7 +1620,8 @@ def read_has_target(rest):
             return False
         if rest[i] in ";|&()#":
             return False
-        word, i = read_word(rest, i)
+        tstart = i
+        word, i = read_word(rest, tstart)
         if opts and len(word) > 1 and word[0] == "-" and word != "--" and re.match(r"^[A-Za-z-]+$", word[1:]):
             body = word[1:]
             k = 0
@@ -1565,9 +1640,12 @@ def read_has_target(rest):
                             i += 1
                         if i >= n or rest[i] in ";|&()#":
                             return False
-                        arg, i = read_word(rest, i)
+                        astart = i
+                        arg, i = read_word(rest, astart)
                         if c == "a":
                             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", arg):
+                                return True
+                            if "$" in arg and read_target_live_dollar(rest, astart):
                                 return True
                             return False
                     k = len(body)
@@ -1590,6 +1668,12 @@ def read_has_target(rest):
                 _, i = read_word(rest, i)
             continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", word):
+            return True
+        # A live `$` in a read target is indirection (execution-proved:
+        # `read "$b"` / `read -a $arr` assign through the expansion),
+        # so the carrier scan fails loud. A single-quoted or escaped
+        # `$` is a literal name the shell rejects and stays silent.
+        if "$" in word and read_target_live_dollar(rest, tstart):
             return True
         return False
 def indir_hit(line):
@@ -2198,6 +2282,29 @@ READSRC_CI="$(mktemp "$STUBS/ci-readsrc.XXXXXX")"
 cp "$CI_YML" "$READSRC_CI"
 printf '          run: read -r WARMUP_ATTEMPTS\n' >>"$READSRC_CI"
 neg_carrier_fixture "read-assignment carrier is rejected" "read -r" "$READSRC_CI"
+READARRAYCARRIER_CI="$(mktemp "$STUBS/ci-readarraycarrier.XXXXXX")"
+cp "$CI_YML" "$READARRAYCARRIER_CI"
+printf '          run: read -a arr %s\n' "$WARMUP_KNOB" >>"$READARRAYCARRIER_CI"
+neg_carrier_fixture "array-read carrier is rejected" "read -a" "$READARRAYCARRIER_CI"
+# Live-`$` read targets are indirection the shell assigns through
+# (execution-proved above): the knob scan carries no knob literal
+# here by design, so the carrier scan owns the reject. Pre-fix the
+# carrier stays silent and the child exits 0.
+READINDIR_CI="$(mktemp "$STUBS/ci-readindir.XXXXXX")"
+cp "$CI_YML" "$READINDIR_CI"
+printf '          run: b=%s; read "$b"\n' "$WARMUP_KNOB" >>"$READINDIR_CI"
+neg_carrier_fixture "indirect read target is rejected" "read" "$READINDIR_CI"
+READARRINDIR_CI="$(mktemp "$STUBS/ci-readarrindir.XXXXXX")"
+cp "$CI_YML" "$READARRINDIR_CI"
+printf '          run: b=%s; read -a "$b"\n' "$WARMUP_KNOB" >>"$READARRINDIR_CI"
+neg_carrier_fixture "indirect array-read target is rejected" "read -a" "$READARRINDIR_CI"
+# Split of responsibilities, pinned both sides: the knob scan stays
+# silent on the literal-free indirection shape (nothing to match),
+# while the carrier scan above fails loud on it.
+READINDIRKNOB_CI="$(mktemp "$STUBS/ci-readindirknob.XXXXXX")"
+cp "$CI_YML" "$READINDIRKNOB_CI"
+printf '          run: b=%s; read "$b"\n' "$WARMUP_KNOB" >>"$READINDIRKNOB_CI"
+knob_clean_case "indirect read stays knob-clean" "$READINDIRKNOB_CI"
 READPTARG_CI="$(mktemp "$STUBS/ci-readptarg.XXXXXX")"
 cp "$CI_YML" "$READPTARG_CI"
 printf '          run: read -p "prompt" targetvar\n' >>"$READPTARG_CI"
@@ -2366,6 +2473,32 @@ REDIRENV_CI="$(mktemp "$STUBS/ci-redirenv.XXXXXX")"
 cp "$CI_YML" "$REDIRENV_CI"
 printf '          run: >f FOO=1 source ./env.sh\n' >>"$REDIRENV_CI"
 neg_carrier_fixture "redirect-then-env source carrier is rejected" ">f FOO=1 source" "$REDIRENV_CI"
+# Option-taking command/time prefixes (round-10 hole-fixes: the
+# pre-fix scan strips only the bare words, so the option survives as
+# the command and the carrier sails through as an argument).
+CMDPREDIR_CI="$(mktemp "$STUBS/ci-cmdpredir.XXXXXX")"
+cp "$CI_YML" "$CMDPREDIR_CI"
+printf '          run: command -p source ./env.sh\n' >>"$CMDPREDIR_CI"
+neg_carrier_fixture "command -p source carrier is rejected" "command -p source" "$CMDPREDIR_CI"
+CMDDDREDIR_CI="$(mktemp "$STUBS/ci-cmdddredir.XXXXXX")"
+cp "$CI_YML" "$CMDDDREDIR_CI"
+printf '          run: command -- source ./env.sh\n' >>"$CMDDDREDIR_CI"
+neg_carrier_fixture "command -- source carrier is rejected" "command -- source" "$CMDDDREDIR_CI"
+TIMEDD_CI="$(mktemp "$STUBS/ci-timedd.XXXXXX")"
+cp "$CI_YML" "$TIMEDD_CI"
+printf '          run: time -- source ./env.sh\n' >>"$TIMEDD_CI"
+neg_carrier_fixture "time -- source carrier is rejected" "time -- source" "$TIMEDD_CI"
+# Herestring and fd-allocation redirects (lock-ins: the pre-fix scan
+# already flags both — the former by separator splitting, the latter
+# by the brace split — verified by replay).
+HERESRC_CI="$(mktemp "$STUBS/ci-heresrc.XXXXXX")"
+cp "$CI_YML" "$HERESRC_CI"
+printf '          run: <<<x source ./env.sh\n' >>"$HERESRC_CI"
+neg_carrier_fixture "herestring source carrier is rejected" "<<<x source" "$HERESRC_CI"
+FDFDSRC_CI="$(mktemp "$STUBS/ci-fdfdsrc.XXXXXX")"
+cp "$CI_YML" "$FDFDSRC_CI"
+printf '          run: {FD}>f source ./env.sh\n' >>"$FDFDSRC_CI"
+neg_carrier_fixture "fd-allocation source carrier is rejected" "{FD}>f source" "$FDFDSRC_CI"
 TRAPENV_CI="$(mktemp "$STUBS/ci-trapenv.XXXXXX")"
 cp "$CI_YML" "$TRAPENV_CI"
 printf "          run: trap 'FOO=1 source ./env.sh' EXIT\n" >>"$TRAPENV_CI"
@@ -2607,6 +2740,13 @@ READRI_CI="$(mktemp "$STUBS/ci-readri.XXXXXX")"
 cp "$CI_YML" "$READRI_CI"
 printf '          run: read -ri foo\n' >>"$READRI_CI"
 carrier_silent_case "targetless read -ri stays silent" "$READRI_CI"
+# A single-quoted `$` target is a literal name the shell rejects
+# (execution-proved: assigns nothing), so the carrier stays silent —
+# the mirror of the live-`$` indirection reject above.
+READSQINDIR_CI="$(mktemp "$STUBS/ci-readsqindir.XXXXXX")"
+cp "$CI_YML" "$READSQINDIR_CI"
+printf '          run: read '"'"'$b'"'"'\n' >>"$READSQINDIR_CI"
+carrier_silent_case "single-quoted read target stays silent" "$READSQINDIR_CI"
 READITARG_CI="$(mktemp "$STUBS/ci-readitarg.XXXXXX")"
 cp "$CI_YML" "$READITARG_CI"
 printf '          run: read -i foo bar\n' >>"$READITARG_CI"
