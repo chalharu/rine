@@ -665,11 +665,11 @@ printf '          run: printf -v%s x\n' "$WARMUP_KNOB" >>"$PRINTFATT_CI"
 neg_ci_fixture "printf-v-attached override is detected" "$WARMUP_KNOB" "$PRINTFATT_CI"
 SUBDOLLAR_CI="$(mktemp "$STUBS/ci-subdollar.XXXXXX")"
 cp "$CI_YML" "$SUBDOLLAR_CI"
-printf '          run: %s[$i]=99\n' "$WARMUP_KNOB" >>"$SUBDOLLAR_CI"
+printf "          run: %s[\$i]=99\\n" "$WARMUP_KNOB" >>"$SUBDOLLAR_CI"
 neg_ci_fixture "expansion-subscript override is detected" "$WARMUP_KNOB" "$SUBDOLLAR_CI"
 SUBBLANK_CI="$(mktemp "$STUBS/ci-subblank.XXXXXX")"
 cp "$CI_YML" "$SUBBLANK_CI"
-printf '          run: %s[ $i ]=99\n' "$WARMUP_KNOB" >>"$SUBBLANK_CI"
+printf "          run: %s[ \$i ]=99\\n" "$WARMUP_KNOB" >>"$SUBBLANK_CI"
 neg_ci_fixture "blank-subscript override is detected" "$WARMUP_KNOB" "$SUBBLANK_CI"
 READKNOB_CI="$(mktemp "$STUBS/ci-readknob.XXXXXX")"
 cp "$CI_YML" "$READKNOB_CI"
@@ -716,42 +716,44 @@ knob_assign_case() {
   fi
 }
 knob_assign_case "for loop assigns" \
-  'for WARMUP_ATTEMPTS in 7; do :; done; [[ $WARMUP_ATTEMPTS == 7 ]]'
+  "for WARMUP_ATTEMPTS in 7; do :; done; [[ \$WARMUP_ATTEMPTS == 7 ]]"
 knob_assign_case "select assigns" \
-  'select WARMUP_ATTEMPTS in 7; do break; done <<<"1" >/dev/null 2>&1; [[ $WARMUP_ATTEMPTS == 7 ]]'
+  "select WARMUP_ATTEMPTS in 7; do break; done <<<\"1\" >/dev/null 2>&1; [[ \$WARMUP_ATTEMPTS == 7 ]]"
 knob_assign_case "c-style-for increment assigns" \
-  'for (( WARMUP_ATTEMPTS=0; WARMUP_ATTEMPTS<1; WARMUP_ATTEMPTS++ )); do :; done; [[ $WARMUP_ATTEMPTS == 1 ]]'
+  "for (( WARMUP_ATTEMPTS=0; WARMUP_ATTEMPTS<1; WARMUP_ATTEMPTS++ )); do :; done; [[ \$WARMUP_ATTEMPTS == 1 ]]"
 knob_assign_case "exec fd-alloc assigns" \
-  'exec {WARMUP_ATTEMPTS}>/dev/null; [[ $WARMUP_ATTEMPTS =~ ^[0-9]+$ ]]'
+  "exec {WARMUP_ATTEMPTS}>/dev/null; [[ \$WARMUP_ATTEMPTS =~ ^[0-9]+\$ ]]"
 knob_assign_case "coproc name assigns" \
-  'coproc WARMUP_ATTEMPTS { :; }; [[ -n ${WARMUP_ATTEMPTS[0]} ]]'
+  "coproc WARMUP_ATTEMPTS { :; }; [[ -n \${WARMUP_ATTEMPTS[0]} ]]"
 knob_assign_case "getopts assigns" \
-  'getopts ab WARMUP_ATTEMPTS -a; [[ $WARMUP_ATTEMPTS == a ]]'
+  "getopts ab WARMUP_ATTEMPTS -a; [[ \$WARMUP_ATTEMPTS == a ]]"
 knob_assign_case "printf -v assigns" \
-  'printf -v WARMUP_ATTEMPTS %s hi; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "printf -v WARMUP_ATTEMPTS %s hi; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "printf -v attached assigns" \
-  'printf -vWARMUP_ATTEMPTS %s hi; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "printf -vWARMUP_ATTEMPTS %s hi; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "expansion subscript assigns" \
-  'i=0; WARMUP_ATTEMPTS[$i]=99; [[ ${WARMUP_ATTEMPTS[0]} == 99 ]]'
-knob_assign_case "read assigns" 'read WARMUP_ATTEMPTS <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "i=0; WARMUP_ATTEMPTS[\$i]=99; [[ \${WARMUP_ATTEMPTS[0]} == 99 ]]"
+knob_assign_case "read assigns" "read WARMUP_ATTEMPTS <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "read with option assigns" \
-  'read -r WARMUP_ATTEMPTS <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "read -r WARMUP_ATTEMPTS <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "read after -- assigns" \
-  'read -- WARMUP_ATTEMPTS <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "read -- WARMUP_ATTEMPTS <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "quoted let-increment assigns" \
-  'WARMUP_ATTEMPTS=0; let "WARMUP_ATTEMPTS++"; [[ $WARMUP_ATTEMPTS == 1 ]]'
+  "WARMUP_ATTEMPTS=0; let \"WARMUP_ATTEMPTS++\"; [[ \$WARMUP_ATTEMPTS == 1 ]]"
 knob_assign_case "array read assigns the knob array" \
-  'unset WARMUP_ATTEMPTS; read -a WARMUP_ATTEMPTS <<<"x y"; [[ ${WARMUP_ATTEMPTS[1]} == y ]]'
+  "unset WARMUP_ATTEMPTS; read -a WARMUP_ATTEMPTS <<<\"x y\"; [[ \${WARMUP_ATTEMPTS[1]} == y ]]"
 knob_assign_case "array read ignores later names" \
-  'unset WARMUP_ATTEMPTS; read -a arr WARMUP_ATTEMPTS <<<"x y"; [[ -z ${WARMUP_ATTEMPTS+x} ]]'
+  "unset WARMUP_ATTEMPTS; read -a arr WARMUP_ATTEMPTS <<<\"x y\"; [[ -z \${WARMUP_ATTEMPTS+x} ]]"
 knob_assign_case "later read target assigns the knob" \
-  'read _first WARMUP_ATTEMPTS <<<"x y"; [[ $WARMUP_ATTEMPTS == y ]]'
+  "read _first WARMUP_ATTEMPTS <<<\"x y\"; [[ \$WARMUP_ATTEMPTS == y ]]"
 knob_assign_case "quoted indirection target assigns the knob" \
-  'unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read "$b" <<<"hi"; [[ $WARMUP_ATTEMPTS == hi ]]'
+  "unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read \"\$b\" <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
 knob_assign_case "array indirection target assigns the knob array" \
-  'unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read -a "$b" <<<"x y"; [[ ${WARMUP_ATTEMPTS[1]} == y ]]'
+  "unset WARMUP_ATTEMPTS; b=WARMUP_ATTEMPTS; read -a \"\$b\" <<<\"x y\"; [[ \${WARMUP_ATTEMPTS[1]} == y ]]"
+  # shellcheck disable=SC2154 # $b below is program text for the child
+  # shell, not a reference in this one.
 knob_assign_case "single-quoted indirection target assigns nothing" \
-  'b=WARMUP_ATTEMPTS; read '"'"'$b'"'"' <<<"hi" 2>/dev/null; [[ -z ${WARMUP_ATTEMPTS+x} ]]'
+  "b=WARMUP_ATTEMPTS; read '\$b' <<<\"hi\" 2>/dev/null; [[ -z \${WARMUP_ATTEMPTS+x} ]]"
 # A quoted `"env": {...}` flow mapping sails past the unquoted form
 # reject while packing the same unattributable override. The pre-fix
 # shape exits 0 here.
@@ -2292,18 +2294,18 @@ neg_carrier_fixture "array-read carrier is rejected" "read -a" "$READARRAYCARRIE
 # carrier stays silent and the child exits 0.
 READINDIR_CI="$(mktemp "$STUBS/ci-readindir.XXXXXX")"
 cp "$CI_YML" "$READINDIR_CI"
-printf '          run: b=%s; read "$b"\n' "$WARMUP_KNOB" >>"$READINDIR_CI"
+printf "          run: b=%s; read \"\$b\"\\n" "$WARMUP_KNOB" >>"$READINDIR_CI"
 neg_carrier_fixture "indirect read target is rejected" "read" "$READINDIR_CI"
 READARRINDIR_CI="$(mktemp "$STUBS/ci-readarrindir.XXXXXX")"
 cp "$CI_YML" "$READARRINDIR_CI"
-printf '          run: b=%s; read -a "$b"\n' "$WARMUP_KNOB" >>"$READARRINDIR_CI"
+printf "          run: b=%s; read -a \"\$b\"\\n" "$WARMUP_KNOB" >>"$READARRINDIR_CI"
 neg_carrier_fixture "indirect array-read target is rejected" "read -a" "$READARRINDIR_CI"
 # Split of responsibilities, pinned both sides: the knob scan stays
 # silent on the literal-free indirection shape (nothing to match),
 # while the carrier scan above fails loud on it.
 READINDIRKNOB_CI="$(mktemp "$STUBS/ci-readindirknob.XXXXXX")"
 cp "$CI_YML" "$READINDIRKNOB_CI"
-printf '          run: b=%s; read "$b"\n' "$WARMUP_KNOB" >>"$READINDIRKNOB_CI"
+printf "          run: b=%s; read \"\$b\"\\n" "$WARMUP_KNOB" >>"$READINDIRKNOB_CI"
 knob_clean_case "indirect read stays knob-clean" "$READINDIRKNOB_CI"
 READPTARG_CI="$(mktemp "$STUBS/ci-readptarg.XXXXXX")"
 cp "$CI_YML" "$READPTARG_CI"
@@ -2664,7 +2666,7 @@ printf '          run: printf -v%s x\n' "$WARMUP_KNOB" >>"$PRINTFATTSP_CI"
 carrier_clean_case "literal attached printf-v stays carrier-clean (knob scan owns it)" "$PRINTFATTSP_CI" "$WARMUP_KNOB"
 SUBDOLLARSP_CI="$(mktemp "$STUBS/ci-subdollarsp.XXXXXX")"
 cp "$CI_YML" "$SUBDOLLARSP_CI"
-printf '          run: %s[$i]=99\n' "$WARMUP_KNOB" >>"$SUBDOLLARSP_CI"
+printf "          run: %s[\$i]=99\\n" "$WARMUP_KNOB" >>"$SUBDOLLARSP_CI"
 carrier_clean_case "literal expansion-subscript stays carrier-clean (knob scan owns it)" "$SUBDOLLARSP_CI" "$WARMUP_KNOB"
 # Silent-shape pins (no knob literal, so the knob scan cannot own
 # them): the carrier scan must stay silent on provably inert shapes.
@@ -2745,7 +2747,10 @@ carrier_silent_case "targetless read -ri stays silent" "$READRI_CI"
 # the mirror of the live-`$` indirection reject above.
 READSQINDIR_CI="$(mktemp "$STUBS/ci-readsqindir.XXXXXX")"
 cp "$CI_YML" "$READSQINDIR_CI"
-printf '          run: read '"'"'$b'"'"'\n' >>"$READSQINDIR_CI"
+  # shellcheck disable=SC2059 # the fixture must emit a literal $b;
+  # a %s argument would need the same literal and trade one
+  # informational for another.
+printf "          run: read '\$b'\n" >>"$READSQINDIR_CI"
 carrier_silent_case "single-quoted read target stays silent" "$READSQINDIR_CI"
 READITARG_CI="$(mktemp "$STUBS/ci-readitarg.XXXXXX")"
 cp "$CI_YML" "$READITARG_CI"
