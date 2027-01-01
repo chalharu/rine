@@ -565,6 +565,13 @@ if command -v python3 >/dev/null 2>&1; then
   # invocations, and the exact-line exclusion in the stray scan).
   _CMP='compare_probe'
   export _CMP
+  # Split probe-name parts for the definition-match fixtures below
+  # (Sonar S1192: the compare_ literal lives exactly here; every use
+  # assembles the value from these parts, so no second literal exists
+  # for this file's own scans to trip on).
+  CMP_PRE='compare_'
+  CMP_POST='probe'
+  export CMP_PRE CMP_POST
   # probe_count <file>: number of compare_probe invocations in <file>.
   # The listener pin below reads this count from the test itself
   # (never hand-copied): adding a compare_probe call without extending
@@ -740,11 +747,12 @@ EOF
   # so a call appended on the same line sailed through. The assignment
   # shape carries the literal `PC_CALL="compare_probe"` text the old
   # exclusion dropped (a hole-fix: the old scan exits 0, this one
-  # exits 1) — assembled from two shell words so this file's own text
-  # never contains the contiguous literal; the definition shape is
-  # built without literals so the fixture file alone carries it.
+  # exits 1) — assembled from the CMP_PRE/CMP_POST parts so this
+  # file's own text never contains the contiguous literal; the
+  # definition shape is built without literals so the fixture file
+  # alone carries it.
   printf '%s; eval "%s \\"a\\""\n' \
-    'PC_CALL="compare_''probe"' "$PC_CALL" >"$PC_STRAY_FIX"
+    'PC_CALL="'${CMP_PRE}${CMP_POST}'"' "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "assignment-prefixed stray shape is rejected" "eval" "$PC_STRAY_FIX"
   printf '%s() { eval "%s \\"a\\""; }\n' \
     "$PC_CALL" "$PC_CALL" >"$PC_STRAY_FIX"
@@ -900,8 +908,8 @@ EOF
   # the definition gate the same way. Spelling in this block is split
   # on purpose: the pin scans this very file, so its own source never
   # carries a matchable binding literal — the runtime text is assembled
-  # from the short prefix plus P, and the probe-name literal is split
-  # the way the stray pins spell it. The expected name is hardcoded,
+  # from the short prefix plus P, and the probe-name is split into
+  # the CMP_PRE/CMP_POST parts. The expected name is hardcoded,
   # not read from the file: reading the value and then comparing it to
   # itself is tautological, and reading it and matching a same-named
   # definition lets an attacker rename both sides together. The pin
@@ -909,12 +917,12 @@ EOF
   # job.
   cmp_def_matches() {
     local file="$1" pfx='_CM' n any
-    n="$(grep -cE "^[[:space:]]*${pfx}P='"'compare_''probe'"'$" "$file")"
+    n="$(grep -cE "^[[:space:]]*${pfx}P='${CMP_PRE}${CMP_POST}'$" "$file")"
     ((n == 1)) || return 1
     any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=)|printf[[:space:]]+.*-v[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#n]*[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))[\"']?" "$file")"
     ((any == 1)) || return 1
-    grep -qE "^[[:space:]]*"'compare_''probe'"\\(\\)([[:space:]]|\\{)" "$file"
-    d="$(grep -cE "^[[:space:]]*"'compare_''probe'"\\(\\)([[:space:]]|\\{)" "$file")"
+    grep -qE "^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)" "$file"
+    d="$(grep -cE "^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)" "$file")"
     ((d == 1)) || return 1
   }
   export -f cmp_def_matches
@@ -934,12 +942,12 @@ EOF
   # fixtures, verified); the round-10 shapes are hole-fixes (the
   # pre-fix scan exits 0 on them and goes red). A scan crash exits 2
   # and fails the expectation. Fixture text is assembled from the same
-  # split spelling the pin uses, so this file never carries a matchable
-  # binding literal.
+  # CMP_PRE/CMP_POST parts the pin uses, so this file never carries a
+  # matchable binding literal.
   cmp_must_reject() {
     local desc="$1" rebind="$2" fci out st script canon defline
-    canon="P='compare_""probe'"
-    defline='compare_'"probe"'() { :; }'
+    canon="P='${CMP_PRE}${CMP_POST}'"
+    defline="${CMP_PRE}${CMP_POST}() { :; }"
     fci="$(mktemp)"
     printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$rebind" >"$fci"
     script="$(mktemp)"
@@ -987,7 +995,7 @@ EOF
   cmp_must_reject "coproc-name rebinding is rejected" "coproc ${CMP_RB_PFX} { :; }"
   cmp_must_reject "exec-fd rebinding is rejected" "exec {${CMP_RB_PFX}}>f"
   cmp_must_reject "nameref rebinding is rejected" "declare -n R=${CMP_RB_PFX}"
-  cmp_must_reject "function redefinition is rejected" 'compare_'"probe"'() { :; }'
+  cmp_must_reject "function redefinition is rejected" "${CMP_PRE}${CMP_POST}() { :; }"
   cmp_must_reject "prompt-read rebinding is rejected" "read -p PROMPT ${CMP_RB_PFX}"
   cmp_must_reject "dashdash-read rebinding is rejected" "read -- ${CMP_RB_PFX}"
   cmp_must_reject "let increment rebinding is rejected" "let ${CMP_RB_PFX}++"
@@ -1000,8 +1008,8 @@ EOF
   # crash exits 2 and fails the expectation.
   cmp_clean_case() {
     local desc="$1" clean="$2" fci out st script canon defline
-    canon="P='compare_""probe'"
-    defline='compare_'"probe"'() { :; }'
+    canon="P='${CMP_PRE}${CMP_POST}'"
+    defline="${CMP_PRE}${CMP_POST}() { :; }"
     fci="$(mktemp)"
     printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$clean" >"$fci"
     script="$(mktemp)"
