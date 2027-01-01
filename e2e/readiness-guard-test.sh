@@ -464,7 +464,7 @@ neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPT
 ci_knob_overrides() {
   # Sonar S7679: name positional parameters instead of using $1 raw.
   local ci="$1" st
-  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|[+*/%-]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|(^|[;&|(){}:])[[:space:]]*let[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|mapfile([^A-Za-z0-9_]|$)[^;&|#\n]*[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)" "$ci"
+  grep -nE "(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|[+*/%-]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|(^|[;&|(){}:])[[:space:]]*let[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--)|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#\n]*[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+-]*\])?([^A-Za-z0-9_]|$)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\[[A-Za-z0-9_+-]*\][[:space:]]*([-+*/%]?=|(\+\+|--))" "$ci"
   st=$?
   ((st == 1)) && return 0
   return "$st"
@@ -572,6 +572,27 @@ HEREDOC_CI="$(mktemp "$STUBS/ci-heredoc.XXXXXX")"
 cp "$CI_YML" "$HEREDOC_CI"
 printf "          echo \"%s<<EOF\" >> \"\$GITHUB_ENV\"\n" "$OVERRIDE_KNOB" >>"$HEREDOC_CI"
 neg_ci_fixture "GITHUB_ENV heredoc override is detected" "$OVERRIDE_KNOB" "$HEREDOC_CI"
+# Knob-literal assignment mechanisms (round 9): the pre-fix scan only
+# sees `=`/`:`/`export K`/suffix-`++`/`--`/`let`-suffix/`mapfile`, so a
+# prefix increment (`(( ++K ))`, `let ++K`), an array-element store
+# (`K[0]=99`, with `+=`/`++` siblings), and `readarray` (the `mapfile`
+# twin) all sail through with no hit. Each exits 0 pre-fix and 1 here.
+ARITHPRE_CI="$(mktemp "$STUBS/ci-arithpre.XXXXXX")"
+cp "$CI_YML" "$ARITHPRE_CI"
+printf '          run: (( ++%s ))\n' "$WARMUP_KNOB" >>"$ARITHPRE_CI"
+neg_ci_fixture "arithmetic prefix-increment override is detected" "$WARMUP_KNOB" "$ARITHPRE_CI"
+LETPRE_CI="$(mktemp "$STUBS/ci-letpre.XXXXXX")"
+cp "$CI_YML" "$LETPRE_CI"
+printf '          run: let ++%s\n' "$WARMUP_KNOB" >>"$LETPRE_CI"
+neg_ci_fixture "let prefix-increment override is detected" "$WARMUP_KNOB" "$LETPRE_CI"
+SUBASSIGN_CI="$(mktemp "$STUBS/ci-subassign.XXXXXX")"
+cp "$CI_YML" "$SUBASSIGN_CI"
+printf '          run: %s[0]=99\n' "$WARMUP_KNOB" >>"$SUBASSIGN_CI"
+neg_ci_fixture "subscript assignment override is detected" "$WARMUP_KNOB" "$SUBASSIGN_CI"
+READARR_CI="$(mktemp "$STUBS/ci-readarr.XXXXXX")"
+cp "$CI_YML" "$READARR_CI"
+printf '          run: readarray -t %s\n' "$WARMUP_KNOB" >>"$READARR_CI"
+neg_ci_fixture "readarray assignment override is detected" "$WARMUP_KNOB" "$READARR_CI"
 # A quoted `"env": {...}` flow mapping sails past the unquoted form
 # reject while packing the same unattributable override. The pre-fix
 # shape exits 0 here.
@@ -604,10 +625,23 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # stacked `FOO=1 BAR=2` and quoted values `FOO="a b"`, but NOT
 # `FOO=1 echo source` where the carrier word is the command's argument),
 # redirect prefixes (`2>/dev/null source ...`, `> f source`, stacked
-# `2> f 3> g`, env-combined `FOO=1 2>f`, mid-command `echo a > f source`),
+# `2> f 3> g`, env-combined `FOO=1 2>f`),
 # `read` with an assignment target (a quote-aware walk skips option
 # clusters and their arguments, so a bare `read` or an option-only
-# `read -r` / `read -p "prompt"` sets only REPLY and stays clean),
+# `read -r` / `read -p "prompt"` / `read -i text` / `read -ri text`
+# sets only REPLY and stays clean; a prompt or option text followed by
+# a real target still flags),
+# mid-command redirects (an unquoted redirect after the command word
+# with a carrier word later on the segment — `echo a > f source`,
+# attached `a>f`, `echo a 2>&1 source` — fails loud as an unbounded
+# side effect; quoted or escaped operators and lone redirects stay
+# clean, pinned silent),
+# command-word obfuscation (a first word that dequotes to carrier or
+# keyword vocabulary but is not spelled literally — `cop''roc`,
+# `s''ource`, `expo''rt`, `t''rap` — fails loud, including obfuscated
+# keywords, which bash would not even recognize, because the scan
+# refuses to certify intent by spelling; a quote-split
+# non-vocabulary word such as `'echo'` stays clean, pinned silent),
 # `printf -v` (including env/redirect-prefixed),
 # `declare`/`typeset`/`local` namerefs (`-n`) and exports (`-x`, with
 # optional `--`), `readonly` assignments, `export $NAME` and quoted
@@ -625,16 +659,18 @@ neg_ci_fixture "bare flow-mapping env is rejected" "flow-mapping" "$BAREFLOW_CI"
 # quote-aware pass turns `;`/`&`/`|`/`(`/`)`/`=` inside single quotes
 # and inside double quotes — except `$(...)`/backquote execution
 # contexts, which really run — into spaces), so quoted data
-# (`echo '; source'`, `echo 'eval'`, `echo '${!x}'`) never sits in
+# (`echo '; source'`, `echo 'eval'`, `echo '} eval'`, `echo '${!x}'`) never sits in
 # command position and stays clean; the tolerant raw grep reads masked
 # input. Bare-word `eval` and `${!` live in the normalized python
 # match (command-position `eval`, squote-aware `${!`), not in the raw
 # grep, so quoted data never trips a word-boundary alternative. `trap`
-# actions are walked quote-aware on the ANSI-C/`$IFS`-resolved line:
-# env/redirection/`command` prefixes are skipped, then the first word
-# must be a carrier (`eval`, `source`/dot, target-carrying `read`,
-# `printf -v`) in any command of the action, or a `$(...)` span must
-# carry one; list modes (`-l`/`-p`) and carrier-free actions
+# actions re-enter the same segment machinery on the
+# ANSI-C/`$IFS`-resolved line: the action word is dequoted and parsed
+# as code, so env/redirection prefixes, `command` prefixes, quote-split
+# words, mid-command redirects, and nested `eval`/`$(...)` inside the
+# action are judged by exactly the same rules as top-level segments
+# (TRAPSRC/TRAPENV/TRAPREDIR/TRAPFDDUP/TRAPSPLIT/TRAPEVAL/TRAPSUB/TRAPBQ
+# pins); list modes (`-l`/`-p`) and carrier-free actions
 # (`trap "echo hi"`) stay clean.
 # Backquote spans are collected quote-aware (single-quoted backquotes
 # are data and stay clean). `command -v`/`-V` (describe-only, never executes)
@@ -744,228 +780,12 @@ def mask_line(s):
 for line in sys.stdin:
     sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
 ' <"$ci" >"$masked" || { rm -f "$masked"; return 2; }
-  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\?e["]*v["]*a["]*l["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?\\?s["]*o["]*u["]*r["]*c["]*e["]?([[:space:]]|$|[$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*["]?[.]["]?[[:space:]]+\S|(^|[^A-Za-z0-9_=-])(declare|typeset|local)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*-[A-Za-z]*[nx]|(^|[^A-Za-z0-9_=-])(declare|typeset|local|readonly)([[:space:]]+\-\-)?[[:space:]]+[^;&|]*=|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*printf[[:space:]]+-[A-Za-z]*v|export([[:space:]]+\-\-)?[[:space:]]+([$"]|[^;&|]*[$])' "$masked" || (( $? == 1 )) || exit 2
-    grep -nE "(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?s'*o'*u'*r'*c'*e'*([[:space:]]|$|[\\$])|(^|[;&|:(}){]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|until[[:space:]]+|![[:space:]]+|command[[:space:]]+|builtin[[:space:]]+|time[[:space:]]+|coproc[[:space:]]+)[[:space:]]*'?e'*v'*a'*l'*([[:space:]]|$|[\\$])|export([[:space:]]+\-\-)?[[:space:]]+'" "$masked" || (( $? == 1 )) || exit 2
+  { grep -nE '<<:|:[[:space:]]*\*[-_A-Za-z0-9]+' "$masked" || (( $? == 1 )) || exit 2
     SCAN_TARGET="$ci" python3 <<'PYEOF'
 import os, re
 path = os.environ["SCAN_TARGET"]
 text = open(path).read().split("\n")
-pos = r"(?:^|[;&|(){}:]|!(?=\s)|\$\(|(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_]))"
-cmdline = r"(?:eval|source|\.|printf\s+-[A-Za-z]*v)"
-cmdany = r"(?:eval|source|\.|read|printf\s+-[A-Za-z]*v)"
-envpfx = r"[A-Za-z_][A-Za-z0-9_]*=(?:[^;&|\s]|\"[^\"]*\"|'[^']*')*"
-p_cmd = re.compile(pos + r"\s*" + cmdline + r"(?=\s|$)")
-p_env = re.compile(r"(?:^|[;&|(){}:])\s*(?:" + envpfx + r"\s+)+" + cmdany + r"(?=\s|$)")
-p_red = re.compile(r"(?:^|[;&|(){}:])\s*(?:[^;&|]*?\s+)?(?:(?:" + envpfx + r"|[0-9]*[<>]+\s*\S*)\s+)+" + cmdany + r"(?=\s|$)")
-sep = r"(?:^|[;&|(){}:]|!(?=\s)|\$\()"
-kw = r"(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_])"
-pos2 = r"(?:" + sep + "|" + kw + ")"
-p_decl = re.compile(r"(?<![A-Za-z0-9_=-])(?:declare|typeset|local)(?:\s+--)?\s+[^;&|]*-[A-Za-z]*[nx]|(?<![A-Za-z0-9_=-])(?:declare|typeset|local|readonly)(?:\s+--)?\s+[^;&|]*=")
-p_expdyn = re.compile(r"(?<![A-Za-z0-9_=-])export(?:\s+--)?\s+(?:[$]|[^;&|]*[$])")
-p_printf = re.compile(pos + r"\s*printf\s+-[A-Za-z]*v")
-p_readword = re.compile(pos2 + r"\s*read(?![A-Za-z0-9_])")
-def read_word(s, i):
-    n = len(s)
-    parts = []
-    q = ""
-    j = i
-    while j < n:
-        c = s[j]
-        if q:
-            if c == "\\" and j + 1 < n:
-                parts.append(s[j + 1])
-                j += 2
-            elif c == q:
-                q = ""
-                j += 1
-            else:
-                parts.append(c)
-                j += 1
-        elif c == "\\" and j + 1 < n:
-            parts.append(s[j + 1])
-            j += 2
-        elif c == "'" or c == '"':
-            q = c
-            j += 1
-        elif c in " \t;&|()":
-            break
-        else:
-            parts.append(c)
-            j += 1
-    return "".join(parts), j
-def read_has_target(rest):
-    i = 0
-    n = len(rest)
-    opts = True
-    while True:
-        while i < n and rest[i] in " \t":
-            i += 1
-        if i >= n:
-            return False
-        if rest[i] in ";|&()#":
-            return False
-        word, i = read_word(rest, i)
-        if opts and len(word) > 1 and word[0] == "-" and word != "--" and re.match(r"^[A-Za-z-]+$", word[1:]):
-            body = word[1:]
-            k = 0
-            while k < len(body) and body[k] in "ersa":
-                k += 1
-            if k < len(body) and body[k] in "pdnNtu":
-                if k == len(body) - 1:
-                    while i < n and rest[i] in " \t":
-                        i += 1
-                    if i < n and rest[i] not in ";|&()#":
-                        _, i = read_word(rest, i)
-            elif k < len(body):
-                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", body[k:]):
-                    return True
-                return False
-            continue
-        if opts and word == "--":
-            opts = False
-            continue
-        opts = False
-        if re.match(r"^[0-9]*[<>]+", word):
-            while i < n and rest[i] in " \t":
-                i += 1
-            if i < n and rest[i] not in ";|&()#":
-                _, i = read_word(rest, i)
-            continue
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", word):
-            return True
-        return False
-def indir_hit(line):
-    q = ""
-    i = 0
-    n = len(line)
-    while i < n:
-        c = line[i]
-        if q == "'":
-            if c == "'":
-                q = ""
-            i += 1
-        elif q == '"':
-            if c == "\\" and i + 1 < n:
-                i += 2
-            elif c == '"':
-                q = ""
-                i += 1
-            elif c == "$" and line[i:i + 3] == "${!":
-                return True
-            else:
-                i += 1
-        elif c == "'":
-            q = "'"
-            i += 1
-        elif c == '"':
-            q = '"'
-            i += 1
-        elif c == "$" and line[i:i + 3] == "${!":
-            return True
-        else:
-            i += 1
-    return False
-def skip_spaces(s, i):
-    n = len(s)
-    while i < n and s[i] in " \t":
-        i += 1
-    return i
-def redir_span(s, i):
-    m = re.match(r"[0-9]*[<>]+", s[i:])
-    if not m:
-        return None
-    j = skip_spaces(s, i + len(m.group(0)))
-    if j >= len(s) or s[j] in ";|&()#":
-        return None
-    _, j = read_word(s, j)
-    return j
-def action_has_carrier(core):
-    i = 0
-    n = len(core)
-    cmd_start = True
-    while True:
-        i = skip_spaces(core, i)
-        if i >= n:
-            return False
-        if core[i] in ";|&()":
-            cmd_start = True
-            i += 1
-            continue
-        if core[i] == "#":
-            return False
-        if not cmd_start:
-            _, i = read_word(core, i)
-            continue
-        while True:
-            i = skip_spaces(core, i)
-            rs = redir_span(core, i)
-            if rs is not None:
-                i = rs
-                continue
-            w, k = read_word(core, i)
-            raw = core[i:k]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
-                if re.search(r"\$\(\s*(eval|source|\.)", w):
-                    return True
-                i = k
-                continue
-            if w == "command":
-                i = k
-                continue
-            break
-        if w in ("eval", "source", "."):
-            return True
-        if w == "printf" and re.match(r"\s+-[A-Za-z]*v(?![A-Za-z])", core[k:]):
-            return True
-        if w == "read" and read_has_target(core[k:]):
-            return True
-        cmd_start = False
-        i = k
-def action_core(rest):
-    i = skip_spaces(rest, 0)
-    if i < len(rest) and rest[i] in "'\"":
-        w, _ = read_word(rest, i)
-        return w
-    return rest[i:]
-def trap_action_hit(rl):
-    for m in re.finditer(pos2 + r"\s*", rl):
-        i = m.end()
-        while True:
-            i = skip_spaces(rl, i)
-            if i >= len(rl):
-                i = -1
-                break
-            rs = redir_span(rl, i)
-            if rs is not None:
-                i = rs
-                continue
-            w, k = read_word(rl, i)
-            raw = rl[i:k]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", raw):
-                if re.search(r"\$\(\s*(eval|source|\.)", w):
-                    return True
-                i = k
-                continue
-            if w == "command":
-                i = k
-                continue
-            break
-        if i == -1:
-            continue
-        if w != "trap":
-            continue
-        rest = rl[k:]
-        if re.match(r"\s*--(?=\s|$)", rest):
-            rest = re.sub(r"^\s*--", "", rest)
-        if re.match(r"""\s*(-|""|'')(\s|$)""", rest) or re.match(r"""\s*-[lLp](\s|$)""", rest):
-            continue
-        if re.search(r"\$\(\s*(eval|source|\.)", rest):
-            return True
-        if action_has_carrier(action_core(rest)):
-            return True
-    return False
-p_trap = re.compile(r"""\btrap(?:\s+--)?\s+""")
-p_bqspan = re.compile(r"(?:^|[;&|()])\s*(?:" + cmdany + r")(?=\s|$)")
+SEPS = set(";|&(){}:")
 def commented(line):
     q = ""
     i = 0
@@ -1024,106 +844,62 @@ def ansidecode(s):
             out += s[i]
             i += 1
     return out
-def maskline(s):
-    qseps = set(";|&()=")
-    out = ""
-    stack = ["code"]
-    i = 0
-    n = len(s)
-    while i < n:
-        c = s[i]
-        mode = stack[-1]
-        if mode == "sq":
-            if c == chr(39):
-                out += c
-                stack.pop()
-            elif c in qseps:
-                out += " "
-            else:
-                out += c
-            i += 1
-        elif mode == "bq":
-            if c == "\\" and i + 1 < n:
-                out += c + s[i + 1]
-                i += 2
-            elif c == "`":
-                out += c
-                stack.pop()
-                i += 1
-            else:
-                out += c
-                i += 1
-        elif mode == "dq":
-            if c == "\\" and i + 1 < n:
-                out += c + s[i + 1]
-                i += 2
-            elif c == "\"":
-                out += c
-                stack.pop()
-                i += 1
-            elif c == "`":
-                out += c
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out += c + "("
-                stack.append("code")
-                i += 2
-            elif c in qseps:
-                out += " "
-                i += 1
-            else:
-                out += c
-                i += 1
-        else:
-            if c == "\\" and i + 1 < n:
-                out += c + s[i + 1]
-                i += 2
-            elif c == chr(39):
-                out += c
-                stack.append("sq")
-                i += 1
-            elif c == "\"":
-                out += c
-                stack.append("dq")
-                i += 1
-            elif c == "`":
-                out += c
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out += c + "("
-                stack.append("code")
-                i += 2
-            elif c == ")" and len(stack) > 1:
-                out += c
-                stack.pop()
-                i += 1
-            else:
-                out += c
-                i += 1
-    return out
-def stripquotes(s):
-    out = ""
-    i = 0
-    while i < len(s):
-        c = s[i]
-        if c == "\\" and i + 1 < len(s) and s[i + 1] != " ":
-            out += s[i + 1]
-            i += 2
-        elif c == "\"" or c == chr(39):
-            i += 1
-        else:
-            out += c
-            i += 1
-    return out
+def ifs_ansi(s):
+    s = re.sub(r"\$\{IFS[^}]*\}", " ", s)
+    return s.replace("$IFS", " ")
 def resolved(s):
-    s = ansidecode(s)
-    return re.sub(r"\$\{IFS[^}]*\}", " ", s).replace("$IFS", " ")
-def norm(s):
-    return stripquotes(maskline(resolved(s)))
-def masked(s):
-    return maskline(resolved(s))
+    return ifs_ansi(ansidecode(s))
+# Position x prefix matrix (documented in the function comment above).
+#
+# Positions (where a command word executes): a top-level command segment;
+# an eval payload (re-parsed by eval); a trap action (runs at the signal);
+# a trap action that is itself an eval (two-stage re-parse); and the
+# interior of an execution context (backquote, $(...), <(...), >(...)),
+# which is queued as its own segment. eval-in-eval recurses once more;
+# deeper nesting is a documented residual.
+#
+# Prefixes stripped before the command word, in any order and repeated:
+# VAR=value assignments (quoted values consumed whole), redirections
+# (>f, >>f, > f, 2>f, 2>>f, 2>&1, 2>&-, >&2, &>f, <f, <>f, fd-dup forms),
+# command/builtin/time -p/coproc and the command-following reserved words
+# if/then/else/elif/while/until/do. Attached empty quotes ("", $'', ...)
+# joining the next word are transparent; spaced ones are arguments.
+#
+# Liveness: the dequoted first word carries a live mask (was the character
+# expandable where it stood?). A $PC_CALL spelling counts only with a live
+# $ ('$PC_CALL' is data; "$PC_CALL" expands; \$PC_CALL is escaped; ''$PC_CALL
+# joins then expands). Shell keywords resolve quoted or not ("eval" runs),
+# but reserved words and assignment/redirect structure require unquoted
+# syntax ('FOO=1' is a literal command name, not an assignment).
+# Cell index (position x rule -> pinning fixture; neg = must flag,
+# silent = must stay clean; residual = accepted with a pin below):
+# top-level, bare carrier: SOURCE/DOTSRC/EVAL/INDIRECT (neg);
+# top-level, keyword/command prefixes (then/do/else/subshell/command/
+# builtin/time/coproc/!/brace): THENSRC/DOSRC/ELSESRC/SUBSHELL/SUBDOT/
+# CMDSRC/TIMEPSRC/COPROC/TRAPBRACE (neg), coproc-without-carrier (residual);
+# top-level, env prefix (incl. stacked/quoted values): ENVSRC/QENV/
+# ENVREDIR (neg), FOO=1-echo (silent);
+# top-level, lead redirect/fd-dup: TRAPREDIR-pattern at top level via
+# ENVREDIR, ENV-combined FOO=1 2>f (neg);
+# top-level, mid-command redirect: MIDREDIR/MIDREDIRATT (neg),
+# REDIRSQ/REDIRDQ/REDIRESC/REDIRLONE (silent);
+# top-level, quote-split command word: WBSRC/DQSRC/DQDOTSRC/QEXP/
+# QCOPROC/QDECL/QDECLW/PFSPLIT/QEVAL/ANSIEVAL/EVALSPLIT/QSRC (neg),
+# QECHOSAFE/BRACEEVAL/FOOECHO (silent);
+# eval payload (incl. quote-split eval word): EVAL/EVALSPLIT/TRAPEVAL (neg);
+# trap action (same rules as top level): TRAPSRC/TRAPENV/TRAPREDIR/
+# TRAPFDDUP/TRAPSPLIT/TRAPSPLITW/TRAPANSI/TRAPANSIACT/TRAPIFS/TRAPIFSSUB/
+# TRAPBRACE (neg); trap-action eval/nesting: TRAPEVAL/TRAPSUB/TRAPBQ (neg);
+# export quoted assignment: EXPSQ/EXPSQDD (neg), LITEXP/EXPVALQ (silent);
+# declare/readonly literal assignment: DECLX/TRAPREDIR-family (neg),
+# object-literal knob forms stay knob-owned (silent split pins);
+# knob-literal mechanisms: OVERRIDE/FLOW/EXPORT/INLINE/HEREDOC (neg),
+# ARITHPRE/LETPRE/SUBASSIGN/READARR (neg), quoted/duplicate-key YAML
+# forms: QFLOW/BAREFLOW (neg); literal arithmetic/mapfile/operator/let
+# assignments (silent split pins proving the knob scan fires);
+# read with target: READSRC/READPTARG (neg); targetless read: READI/
+# READRI plus the residual-block forms (silent, with execution proof);
+# flow-mapping form: QFLOW/BAREFLOW (neg, form-level reject).
 def bq_spans(line):
     spans = []
     q = ""
@@ -1139,7 +915,7 @@ def bq_spans(line):
             elif c == "\\":
                 esc = True
             elif c == "`":
-                spans.append(line[bq + 1:i])
+                spans.append((bq, i))
                 bq = -1
             i += 1
         elif q == chr(39):
@@ -1170,39 +946,670 @@ def bq_spans(line):
             else:
                 i += 1
     return spans
-def trap_core(line):
-    m = p_trap.search(line)
-    if not m:
-        return ""
-    rest = line[m.end():]
-    if re.match(r"""\s*(-|""|'')(\s|$)""", rest):
-        return ""
-    if re.match(r"""\s*-[lLp](\s|$)""", rest):
-        return ""
-    s = rest.lstrip()
-    out = []
+def deblank_bq(line):
+    spans = bq_spans(line)
+    segs = []
+    last = 0
+    for a, b in spans:
+        segs.append(line[last:a])
+        segs.append("`:`")
+        last = b + 1
+    segs.append(line[last:])
+    return "".join(segs), [line[a + 1:b] for a, b in spans]
+def split_pieces(s):
+    pieces = []
+    cur = []
+    q = ""
     i = 0
     n = len(s)
-    while i < n and not s[i] in " \t":
-        if s[i] == "\"" or s[i] == chr(39):
-            q = s[i]
-            j = i + 1
-            while j < n:
-                if s[j] == "\\" and j + 1 < n:
-                    j += 2
-                elif s[j] == q:
-                    break
-                else:
-                    j += 1
-            out.append(s[i + 1:j])
-            i = j + 1 if j < n else n
-        elif s[i] == "\\" and i + 1 < n:
-            out.append(s[i + 1])
-            i += 2
-        else:
-            out.append(s[i])
+    while i < n:
+        c = s[i]
+        if q == chr(39):
+            cur.append(c)
+            if c == chr(39):
+                q = ""
             i += 1
-    return "".join(out)
+        elif q == "\"":
+            if c == "\\" and i + 1 < n:
+                cur.append(c)
+                cur.append(s[i + 1])
+                i += 2
+            else:
+                cur.append(c)
+                if c == "\"":
+                    q = ""
+                i += 1
+        else:
+            if c == chr(39) or c == "\"":
+                q = c
+                cur.append(c)
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "{":
+                depth = 0
+                qq = ""
+                while i < n:
+                    d = s[i]
+                    cur.append(d)
+                    if qq:
+                        if d == "\\" and i + 1 < n:
+                            cur.append(s[i + 1])
+                            i += 2
+                        elif d == qq:
+                            qq = ""
+                            i += 1
+                        else:
+                            i += 1
+                    elif d == "\\" and i + 1 < n:
+                        cur.append(s[i + 1])
+                        i += 2
+                    elif d == chr(39) or d == "\"":
+                        qq = d
+                        i += 1
+                    elif d == "{":
+                        depth += 1
+                        i += 1
+                    elif d == "}":
+                        depth -= 1
+                        i += 1
+                        if depth == 0:
+                            break
+                    else:
+                        i += 1
+            elif c in SEPS:
+                if c == "&" and (s[i - 1] == ">" if i > 0 else False):
+                    cur.append(c)
+                    i += 1
+                elif c == "&" and i + 1 < n and (s[i + 1].isdigit() or s[i + 1] == "-"):
+                    cur.append(c)
+                    i += 1
+                elif c == ":" and not (i + 1 >= n or s[i + 1] in " \t"):
+                    cur.append(c)
+                    i += 1
+                else:
+                    pieces.append("".join(cur))
+                    cur = []
+                    i += 1
+            else:
+                cur.append(c)
+                i += 1
+    pieces.append("".join(cur))
+    return pieces
+def read_word_raw(s, i):
+    n = len(s)
+    q = ""
+    j = i
+    while j < n:
+        c = s[j]
+        if q:
+            if c == "\\" and j + 1 < n:
+                j += 2
+            elif c == q:
+                q = ""
+                j += 1
+            else:
+                j += 1
+        elif c == "\\" and j + 1 < n:
+            j += 2
+        elif c == chr(39) or c == "\"":
+            q = c
+            j += 1
+        elif c in " \t;&|(){}<>#":
+            break
+        elif c == "$" and j + 1 < n and s[j + 1] == "{":
+            depth = 0
+            k = j
+            qq = ""
+            while k < n:
+                d = s[k]
+                if qq:
+                    if d == "\\" and k + 1 < n:
+                        k += 2
+                    elif d == qq:
+                        qq = ""
+                        k += 1
+                    else:
+                        k += 1
+                elif d == "\\" and k + 1 < n:
+                    k += 2
+                elif d == chr(39) or d == "\"":
+                    qq = d
+                    k += 1
+                elif d == "{":
+                    depth += 1
+                    k += 1
+                elif d == "}":
+                    depth -= 1
+                    k += 1
+                    if depth == 0:
+                        break
+                else:
+                    k += 1
+            j = k if depth == 0 else n
+        else:
+            j += 1
+    return s[i:j], j
+def analyze_word(w):
+    out = []
+    live = []
+    i = 0
+    n = len(w)
+    sq = False
+    dq = False
+    while i < n:
+        c = w[i]
+        if sq:
+            if c == chr(39):
+                sq = False
+            else:
+                out.append(c)
+                live.append(False)
+            i += 1
+        elif c == "\\" and i + 1 < n and not dq:
+            if not out:
+                pass
+            out.append(w[i + 1])
+            live.append(False)
+            i += 2
+        elif c == "\\" and i + 1 < n:
+            out.append(w[i + 1])
+            live.append(True)
+            i += 2
+        elif c == chr(39) and not dq:
+            sq = True
+            i += 1
+        elif c == "\"" and not sq:
+            dq = not dq
+            i += 1
+        elif c == chr(39):
+            out.append(c)
+            live.append(True)
+            i += 1
+        elif c == "\"":
+            out.append(c)
+            live.append(True)
+            i += 1
+        else:
+            out.append(c)
+            live.append(True)
+            i += 1
+    return "".join(out), live
+def is_var_text(t):
+    if t == VM or t == VB:
+        return True
+    if t.startswith("${" + "PC_CALL") and len(t) > len(VB) - 1:
+        rest = t[len("${PC_CALL"):]
+        if rest and not (rest[0].isalnum() or rest[0] == "_"):
+            return rest.endswith("}")
+    return False
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+REDIR = re.compile(r"^(?:[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*[>&]|&>)")
+STRIP_ALWAYS = ("command", "builtin", "coproc")
+def strip_prefixes(seg, extra_segs):
+    while True:
+        s = seg.lstrip(" \t")
+        if not s:
+            return ""
+        m = re.match(r"^&[0-9-]+", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        if s[0] == chr(39) or (s[0] == "\\" and len(s) > 1):
+            return s
+        if s[0] == "\"":
+            w, j = read_word_raw(s, 0)
+            d, lv = analyze_word(w)
+            if d in STRIP_ALWAYS or d == "time":
+                seg = s[j:]
+                continue
+            return s
+        m = re.match(r"^time\s+-p(?=\s|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^time(?=\s|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^!(?=\s*\S)|^!(?=\s*$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^(?:if|then|else|elif|while|until|do)(?=\s|;|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        for kw in STRIP_ALWAYS:
+            if s == kw or s.startswith(kw + " ") or s.startswith(kw + "\t"):
+                seg = s[len(kw):]
+                break
+        else:
+            am = ASSIGN.match(s)
+            if am:
+                j = am.end()
+                nseg = len(s)
+                if j < nseg and (s[j] == "\"" or s[j] == chr(39)):
+                    _, j = read_word_raw(s, j)
+                else:
+                    while j < nseg and s[j] not in " \t;&|(){}<>":
+                        if s[j] == "$" and j + 1 < nseg and s[j + 1] == "{":
+                            _, j = read_word_raw(s, j)
+                        else:
+                            j += 1
+                seg = s[j:]
+                continue
+            rm = REDIR.match(s)
+            if rm:
+                j = rm.end()
+                nseg = len(s)
+                while j < nseg and s[j] in " \t":
+                    j += 1
+                if j < nseg and s[j] == "(":
+                    depth = 0
+                    k = j
+                    qq = ""
+                    while k < nseg:
+                        d = s[k]
+                        if qq:
+                            if d == "\\" and k + 1 < nseg:
+                                k += 2
+                            elif d == qq:
+                                qq = ""
+                                k += 1
+                            else:
+                                k += 1
+                        elif d == "\\" and k + 1 < nseg:
+                            k += 2
+                        elif d == chr(39) or d == "\"":
+                            qq = d
+                            k += 1
+                        elif d == "(":
+                            depth += 1
+                            k += 1
+                        elif d == ")":
+                            depth -= 1
+                            k += 1
+                            if depth == 0:
+                                break
+                        else:
+                            k += 1
+                    extra_segs.append(s[j + 1:k - 1] if depth == 0 else s[j + 1:])
+                    seg = s[k:] if depth == 0 else ""
+                    continue
+                if j < nseg and s[j] == "&" and j + 1 < nseg and (s[j + 1].isdigit() or s[j + 1] == "-"):
+                    j += 1
+                    if j < nseg and s[j] == "-":
+                        j += 1
+                    else:
+                        while j < nseg and s[j].isdigit():
+                            j += 1
+                elif j < nseg and s[j] not in " \t;&|(){}":
+                    _, j = read_word_raw(s, j)
+                seg = s[j:]
+                continue
+            return s
+        continue
+def outer_dequote(s):
+    t = s.strip(" \t")
+    if len(t) >= 2 and t[0] == t[-1] and (t[0] == chr(39) or t[0] == "\""):
+        q = t[0]
+        depth = 0
+        i = 0
+        n = len(t)
+        ok = True
+        while i < n:
+            c = t[i]
+            if c == "\\" and i + 1 < n and q == "\"":
+                i += 2
+            elif c == q:
+                depth += 1
+                if depth == 2 and i != n - 1:
+                    ok = False
+                    break
+                i += 1
+            else:
+                i += 1
+        if ok and depth == 2:
+            return t[1:-1]
+    return None
+
+CARRIERS = ("eval", "source", ".")
+DECLSY = ("declare", "typeset", "local")
+# Knob literals, duplicated from the ci_knob_overrides grep (which owns
+# literal detection): the carrier scan only consults them to tell a
+# quote-wrapped assignment (`export 'K=1'`) from a quoted value
+# (`export K='bar'`, which stays carrier-clean).
+KNOBS = ("READINESS_ATTEMPTS", "READINESS_INTERVAL", "READINESS_TIMEOUT",
+         "WARMUP_ATTEMPTS", "WARMUP_INTERVAL", "WARMUP_CALL_TIMEOUT")
+KNOB_QUOTED_ASSIGN = re.compile(
+    "['\"][^'\"\\\\]*(?:" + "|".join(KNOBS) + ")\\s*=")
+# A command word that dequotes to shell vocabulary but is not spelled
+# literally is an obfuscation attempt: quote-split keywords are inert
+# in bash (reserved words need literal spelling, verified: cop''roc,
+# i''f and ti''me all fail with "command not found"), yet the scan
+# refuses to certify intent-by-spelling and fails loud. Quote-split
+# builtins (s''ource, e''val, c''ommand, t''rap) really execute, so
+# both halves of the class are loud through this one rule. Plain
+# data words ('echo', quoted paths) dequote outside this set and stay
+# clean, as do unobfuscated words (raw spelling equals dequoted form).
+LOUD_DEQUOTED = ("eval", "source", ".", "command", "builtin", "coproc",
+                 "time", "declare", "typeset", "local", "readonly",
+                 "export", "trap", "read", "printf", "let", "mapfile",
+                 "readarray", "if", "then", "else", "elif", "fi",
+                 "while", "until", "do", "done", "case", "function",
+                 "select", "for")
+def read_word(s, i):
+    n = len(s)
+    parts = []
+    q = ""
+    j = i
+    while j < n:
+        c = s[j]
+        if q:
+            if c == "\\" and j + 1 < n:
+                parts.append(s[j + 1])
+                j += 2
+            elif c == q:
+                q = ""
+                j += 1
+            else:
+                parts.append(c)
+                j += 1
+        elif c == "\\" and j + 1 < n:
+            parts.append(s[j + 1])
+            j += 2
+        elif c == "'" or c == '"':
+            q = c
+            j += 1
+        elif c in " \t;&|()":
+            break
+        elif c == "$" and j + 1 < n and s[j + 1] == "{":
+            w, j = read_word_raw(s, j)
+            parts.append(w)
+        else:
+            parts.append(c)
+            j += 1
+    return "".join(parts), j
+def read_has_target(rest):
+    OPTARGS = set("adinNptu")
+    NOARGS = set("ers")
+    i = 0
+    n = len(rest)
+    opts = True
+    while True:
+        while i < n and rest[i] in " \t":
+            i += 1
+        if i >= n:
+            return False
+        if rest[i] in ";|&()#":
+            return False
+        word, i = read_word(rest, i)
+        if opts and len(word) > 1 and word[0] == "-" and word != "--" and re.match(r"^[A-Za-z-]+$", word[1:]):
+            body = word[1:]
+            k = 0
+            bad = False
+            while k < len(body):
+                c = body[k]
+                if c in NOARGS:
+                    k += 1
+                elif c in OPTARGS:
+                    if c == "a" and k + 1 < len(body):
+                        return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", body[k + 1:]))
+                    if k + 1 < len(body):
+                        k = len(body)
+                    else:
+                        while i < n and rest[i] in " \t":
+                            i += 1
+                        if i >= n or rest[i] in ";|&()#":
+                            return False
+                        arg, i = read_word(rest, i)
+                        if c == "a":
+                            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", arg):
+                                return True
+                            return False
+                    k = len(body)
+                else:
+                    bad = True
+                    break
+            if bad:
+                return False
+            continue
+        if opts and word == "--":
+            opts = False
+            continue
+        opts = False
+        if re.match(r"^[0-9]*[<>]+", word):
+            if re.match(r"^[0-9]*[<>]+$", word):
+                while i < n and rest[i] in " \t":
+                    i += 1
+                if i >= n or rest[i] in ";|&()#":
+                    continue
+                _, i = read_word(rest, i)
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", word):
+            return True
+        return False
+def indir_hit(line):
+    q = ""
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if q == "'":
+            if c == "'":
+                q = ""
+            i += 1
+        elif q == '"':
+            if c == "\\" and i + 1 < n:
+                i += 2
+            elif c == '"':
+                q = ""
+                i += 1
+            elif c == "$" and line[i:i + 3] == "${!":
+                return True
+            else:
+                i += 1
+        elif c == "'":
+            q = "'"
+            i += 1
+        elif c == '"':
+            q = '"'
+            i += 1
+        elif c == "$" and line[i:i + 3] == "${!":
+            return True
+        else:
+            i += 1
+    return False
+def first_word_of(core):
+    s = core.lstrip(" \t")
+    if not s:
+        return "", None, ""
+    w, j = read_word_raw(s, 0)
+    d, lv = analyze_word(w)
+    return d, lv, s[j:]
+def carrier_hit_on_core(core):
+    d, lv, rest = first_word_of(core)
+    if d in CARRIERS:
+        return True
+    if d == "printf":
+        if re.match(r"\s+-[A-Za-z]*v(?![A-Za-z])", rest):
+            return True
+        return False
+    if d == "read":
+        return read_has_target(rest)
+    if d in DECLSY:
+        r = rest.split("#")[0]
+        if re.search(r"(?:^|\s)--?(?:[A-Za-z]*[nx])(?![A-Za-z])", " " + r):
+            return True
+        if "=" in r:
+            return True
+        return False
+    if d == "readonly":
+        if "=" in rest.split("#")[0]:
+            return True
+        return False
+    if d == "export":
+        r = rest.split("#")[0]
+        r = re.sub(r"(?:^|\s)--(?=\s|$)", " ", r, count=1)
+        if re.match(r'\s*"', r):
+            return True
+        if "$" in r:
+            return True
+        # A quote-wrapped assignment (`export 'K=1'`, `export -- "K=1"`)
+        # hides the knob name from naive literal scans, so the carrier
+        # scan fails loud too. A quoted VALUE (`export K='bar'`, pinned
+        # carrier-clean below) carries no knob assignment and stays
+        # clean, as does a quoted non-knob name (`export FOO='K=V'`
+        # never assigns K).
+        if KNOB_QUOTED_ASSIGN.search(r):
+            return True
+        return False
+    return None
+def first_obfuscated(core):
+    s = core.lstrip(" \t")
+    if not s:
+        return False
+    w, _ = read_word_raw(s, 0)
+    if not w:
+        return False
+    d, _ = analyze_word(w)
+    return w != d and d in LOUD_DEQUOTED
+def midredir_hit(core):
+    # A mid-command unquoted redirect (`echo a > f source ...`,
+    # attached `a>f`, fd-dups `2>&1`) performs a filesystem side effect
+    # the scan cannot bound, so with a carrier word later on the same
+    # segment the scan fails loud instead of certifying the trailing
+    # words as mere arguments. Quoted or escaped operators (`'>f'`,
+    # `">f"`, `\>f`) are data and never arm the rule, and a quoted
+    # trailing word (`> f 'source'`) stays an argument, so quoted data
+    # stays clean. A lone redirect (`echo a > f`) with no carrier word
+    # after it stays clean, matching the previous scan.
+    s = core.lstrip(" \t")
+    if not s:
+        return False
+    _, j = read_word_raw(s, 0)
+    n = len(s)
+    i = j
+    redir = False
+    while i < n:
+        c = s[i]
+        if c == chr(39) or c == '"':
+            _, i = read_word_raw(s, i)
+            continue
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "<" or c == ">":
+            redir = True
+            i += 1
+            continue
+        if c in " \t":
+            i += 1
+            continue
+        w, k = read_word_raw(s, i)
+        if not w:
+            i += 1
+            continue
+        if not redir:
+            i = k
+            continue
+        if "'" in w or '"' in w or "\\" in w:
+            i = k
+            continue
+        if carrier_hit_on_core(s[i:]) is True:
+            return True
+        i = k
+    return False
+def seg_hits_carrier(seg, extra_segs, depth, reparse):
+    core = strip_prefixes(seg, extra_segs)
+    if not core:
+        return False
+    if first_obfuscated(core):
+        return True
+    hit = carrier_hit_on_core(core)
+    if hit is True:
+        return True
+    if midredir_hit(core):
+        return True
+    if hit is None:
+        d, _, rest = first_word_of(core)
+        if d == "eval" and depth < 3:
+            if payload_hits_carrier(rest, extra_segs, depth):
+                return True
+    if not reparse:
+        return False
+    dq = outer_dequote(core.strip(" \t"))
+    if dq is None:
+        return False
+    for piece in split_pieces(dq):
+        if seg_hits_carrier(piece, extra_segs, depth, True):
+            return True
+    return False
+def scan_segments(s, extra_segs, depth, reparse):
+    flat, interiors = deblank_bq(s)
+    for piece in split_pieces(flat) + interiors:
+        if seg_hits_carrier(piece, extra_segs, depth, reparse):
+            return True
+    return False
+def payload_hits_carrier(r, extra_segs, depth):
+    rr = r.lstrip(" \t")
+    if rr.startswith("--") and (len(rr) == 2 or rr[2] in " \t"):
+        rr = rr[2:]
+    cur = rr
+    for _ in range(4):
+        if scan_segments(cur, extra_segs, depth, True):
+            return True
+        dq = outer_dequote(cur.strip(" \t"))
+        if dq is None:
+            return False
+        cur = dq
+    return False
+def seg_is_trap(seg, extra):
+    core = strip_prefixes(seg, extra)
+    if not core:
+        return None
+    d, _, rest = first_word_of(core)
+    if d != "trap":
+        return None
+    return "trap " + rest
+def trap_action_word(tseg):
+    r = tseg[4:].lstrip(" \t")
+    if r.startswith("--") and (len(r) == 2 or r[2] in " \t"):
+        r = r[2:].lstrip(" \t")
+    if not r or r[0] == "-" or r.startswith("''") or r.startswith('""'):
+        return None
+    w, _ = read_word_raw(r, 0)
+    if not w:
+        return None
+    return w
+def scan_text(top, depth, reparse):
+    rl = resolved(top)
+    flat, interiors = deblank_bq(rl)
+    queue = split_pieces(flat) + interiors
+    extra = []
+    seen = 0
+    while seen < len(queue):
+        seg = queue[seen]
+        seen += 1
+        if seg_hits_carrier(seg, extra, depth, reparse):
+            return True
+        for e in extra:
+            queue.extend(split_pieces(e))
+        extra = []
+        tseg = seg_is_trap(seg, extra)
+        for e in extra:
+            queue.extend(split_pieces(e))
+        extra = []
+        if tseg is None:
+            continue
+        act = trap_action_word(tseg)
+        if not act:
+            continue
+        dq = outer_dequote(act)
+        if dq is not None:
+            act = dq
+        if scan_text(act, depth, True):
+            return True
+    return False
 def trailing_bs(s):
     m = re.search(r"""\\+$""", s)
     return len(m.group(0)) if m else 0
@@ -1219,31 +1626,12 @@ for n, line in enumerate(text, 1):
         buf = buf[:-1]
         continue
     if not re.match(r"""^[ \t]*#""", buf):
-        nl = norm(buf)
-        ml = masked(buf)
-        rl = resolved(buf)
         hit = False
-        if p_cmd.search(nl) or p_env.search(ml) or p_red.search(ml) or p_decl.search(nl) or p_expdyn.search(nl) or p_printf.search(nl) or indir_hit(buf):
+        if indir_hit(buf):
             hit = True
         if not hit:
-            rm = p_readword.search(ml)
-            if rm and read_has_target(ml[rm.end():]):
+            if scan_text(buf, 0, False):
                 hit = True
-        if not hit:
-            for span in bq_spans(buf):
-                if p_bqspan.search(norm(span)):
-                    hit = True
-                    break
-        if not hit:
-            if trap_action_hit(rl):
-                hit = True
-        if not hit:
-            act = trap_core(buf)
-            if act:
-                for span in bq_spans(act):
-                    if p_bqspan.search(norm(span)):
-                        hit = True
-                        break
         if hit:
             print("%d:%s" % (start, buf))
     buf = ""
@@ -1391,6 +1779,10 @@ EXPSQ_CI="$(mktemp "$STUBS/ci-expsq.XXXXXX")"
 cp "$CI_YML" "$EXPSQ_CI"
 printf "          run: export 'WARMUP_ATTEMPTS=1'\n" >>"$EXPSQ_CI"
 neg_carrier_fixture "single-quoted export carrier is rejected" "export '" "$EXPSQ_CI"
+EXPSQDD_CI="$(mktemp "$STUBS/ci-expsqdd.XXXXXX")"
+cp "$CI_YML" "$EXPSQDD_CI"
+printf "          run: export -- 'WARMUP_ATTEMPTS=1'\n" >>"$EXPSQDD_CI"
+neg_carrier_fixture "double-dash single-quoted export carrier is rejected" "export -- '" "$EXPSQDD_CI"
 # Statement positions, word obfuscation, and declaration synonyms
 # (TASK-25 round 5): each shape executes in the current shell with no
 # knob literal, so each must fail loudly. Pre-fix shapes (statement
@@ -1513,6 +1905,10 @@ READSRC_CI="$(mktemp "$STUBS/ci-readsrc.XXXXXX")"
 cp "$CI_YML" "$READSRC_CI"
 printf '          run: read -r WARMUP_ATTEMPTS\n' >>"$READSRC_CI"
 neg_carrier_fixture "read-assignment carrier is rejected" "read -r" "$READSRC_CI"
+READPTARG_CI="$(mktemp "$STUBS/ci-readptarg.XXXXXX")"
+cp "$CI_YML" "$READPTARG_CI"
+printf '          run: read -p "prompt" targetvar\n' >>"$READPTARG_CI"
+neg_carrier_fixture "read prompt-plus-target carrier is rejected" "read -p" "$READPTARG_CI"
 QDECL_CI="$(mktemp "$STUBS/ci-qdecl.XXXXXX")"
 cp "$CI_YML" "$QDECL_CI"
 printf "          run: dec''lare -x WARMUP_ATTEMPTS=1\n" >>"$QDECL_CI"
@@ -1573,6 +1969,10 @@ MIDREDIR_CI="$(mktemp "$STUBS/ci-midredir.XXXXXX")"
 cp "$CI_YML" "$MIDREDIR_CI"
 printf '          run: echo a > f source ./env.sh\n' >>"$MIDREDIR_CI"
 neg_carrier_fixture "mid-command redirect source carrier is rejected" "> f source" "$MIDREDIR_CI"
+MIDREDIRATT_CI="$(mktemp "$STUBS/ci-midrediratt.XXXXXX")"
+cp "$CI_YML" "$MIDREDIRATT_CI"
+printf '          run: echo a>f source ./env.sh\n' >>"$MIDREDIRATT_CI"
+neg_carrier_fixture "attached mid-command redirect carrier is rejected" "a>f source" "$MIDREDIRATT_CI"
 # Trap actions run at the signal (hole-fixes: the previous scan never
 # looked inside `trap` actions).
 TRAPSRC_CI="$(mktemp "$STUBS/ci-trapsrc.XXXXXX")"
@@ -1620,6 +2020,18 @@ TRAPEVAL_CI="$(mktemp "$STUBS/ci-trapeval.XXXXXX")"
 cp "$CI_YML" "$TRAPEVAL_CI"
 printf "          run: trap 'eval \"export X=1\"' EXIT\n" >>"$TRAPEVAL_CI"
 neg_carrier_fixture "trap-action eval carrier is rejected" "trap 'eval" "$TRAPEVAL_CI"
+TRAPENVEVAL_CI="$(mktemp "$STUBS/ci-trapenveval.XXXXXX")"
+cp "$CI_YML" "$TRAPENVEVAL_CI"
+printf "          run: trap 'FOO=1 eval \"export X=1\"' EXIT\n" >>"$TRAPENVEVAL_CI"
+neg_carrier_fixture "trap-action env-prefixed eval carrier is rejected" "trap 'FOO=1 eval" "$TRAPENVEVAL_CI"
+TRAPREDIREVAL_CI="$(mktemp "$STUBS/ci-trapredireval.XXXXXX")"
+cp "$CI_YML" "$TRAPREDIREVAL_CI"
+printf "          run: trap '2>&1 eval \"export X=1\"' EXIT\n" >>"$TRAPREDIREVAL_CI"
+neg_carrier_fixture "trap-action redirect-prefixed eval carrier is rejected" "trap '2>&1 eval" "$TRAPREDIREVAL_CI"
+BSEVAL_CI="$(mktemp "$STUBS/ci-bseval.XXXXXX")"
+cp "$CI_YML" "$BSEVAL_CI"
+printf '          run: \\eval "export X=1"\n' >>"$BSEVAL_CI"
+neg_carrier_fixture "backslash-escaped eval carrier is rejected" "\\eval" "$BSEVAL_CI"
 TRAPSUB_CI="$(mktemp "$STUBS/ci-trapsub.XXXXXX")"
 cp "$CI_YML" "$TRAPSUB_CI"
 printf "          run: trap 'echo \$(source x)' EXIT\\n" >>"$TRAPSUB_CI"
@@ -1649,6 +2061,14 @@ TRAPREDIR_CI="$(mktemp "$STUBS/ci-trapredir.XXXXXX")"
 cp "$CI_YML" "$TRAPREDIR_CI"
 printf "          run: trap '>f source ./env.sh' EXIT\n" >>"$TRAPREDIR_CI"
 neg_carrier_fixture "trap-action redirect-prefixed source carrier is rejected" "trap '>f source" "$TRAPREDIR_CI"
+TRAPFDDUP_CI="$(mktemp "$STUBS/ci-trapfddup.XXXXXX")"
+cp "$CI_YML" "$TRAPFDDUP_CI"
+printf "          run: trap '2>&1 source ./env.sh' EXIT\n" >>"$TRAPFDDUP_CI"
+neg_carrier_fixture "trap-action fd-dup redirect source carrier is rejected" "trap '2>&1 source" "$TRAPFDDUP_CI"
+TRAPBRACE_CI="$(mktemp "$STUBS/ci-trapbrace.XXXXXX")"
+cp "$CI_YML" "$TRAPBRACE_CI"
+printf "          run: trap '{ source ./env.sh; }' EXIT\n" >>"$TRAPBRACE_CI"
+neg_carrier_fixture "trap-action brace-group carrier is rejected" "trap '{ source" "$TRAPBRACE_CI"
 TRAPANSI_CI="$(mktemp "$STUBS/ci-trapansi.XXXXXX")"
 cp "$CI_YML" "$TRAPANSI_CI"
 printf "          run: $'trap' 'source ./env.sh' EXIT\n" >>"$TRAPANSI_CI"
@@ -1763,6 +2183,86 @@ LETPP_CI="$(mktemp "$STUBS/ci-letpp.XXXXXX")"
 cp "$CI_YML" "$LETPP_CI"
 printf '          run: let %s++\n' "$WARMUP_KNOB" >>"$LETPP_CI"
 carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it)" "$LETPP_CI" "$WARMUP_KNOB"
+# Silent-shape pins (no knob literal, so the knob scan cannot own
+# them): the carrier scan must stay silent on provably inert shapes.
+# `read -i/-ri` with no variable target reads into REPLY (the option
+# text is data, not a target) — the previous scan flagged both; a real
+# target after the option text (`read -i foo bar`, pinned loud below)
+# still flags. Quoted or escaped mid-command redirect operators are
+# data (no side effect), as is a lone redirect with no carrier word
+# after it. A quoted export VALUE (`export FOO='K'`) never assigns K,
+# and a quote-split non-carrier word (`'echo'`) dequotes outside the
+# loud vocabulary. Each pin runs the scan under `timeout` and fails on
+# a crash (exit 2) or any hit.
+carrier_silent_case() {
+  local desc="$1" fci="$2"
+  local out st script
+  script="$(mktemp "$STUBS/carriersilent.XXXXXX")"
+  cat >"$script" <<'EOF'
+hits="$(ci_unscannable_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: carrier scan crashed (status $st): [$hits]" >&2; exit 2; fi
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: ci.yml uses unscannable override carriers: [$hits]" >&2
+exit 1
+EOF
+  out="$(timeout 30 bash "$script" "$fci" 2>&1)"
+  st=$?
+  rm -f "$script"
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: $desc timed out: the scan must fail fast, never hang"
+  elif ((st != 0)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: accepted silent shape went loud ($desc), got $st (out: $out)"
+  else
+    PASS=$((PASS + 1))
+  fi
+  return 0
+}
+READI_CI="$(mktemp "$STUBS/ci-readi.XXXXXX")"
+cp "$CI_YML" "$READI_CI"
+printf '          run: read -i foo\n' >>"$READI_CI"
+carrier_silent_case "targetless read -i stays silent" "$READI_CI"
+READRI_CI="$(mktemp "$STUBS/ci-readri.XXXXXX")"
+cp "$CI_YML" "$READRI_CI"
+printf '          run: read -ri foo\n' >>"$READRI_CI"
+carrier_silent_case "targetless read -ri stays silent" "$READRI_CI"
+READITARG_CI="$(mktemp "$STUBS/ci-readitarg.XXXXXX")"
+cp "$CI_YML" "$READITARG_CI"
+printf '          run: read -i foo bar\n' >>"$READITARG_CI"
+neg_carrier_fixture "read -i with a real target is rejected" "read -i foo bar" "$READITARG_CI"
+REDIRSQ_CI="$(mktemp "$STUBS/ci-redirsq.XXXXXX")"
+cp "$CI_YML" "$REDIRSQ_CI"
+printf "          run: echo a '>f' source ./env.sh\n" >>"$REDIRSQ_CI"
+carrier_silent_case "single-quoted mid-command redirect stays silent" "$REDIRSQ_CI"
+REDIRDQ_CI="$(mktemp "$STUBS/ci-redirdq.XXXXXX")"
+cp "$CI_YML" "$REDIRDQ_CI"
+printf '          run: echo a ">f" source ./env.sh\n' >>"$REDIRDQ_CI"
+carrier_silent_case "double-quoted mid-command redirect stays silent" "$REDIRDQ_CI"
+REDIRESC_CI="$(mktemp "$STUBS/ci-rediresc.XXXXXX")"
+cp "$CI_YML" "$REDIRESC_CI"
+printf '          run: echo a \\>f source ./env.sh\n' >>"$REDIRESC_CI"
+carrier_silent_case "escaped mid-command redirect stays silent" "$REDIRESC_CI"
+REDIRLONE_CI="$(mktemp "$STUBS/ci-redirlone.XXXXXX")"
+cp "$CI_YML" "$REDIRLONE_CI"
+printf '          run: echo a > f\n' >>"$REDIRLONE_CI"
+carrier_silent_case "lone mid-command redirect stays silent" "$REDIRLONE_CI"
+EXPVALQ_CI="$(mktemp "$STUBS/ci-expvalq.XXXXXX")"
+cp "$CI_YML" "$EXPVALQ_CI"
+printf "          run: export FOO='WARMUP_ATTEMPTS'\n" >>"$EXPVALQ_CI"
+carrier_silent_case "quoted export value stays silent" "$EXPVALQ_CI"
+QECHOSAFE_CI="$(mktemp "$STUBS/ci-qechosafe.XXXXXX")"
+cp "$CI_YML" "$QECHOSAFE_CI"
+printf "          run: 'echo' hi\n" >>"$QECHOSAFE_CI"
+carrier_silent_case "quote-split non-carrier word stays silent" "$QECHOSAFE_CI"
+BRACEEVAL_CI="$(mktemp "$STUBS/ci-braceeval.XXXXXX")"
+cp "$CI_YML" "$BRACEEVAL_CI"
+printf "          run: echo '} eval'\n" >>"$BRACEEVAL_CI"
+carrier_silent_case "quoted brace-eval data stays silent" "$BRACEEVAL_CI"
+FOOECHO_CI="$(mktemp "$STUBS/ci-foo-echo.XXXXXX")"
+cp "$CI_YML" "$FOOECHO_CI"
+printf '          run: FOO=1 echo source\n' >>"$FOOECHO_CI"
+carrier_silent_case "env-prefixed non-carrier stays silent" "$FOOECHO_CI"
 # Accepted residual, pinned at its boundary. Each EXECUTING shape below
 # was verified to REALLY EXECUTE (see the execution proofs after this
 # probe) yet carries no knob literal and none of the carrier syntaxes
@@ -1773,9 +2273,11 @@ carrier_clean_case "literal let-increment stays carrier-clean (knob scan owns it
 # - describe-only `command -v`/`-V` (never executes);
 # - a bare `read` with no assignment target (sets only REPLY, which a
 #   pipeline subshell discards anyway, never a knob), including
-#   option-only forms (`read -r`, `read -t 5`, `read -p "prompt"` — a
-#   multi-word prompt stays loud: quote-stripping merges it with the
-#   following word, so the scan cannot tell it from a target);
+#   option-only forms (`read -r`, `read -t 5`, `read -p "prompt"`,
+#   `read -i text`, `read -ri text` — the `-i` text is initial input,
+#   not a target, verified: `read -i foo` still reads into REPLY); a
+#   prompt followed by a real target (`read -p "prompt" var`) still
+#   flags, because the target assigns — pinned loud just below;
 # - dynamic shell assignments with no literal name: `let $A=...`,
 #   `(( $A ... ))`, `env $A=... cmd`, `mapfile -t LINES` (the target
 #   array is a lowercase shell variable, never a knob literal).
@@ -1825,6 +2327,8 @@ printf '          run: echo "eval"\n'
 printf "          run: echo '\${!x}'\n"
 printf '          run: read -r\n'
 printf '          run: read -t 5\n'
+printf '          run: read -i foo\n'
+printf '          run: read -ri foo\n'
 printf "          run: read -p \"prompt\"\n"
 printf '          run: date | read -r\n'
 } >>"$RESIDUAL_CI"
@@ -1861,6 +2365,8 @@ printf 'a\nb\n' | { mapfile -t LINES; [[ ${#LINES[@]} == 2 ]]; } || exit 13
 printf 'hi\n' | { read; [[ $REPLY == hi ]]; } || exit 14
 printf 'hi\n' | { read -r; [[ $REPLY == hi ]]; } || exit 17
 printf 'hi\n' | { read -t 5; [[ $REPLY == hi ]]; } || exit 18
+printf 'hi\n' | { read -i foo; [[ $REPLY == hi ]]; } || exit 21
+printf 'hi\n' | { read -ri foo; [[ $REPLY == hi ]]; } || exit 22
 read -p "prompt" <<< "hi" || exit 19
 [[ $REPLY == hi ]] || exit 20
 command -V echo >/dev/null || exit 15

@@ -590,7 +590,7 @@ if command -v python3 >/dev/null 2>&1; then
   # line the stray exclusion must not learn to ignore).
   probe_count_is() {
     local file="$1" expected="$2" got
-    got="$(timeout 10 bash -c "_CMP=\"$_CMP\"; probe_count \"\$1\"" _ "$file")" || return 1
+    got="$(timeout 10 env "_CM""P=$_CMP" bash -c "probe_count \"$1\"" _ "$file")" || return 1
     [[ $got == "$expected" ]]
   }
   # stray_probe_forms <file>: any compare_probe mention that is not a
@@ -609,9 +609,12 @@ if command -v python3 >/dev/null 2>&1; then
   # the clean-file pin below. Pure: prints offending lines, nothing
   # when clean.
   stray_probe_forms() {
-    local file="$1" st
-    grep -nE "$_CMP" "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE "^[0-9]+:[[:space:]]*_CMP='$_CMP'$" | sed -E -e "s:(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']: :g" -e "s/${_CMP}\(\)/ /g" | grep -E "$_CMP"
-    st=$?
+    local file="$1" st sts s
+    [[ -f $file ]] || return 2
+    grep -nE "$_CMP" "$file" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE "^[0-9]+:[[:space:]]*_CM""P='$_CMP'$" | sed -E -e "s:(^|[^A-Za-z0-9_\"'./-])${_CMP}[[:space:]]+[\"']: :g" -e "s/${_CMP}\(\)/ /g" | grep -E "$_CMP"
+    sts=("${PIPESTATUS[@]}")
+    st=${sts[${#sts[@]}-1]}
+    for s in "${sts[@]}"; do ((s > 1)) && return 2; done
     ((st == 1)) && return 0
     return "$st"
   }
@@ -764,6 +767,38 @@ EOF
     "_CMP" "'" "$PC_CALL" "'" "$PC_CALL" >"$PC_STRAY_FIX"
   stray_probe_case "definition-line call stays flaggable" "eval" "$PC_STRAY_FIX"
   rm -f "$PC_STRAY_FIX"
+  # Crash-propagation pin: a scan crash must exit 2, never read as
+  # clean (exit 0) or as a shape hit (exit 1). The child runs the real
+  # stray scan against a path that does not exist and must exit exactly
+  # 2; pre-fix (missing file reads as clean) the child exits 0 and the
+  # expectation goes red. Timeout-pinned like every negative probe.
+  stray_crash_case() {
+    local desc="$1" fix="$2"
+    local out st script
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+hits="$(stray_probe_forms "$1")"; st=$?
+if ((st == 2)); then exit 2; fi
+if ((st != 0)); then echo "FAIL: stray scan crashed (status $st): [$hits]" >&2; exit 3; fi
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: uncounted probe shape: [$hits]" >&2
+exit 1
+EOF
+    out="$(timeout 10 bash "$script" "$fix" 2>&1)"
+    st=$?
+    rm -f "$script"
+    if ((st == 124)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: the crash must surface fast, never hang"
+    elif ((st != 2)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc must crash loudly with exactly status 2, got $st (out: $out)"
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  stray_crash_case "missing-file stray scan crashes loudly" "$(mktemp -u)"
   # Documented stray residuals (no literal `compare_probe` anywhere,
   # so no occurrence scan can see them; each pin locks the boundary):
   # (a) assembled names (`p1`+`p2`) execute the probe with zero hits —
@@ -848,34 +883,79 @@ EOF
     echo "FAIL: wrapper-mediated call must execute exactly 3 times (one counted occurrence, three executions)" >&2
   fi
   rm -f "$PC_WRAP_FIX" "$PC_WRAP_RUN"
-  # Constant-definition pin (passes pre- and post-fix): the file must
-  # bind `_CMP` to the literal probe name exactly once — the one plain
-  # `_CMP='compare_probe'` line — with no second binding in any spelling
-  # (a repeated line, an unquoted value, or an `export`/`declare`/
-  # `typeset`/`local`/`readonly` rebinding each blind the scans while
-  # the old count stays 1), and a function of exactly that literal name
-  # must be defined in this file (a defined-but-different name would
-  # satisfy an indirection check while the scans count the wrong word).
+  # Constant-definition pin: the file must bind the shared probe-name
+  # constant to the literal probe name exactly once — the one plain
+  # canonical line — with no second binding in any spelling. The search
+  # is unanchored and mechanism-wide: a repeated line, an unquoted
+  # value, a mid-line or prefixed rebinding (semicolon-joined, evalled,
+  # or under export/declare and friends anywhere on the line), a
+  # compound or subscript store, a printf -v store, and a read store
+  # each blind the scans built from the constant while the old
+  # line-anchored count stays 1, so each must fail loudly here.
+  # Spelling in this block is split on purpose: the pin scans this very
+  # file, so its own source never carries a matchable binding literal —
+  # the runtime text is assembled from the short prefix plus P, and the
+  # probe-name literal is split the way the stray pins spell it.
   # The expected name is hardcoded, not read from the file: reading the
   # value and then comparing it to itself is tautological, and reading
   # it and matching a same-named definition lets an attacker rename both
   # sides together. The pin runs under `timeout` so a stuck read fails
   # instead of hanging the job.
   cmp_def_matches() {
-    local file="$1" n any
-    n="$(grep -cE "^[[:space:]]*_CMP='"'compare_''probe'"'$" "$file")"
+    local file="$1" pfx='_CM' n any
+    n="$(grep -cE "^[[:space:]]*${pfx}P='"'compare_''probe'"'$" "$file")"
     ((n == 1)) || return 1
-    any="$(grep -cE "^[[:space:]]*(export[[:space:]]+|declare[[:space:]]+|typeset[[:space:]]+|local[[:space:]]+|readonly[[:space:]]+)?_CMP=" "$file")"
+    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\\[[^]]*\\])?[[:space:]]*(\\+?=)|printf[[:space:]]+.*-v[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read[[:space:]]+(-[A-Za-z]+[[:space:]]+)*${pfx}P([^A-Za-z0-9_]|$)" "$file")"
     ((any == 1)) || return 1
-    grep -qE "^[[:space:]]*"'compare_''probe'"\(\)([[:space:]]|\{)" "$file"
+    grep -qE "^[[:space:]]*"'compare_''probe'"\\(\\)([[:space:]]|\\{)" "$file"
   }
   export -f cmp_def_matches
   if timeout 10 bash -c "cmp_def_matches \"\$1\"" _ "${BASH_SOURCE[0]:-$0}"; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
-    echo "FAIL: shared probe-name constant must be the single literal binding _CMP='"'compare_''probe'"' with that function defined in this file, got [$_CMP]" >&2
+    echo "FAIL: shared probe-name constant must be the single canonical binding with that function defined in this file, got [$_CMP]" >&2
   fi
+  # Rebinding-shape rejects (each must fail loudly here): the child
+  # runs the real definition-match on a fixture carrying the canonical
+  # line plus one rebinding, and must exit 1. A scan crash exits 2 and
+  # fails the expectation; pre-fix (line-anchored count) the
+  # semicolon-joined, evalled, and suffixed shapes exit 0 and go red.
+  # Fixture text is assembled from the same split spelling the pin
+  # uses, so this file never carries a matchable binding literal.
+  cmp_must_reject() {
+    local desc="$1" rebind="$2" fci out st script canon
+    canon="P='compare_''probe'"
+    fci="$(mktemp)"
+    printf '%s%s\n%s\n' '_CM' "$canon" "$rebind" >"$fci"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+if cmp_def_matches "$1"; then exit 0; fi
+exit 1
+EOF
+    out="$(timeout 10 bash "$script" "$fci" 2>&1)"
+    st=$?
+    rm -f "$fci" "$script"
+    if ((st == 124)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: the reject must fail fast, never hang"
+    elif ((st != 1)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc must be rejected with exactly status 1, got $st (out: $out)"
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  CMP_RB_PFX='_CM""P'
+  cmp_must_reject "semicolon-joined rebinding is rejected" ":; ${CMP_RB_PFX}=other"
+  cmp_must_reject "printf-v rebinding is rejected" "printf -v ${CMP_RB_PFX} other"
+  cmp_must_reject "evalled rebinding is rejected" "eval ${CMP_RB_PFX}=other"
+  cmp_must_reject "compound-assignment rebinding is rejected" "${CMP_RB_PFX}+=x"
+  cmp_must_reject "read-target rebinding is rejected" "read ${CMP_RB_PFX} rest"
+  cmp_must_reject "mid-line export rebinding is rejected" "true; export ${CMP_RB_PFX}=other"
+  cmp_must_reject "subscript rebinding is rejected" "${CMP_RB_PFX}[0]=1"
+
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
   # definition, and countable invocations — nothing uncounted may
@@ -942,128 +1022,17 @@ EOF
   # 127 and the expectation goes red. Shapes already caught by the
   # previous scan are lock-in pins (flag pre- and post-fix).
   var_call_forms() {
-    local file="$1" masked2 sa sb sc
-    # Mask into a temp file (never a blind pipe): a missing input,
-    # a broken pipe, or a masker crash returns loudly instead of an
-    # empty stream that reads as clean. Joiner exit 1 (comment- or
-    # empty-only input selects no lines) is normal and keeps an
-    # empty mask file.
-    masked2="$(mktemp)" || return 2
-    ( set -o pipefail
-      grep -vE '^[[:space:]]*#' "$file" | awk '{ line = line $0; cmt = 0; q = ""; for (k = 1; k <= length($0); k++) { ch = substr($0, k, 1); if (q != "") { if (ch == "\\") k++; else if (ch == q) q = "" } else if (ch == "\047" || ch == "\"") q = ch; else if (ch == "#" && (k == 1 || substr($0, k-1, 1) ~ /[ \t;&|()]/)) { cmt = 1; break } } if (!cmt && match($0, /\\+$/)) { if (length(substr($0, RSTART)) % 2 == 1) { sub(/\\$/, "", line); next } } print line; line = "" }' | { python3 -c '
-import sys
-SEPS = set(";|&()")
-QSEPS = set(";|&()=")
-def mask_line(s):
-    out = []
-    stack = ["code"]
-    i = 0
-    n = len(s)
-    DQ = chr(34)
-    SQ = chr(39)
-    BQ = chr(96)
-    BS = chr(92)
-    while i < n:
-        c = s[i]
-        mode = stack[-1]
-        if mode == "sq":
-            if c == SQ:
-                out.append(c)
-                stack.pop()
-            elif c in QSEPS:
-                out.append(" ")
-            else:
-                out.append(c)
-            i += 1
-        elif mode == "bq":
-            if c == BS and i + 1 < n:
-                out.append(c)
-                out.append(s[i + 1])
-                i += 2
-            elif c == BQ:
-                out.append(c)
-                stack.pop()
-                i += 1
-            else:
-                out.append(c)
-                i += 1
-        elif mode == "dq":
-            if c == BS and i + 1 < n:
-                out.append(c)
-                out.append(s[i + 1])
-                i += 2
-            elif c == DQ:
-                out.append(c)
-                stack.pop()
-                i += 1
-            elif c == BQ:
-                out.append(c)
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out.append(c)
-                out.append("(")
-                stack.append("code")
-                i += 2
-            elif c in QSEPS:
-                out.append(" ")
-                i += 1
-            else:
-                out.append(c)
-                i += 1
-        else:
-            if c == BS and i + 1 < n:
-                out.append(c)
-                out.append(s[i + 1])
-                i += 2
-            elif c == SQ:
-                out.append(c)
-                stack.append("sq")
-                i += 1
-            elif c == DQ:
-                out.append(c)
-                stack.append("dq")
-                i += 1
-            elif c == BQ:
-                out.append(c)
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out.append(c)
-                out.append("(")
-                stack.append("code")
-                i += 2
-            elif c == ")" and len(stack) > 1:
-                out.append(c)
-                stack.pop()
-                i += 1
-            else:
-                out.append(c)
-                i += 1
-    return "".join(out)
-for line in sys.stdin:
-    sys.stdout.write(mask_line(line.rstrip("\n")) + "\n")
-' || exit 9; } >"$masked2"
-    )
-    sa=$?
-    if ((sa != 0 && sa != 1)); then rm -f "$masked2"; return "$sa"; fi
-    ( set -o pipefail
-      grep -E '[$]PC_CALL|[{]PC_CALL' "$masked2" | grep -E "(^|[;{}&|()]|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+|if[[:space:]]+|while[[:space:]]+|until[[:space:]]+|elif[[:space:]]+|![[:space:]]+|time([[:space:]]+-p)?[[:space:]]+|command[[:space:]]+|coproc[[:space:]]+|=[^;&|]*[[:space:]]+|(^|[;{}&|()])[0-9]*[<>]+[^;&| \t]*[[:space:]]+|eval[[:space:]]+)([[:space:]]*(\"\"|'')*(\"[$]PC_CALL\"|\"[$][{]PC_CALL[}]\"|\"[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]\"|[$]PC_CALL|[$][{]PC_CALL[}]|[$][{]PC_CALL[^A-Za-z0-9_}][^}]*[}]))([^A-Za-z0-9_]|$)"
-    ); sb=$?
-      SCAN_TARGET="$file" python3 <<'PYEOF'
+    local file="$1" sc
+    # Single python stage (no grep prefilter: a word-blind grep cannot
+    # tell quoted data from command position and would keep flagging
+    # `echo 'eval $PC_CALL'`). A python traceback exits nonzero and the
+    # child fails loudly (exit 2, propagated, never masked).
+    SCAN_TARGET="$file" python3 <<'PYEOF'
 import os, re
 path = os.environ["SCAN_TARGET"]
 VM = "$" + "PC_CALL"
-VB = "${" + "PC_CALL"
+VB = "${" + "PC_CALL" + "}"
 text = open(path).read().split("\n")
-VES = "\\$" + "PC_CALL"
-VEB = "\\${" + "PC_CALL"
-pos = r"(?:^|[;&|(){}:]|!(?=\s)|\$\(|(?<![A-Za-z0-9_])(?:then|do|else|if|elif|while|until|command|builtin|time|coproc)(?:\s+(?:-p|--))*(?![A-Za-z0-9_]))"
-p_evalvar = re.compile(pos + r"""\s*eval(?:\s+--)?\s*["']?\s*(?:[$]PC_CALL|[$][{]PC_CALL)""")
-p_evalword = re.compile(pos + r"""\s*(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:[0-9]*[<>]+\s*\S*\s*)*eval(?![A-Za-z0-9_])""")
-p_varpos = re.compile(r"(?:^|[;&|()])\s*(?:" + VES + "|" + VEB + r"\}?)")
-p_trap = re.compile(r"""\btrap(?:\s+--)?\s+""")
-p_trapcmd2 = re.compile(r"(?:^|[;&|()])\s*(?:(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|\S+)|command)(?![A-Za-z0-9_])\s+)*" + r"(?:" + VES + "|" + VEB + r"\}?|eval(?:\s+--)?\s*(?:" + VES + "|" + VEB + r"\}?))")
 def commented(line):
     q = ""
     i = 0
@@ -1124,153 +1093,525 @@ def ansidecode(s):
     return out
 def ifs_ansi(s):
     s = re.sub(r"\$\{IFS[^}]*\}", " ", s)
-    s = s.replace("$IFS", " ")
-    return ansidecode(s)
-def maskline(s):
-    qseps = set(";|&()=")
-    out = ""
-    stack = ["code"]
-    i = 0
-    n = len(s)
-    while i < n:
-        c = s[i]
-        mode = stack[-1]
-        if mode == "sq":
-            if c == chr(39):
-                out += c
-                stack.pop()
-            elif c in qseps:
-                out += " "
-            else:
-                out += c
-            i += 1
-        elif mode == "bq":
-            if c == "\\" and i + 1 < n:
-                out += c
-                out += s[i + 1]
-                i += 2
-            elif c == chr(96):
-                out += c
-                stack.pop()
-                i += 1
-            else:
-                out += c
-                i += 1
-        elif mode == "dq":
-            if c == "\\" and i + 1 < n:
-                out += c
-                out += s[i + 1]
-                i += 2
-            elif c == chr(34):
-                out += c
-                stack.pop()
-                i += 1
-            elif c == chr(96):
-                out += c
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out += c
-                out += "("
-                stack.append("code")
-                i += 2
-            elif c in qseps:
-                out += " "
-                i += 1
-            else:
-                out += c
-                i += 1
-        else:
-            if c == "\\" and i + 1 < n:
-                out += c
-                out += s[i + 1]
-                i += 2
-            elif c == chr(39):
-                out += c
-                stack.append("sq")
-                i += 1
-            elif c == chr(34):
-                out += c
-                stack.append("dq")
-                i += 1
-            elif c == chr(96):
-                out += c
-                stack.append("bq")
-                i += 1
-            elif c == "$" and i + 1 < n and s[i + 1] == "(":
-                out += c
-                out += "("
-                stack.append("code")
-                i += 2
-            elif c == ")" and len(stack) > 1:
-                out += c
-                stack.pop()
-                i += 1
-            else:
-                out += c
-                i += 1
-    return out
-def strip1(s):
-    out = ""
-    i = 0
-    while i < len(s):
-        c = s[i]
-        if c == "\\" and i + 1 < len(s) and s[i + 1] != " ":
-            out += s[i + 1]
-            i += 2
-        elif c == "\"" or c == chr(39):
-            i += 1
-        else:
-            out += c
-            i += 1
-    return out
-def norm(s):
-    return strip1(maskline(ifs_ansi(s)))
-def backquote_hit(line):
-    sq = False
+    return s.replace("$IFS", " ")
+def resolved(s):
+    return ifs_ansi(ansidecode(s))
+# Position x prefix matrix (documented in the function comment above).
+#
+# Positions (where a command word executes): a top-level command segment;
+# an eval payload (re-parsed by eval); a trap action (runs at the signal);
+# a trap action that is itself an eval (two-stage re-parse); and the
+# interior of an execution context (backquote, $(...), <(...), >(...)),
+# which is queued as its own segment. eval-in-eval recurses once more;
+# deeper nesting is a documented residual.
+#
+# Prefixes stripped before the command word, in any order and repeated:
+# VAR=value assignments (quoted values consumed whole), redirections
+# (>f, >>f, > f, 2>f, 2>>f, 2>&1, 2>&-, >&2, &>f, <f, <>f, fd-dup forms),
+# command/builtin/time -p/coproc and the command-following reserved words
+# if/then/else/elif/while/until/do. Attached empty quotes ("", $'', ...)
+# joining the next word are transparent; spaced ones are arguments.
+#
+# Liveness: the dequoted first word carries a live mask (was the character
+# expandable where it stood?). A $PC_CALL spelling counts only with a live
+# $ ('$PC_CALL' is data; "$PC_CALL" expands; \$PC_CALL is escaped; ''$PC_CALL
+# joins then expands). Shell keywords resolve quoted or not ("eval" runs),
+# but reserved words and assignment/redirect structure require unquoted
+# syntax ('FOO=1' is a literal command name, not an assignment).
+# Cell index (position x rule -> pinning fixture; neg = must flag
+# with the variable named, silent = must stay clean; hole-fix = the
+# previous scan exits 0 here, lock-in = flagged pre- and post-fix):
+# top-level, bare/quoted/braced/default spellings: bare, quoted,
+# braced, quoted-braced, default-expansion (neg);
+# top-level, keyword/command prefixes (then/if/!/time/eval/do/else/
+# while/until/elif/command/coproc/time -p): *-position (neg);
+# top-level, env/redirect prefixes: env-prefixed, redirect-prefixed (neg);
+# top-level, quote-split word: quote-split eval (neg);
+# eval payload (incl. prefixed/IFS/ANSI-C eval word, nested eval):
+# eval-*, redirect-prefixed eval-payload, IFS-subscript eval-payload,
+# env-prefixed eval(-payload), ANSI-C/IFS eval word (neg);
+# trap action (incl. prefixed/split/ANSI-C trap word, braced action):
+# trap-*, quote-split/ANSI-C trap word (neg);
+# substitution interior (backquote): backquoted variable call (neg);
+# command-position liveness: single/double-quoted and spaced
+# empty-quote spellings (neg when live, silent when quoted — the
+# silent pins below); quoted carrier-looking words and quoted
+# brace-eval data (silent, old scan flagged them);
+# comment/continuation joining: comment-continuation and
+# even-backslash standalone calls (neg);
+# count/stray scaffolding: probe-count, stray-shape, constant-
+# definition and crash-propagation pins below.
+SEPS = set(";|&(){}:")
+def bq_spans(line):
+    spans = []
+    q = ""
+    bq = -1
+    esc = False
     i = 0
     n = len(line)
     while i < n:
         c = line[i]
+        if bq >= 0:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == "`":
+                spans.append((bq, i))
+                bq = -1
+            i += 1
+        elif q == chr(39):
+            if c == chr(39):
+                q = ""
+            i += 1
+        elif q == "\"":
+            if c == "\\":
+                i += 2
+            elif c == "\"":
+                q = ""
+                i += 1
+            elif c == "`":
+                bq = i
+                i += 1
+            else:
+                i += 1
+        else:
+            if c == chr(39):
+                q = c
+                i += 1
+            elif c == "\"":
+                q = c
+                i += 1
+            elif c == "`":
+                bq = i
+                i += 1
+            else:
+                i += 1
+    return spans
+def deblank_bq(line):
+    spans = bq_spans(line)
+    segs = []
+    last = 0
+    for a, b in spans:
+        segs.append(line[last:a])
+        segs.append("`:`")
+        last = b + 1
+    segs.append(line[last:])
+    return "".join(segs), [line[a + 1:b] for a, b in spans]
+def split_pieces(s):
+    pieces = []
+    cur = []
+    q = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if q == chr(39):
+            cur.append(c)
+            if c == chr(39):
+                q = ""
+            i += 1
+        elif q == "\"":
+            if c == "\\" and i + 1 < n:
+                cur.append(c)
+                cur.append(s[i + 1])
+                i += 2
+            else:
+                cur.append(c)
+                if c == "\"":
+                    q = ""
+                i += 1
+        else:
+            if c == chr(39) or c == "\"":
+                q = c
+                cur.append(c)
+                i += 1
+            elif c == "$" and i + 1 < n and s[i + 1] == "{":
+                depth = 0
+                qq = ""
+                while i < n:
+                    d = s[i]
+                    cur.append(d)
+                    if qq:
+                        if d == "\\" and i + 1 < n:
+                            cur.append(s[i + 1])
+                            i += 2
+                        elif d == qq:
+                            qq = ""
+                            i += 1
+                        else:
+                            i += 1
+                    elif d == "\\" and i + 1 < n:
+                        cur.append(s[i + 1])
+                        i += 2
+                    elif d == chr(39) or d == "\"":
+                        qq = d
+                        i += 1
+                    elif d == "{":
+                        depth += 1
+                        i += 1
+                    elif d == "}":
+                        depth -= 1
+                        i += 1
+                        if depth == 0:
+                            break
+                    else:
+                        i += 1
+            elif c in SEPS:
+                if c == "&" and (s[i - 1] == ">" if i > 0 else False):
+                    cur.append(c)
+                    i += 1
+                elif c == "&" and i + 1 < n and (s[i + 1].isdigit() or s[i + 1] == "-"):
+                    cur.append(c)
+                    i += 1
+                elif c == ":" and not (i + 1 >= n or s[i + 1] in " \t"):
+                    cur.append(c)
+                    i += 1
+                else:
+                    pieces.append("".join(cur))
+                    cur = []
+                    i += 1
+            else:
+                cur.append(c)
+                i += 1
+    pieces.append("".join(cur))
+    return pieces
+def read_word_raw(s, i):
+    n = len(s)
+    q = ""
+    j = i
+    while j < n:
+        c = s[j]
+        if q:
+            if c == "\\" and j + 1 < n:
+                j += 2
+            elif c == q:
+                q = ""
+                j += 1
+            else:
+                j += 1
+        elif c == "\\" and j + 1 < n:
+            j += 2
+        elif c == chr(39) or c == "\"":
+            q = c
+            j += 1
+        elif c in " \t;&|(){}<>#":
+            break
+        elif c == "$" and j + 1 < n and s[j + 1] == "{":
+            depth = 0
+            k = j
+            qq = ""
+            while k < n:
+                d = s[k]
+                if qq:
+                    if d == "\\" and k + 1 < n:
+                        k += 2
+                    elif d == qq:
+                        qq = ""
+                        k += 1
+                    else:
+                        k += 1
+                elif d == "\\" and k + 1 < n:
+                    k += 2
+                elif d == chr(39) or d == "\"":
+                    qq = d
+                    k += 1
+                elif d == "{":
+                    depth += 1
+                    k += 1
+                elif d == "}":
+                    depth -= 1
+                    k += 1
+                    if depth == 0:
+                        break
+                else:
+                    k += 1
+            j = k if depth == 0 else n
+        else:
+            j += 1
+    return s[i:j], j
+def analyze_word(w):
+    out = []
+    live = []
+    i = 0
+    n = len(w)
+    sq = False
+    dq = False
+    while i < n:
+        c = w[i]
         if sq:
             if c == chr(39):
                 sq = False
+            else:
+                out.append(c)
+                live.append(False)
             i += 1
-        elif c == chr(39):
+        elif c == "\\" and i + 1 < n and not dq:
+            if not out:
+                pass
+            out.append(w[i + 1])
+            live.append(False)
+            i += 2
+        elif c == "\\" and i + 1 < n:
+            out.append(w[i + 1])
+            live.append(True)
+            i += 2
+        elif c == chr(39) and not dq:
             sq = True
             i += 1
-        elif c == chr(96):
-            j = i + 1
-            while j < n:
-                if line[j] == "\\":
-                    j += 2
-                elif line[j] == chr(96):
-                    break
-                else:
-                    j += 1
-            span = line[i:j]
-            if VM in span or VB in span:
-                return True
-            i = j + 1 if j < n else n
-        else:
+        elif c == "\"" and not sq:
+            dq = not dq
             i += 1
+        elif c == chr(39):
+            out.append(c)
+            live.append(True)
+            i += 1
+        elif c == "\"":
+            out.append(c)
+            live.append(True)
+            i += 1
+        else:
+            out.append(c)
+            live.append(True)
+            i += 1
+    return "".join(out), live
+def is_var_text(t):
+    if t == VM or t == VB:
+        return True
+    if t.startswith("${" + "PC_CALL") and len(t) > len(VB) - 1:
+        rest = t[len("${PC_CALL"):]
+        if rest and not (rest[0].isalnum() or rest[0] == "_"):
+            return rest.endswith("}")
     return False
-def eval_payload_hit(t):
-    for m in p_evalword.finditer(t):
-        payload = re.sub(r"^\s*--(?=\s|$)", "", t[m.end():])
-        if p_varpos.search(norm(payload)):
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+REDIR = re.compile(r"^(?:[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*[>&]|&>)")
+STRIP_ALWAYS = ("command", "builtin", "coproc")
+def strip_prefixes(seg, extra_segs):
+    while True:
+        s = seg.lstrip(" \t")
+        if not s:
+            return ""
+        m = re.match(r"^&[0-9-]+", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        if s[0] == chr(39) or (s[0] == "\\" and len(s) > 1):
+            return s
+        if s[0] == "\"":
+            w, j = read_word_raw(s, 0)
+            d, lv = analyze_word(w)
+            if d in STRIP_ALWAYS or d == "time":
+                seg = s[j:]
+                continue
+            return s
+        m = re.match(r"^time\s+-p(?=\s|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^time(?=\s|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^!(?=\s*\S)|^!(?=\s*$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        m = re.match(r"^(?:if|then|else|elif|while|until|do)(?=\s|;|$)", s)
+        if m:
+            seg = s[m.end():]
+            continue
+        for kw in STRIP_ALWAYS:
+            if s == kw or s.startswith(kw + " ") or s.startswith(kw + "\t"):
+                seg = s[len(kw):]
+                break
+        else:
+            am = ASSIGN.match(s)
+            if am:
+                j = am.end()
+                nseg = len(s)
+                if j < nseg and (s[j] == "\"" or s[j] == chr(39)):
+                    _, j = read_word_raw(s, j)
+                else:
+                    while j < nseg and s[j] not in " \t;&|(){}<>":
+                        if s[j] == "$" and j + 1 < nseg and s[j + 1] == "{":
+                            _, j = read_word_raw(s, j)
+                        else:
+                            j += 1
+                seg = s[j:]
+                continue
+            rm = REDIR.match(s)
+            if rm:
+                j = rm.end()
+                nseg = len(s)
+                while j < nseg and s[j] in " \t":
+                    j += 1
+                if j < nseg and s[j] == "(":
+                    depth = 0
+                    k = j
+                    qq = ""
+                    while k < nseg:
+                        d = s[k]
+                        if qq:
+                            if d == "\\" and k + 1 < nseg:
+                                k += 2
+                            elif d == qq:
+                                qq = ""
+                                k += 1
+                            else:
+                                k += 1
+                        elif d == "\\" and k + 1 < nseg:
+                            k += 2
+                        elif d == chr(39) or d == "\"":
+                            qq = d
+                            k += 1
+                        elif d == "(":
+                            depth += 1
+                            k += 1
+                        elif d == ")":
+                            depth -= 1
+                            k += 1
+                            if depth == 0:
+                                break
+                        else:
+                            k += 1
+                    extra_segs.append(s[j + 1:k - 1] if depth == 0 else s[j + 1:])
+                    seg = s[k:] if depth == 0 else ""
+                    continue
+                if j < nseg and s[j] == "&" and j + 1 < nseg and (s[j + 1].isdigit() or s[j + 1] == "-"):
+                    j += 1
+                    if j < nseg and s[j] == "-":
+                        j += 1
+                    else:
+                        while j < nseg and s[j].isdigit():
+                            j += 1
+                elif j < nseg and s[j] not in " \t;&|(){}":
+                    _, j = read_word_raw(s, j)
+                seg = s[j:]
+                continue
+            return s
+        continue
+def outer_dequote(s):
+    t = s.strip(" \t")
+    if len(t) >= 2 and t[0] == t[-1] and (t[0] == chr(39) or t[0] == "\""):
+        q = t[0]
+        depth = 0
+        i = 0
+        n = len(t)
+        ok = True
+        while i < n:
+            c = t[i]
+            if c == "\\" and i + 1 < n and q == "\"":
+                i += 2
+            elif c == q:
+                depth += 1
+                if depth == 2 and i != n - 1:
+                    ok = False
+                    break
+                i += 1
+            else:
+                i += 1
+        if ok and depth == 2:
+            return t[1:-1]
+    return None
+def first_var_or_eval(core, extra_segs):
+    s = core.lstrip(" \t")
+    if not s:
+        return None
+    w, j = read_word_raw(s, 0)
+    d, lv = analyze_word(w)
+    if d and is_var_text(d) and lv and lv[0]:
+        return ("var", "")
+    if d == "eval":
+        return ("eval", s[j:])
+    return None
+def scan_segments(s, extra_segs, depth, reparse):
+    flat, interiors = deblank_bq(s)
+    for piece in split_pieces(flat) + interiors:
+        if seg_hits_var(piece, extra_segs, depth, reparse):
             return True
     return False
-def trap_action(line):
-    m = p_trap.search(line)
-    if not m:
-        return ""
-    rest = line[m.end():]
-    if re.match(r"""\s*(-|""|'')(\s|$)""", rest):
-        return ""
-    if re.match(r"""\s*-[lLp](\s|$)""", rest):
-        return ""
-    return rest
+def payload_hits_var(r, extra_segs, depth):
+    rr = r.lstrip(" \t")
+    if rr.startswith("--") and (len(rr) == 2 or rr[2] in " \t"):
+        rr = rr[2:]
+    cur = rr
+    for _ in range(4):
+        if scan_segments(cur, extra_segs, depth, True):
+            return True
+        dq = outer_dequote(cur.strip(" \t"))
+        if dq is None:
+            return False
+        cur = dq
+    return False
+def seg_hits_var(seg, extra_segs, depth, reparse=False):
+    core = strip_prefixes(seg, extra_segs)
+    if not core:
+        return False
+    got = first_var_or_eval(core, extra_segs)
+    if got is not None and got[0] == "var":
+        return True
+    if got is not None and depth < 3:
+        if payload_hits_var(got[1], extra_segs, depth):
+            return True
+    if not reparse:
+        return False
+    dq = outer_dequote(core.strip(" \t"))
+    if dq is None:
+        return False
+    for piece in split_pieces(dq):
+        if seg_hits_var(piece, extra_segs, depth, True):
+            return True
+    return False
+def seg_is_trap(seg, extra):
+    core = strip_prefixes(seg, extra)
+    if not core:
+        return None
+    s2 = core.lstrip(" \t")
+    w, j = read_word_raw(s2, 0)
+    rest = s2[j:]
+    d, _ = analyze_word(w)
+    if d != "trap":
+        return None
+    return "trap " + rest
+def trap_action_word(tseg):
+    r = tseg[4:].lstrip(" \t")
+    if r.startswith("--") and (len(r) == 2 or r[2] in " \t"):
+        r = r[2:].lstrip(" \t")
+    if not r or r[0] == "-" or r.startswith("''") or r.startswith('""'):
+        return None
+    w, _ = read_word_raw(r, 0)
+    if not w:
+        return None
+    return w
+def scan_text(top, depth, reparse):
+    rl = resolved(top)
+    flat, interiors = deblank_bq(rl)
+    queue = split_pieces(flat) + interiors
+    extra = []
+    seen = 0
+    while seen < len(queue):
+        seg = queue[seen]
+        seen += 1
+        if seg_hits_var(seg, extra, depth, reparse):
+            return True
+        for e in extra:
+            queue.extend(split_pieces(e))
+        extra = []
+        tseg = seg_is_trap(seg, extra)
+        for e in extra:
+            queue.extend(split_pieces(e))
+        extra = []
+        if tseg is None:
+            continue
+        act = trap_action_word(tseg)
+        if not act:
+            continue
+        dq = outer_dequote(act)
+        if dq is not None:
+            act = dq
+        if scan_text(act, depth, True):
+            return True
+    return False
 buf = ""
 start = 0
 for num, line in enumerate(text, 1):
@@ -1285,32 +1626,15 @@ for num, line in enumerate(text, 1):
         buf = buf[:-1]
         continue
     if not re.match(r"""^[ \t]*#""", buf):
-        nl = norm(buf)
-        praw = strip1(ifs_ansi(buf))
-        if p_evalvar.search(nl) or eval_payload_hit(praw):
+        try:
+            hit = scan_text(buf, 0, False)
+        except Exception:
+            raise
+        if hit:
             print("%d:%s" % (start, buf))
-        elif backquote_hit(buf):
-            print("%d:%s" % (start, buf))
-        else:
-            m = p_trap.search(praw)
-            hit = False
-            if m:
-                rest = praw[m.end():]
-                if not re.match(r"""\s*(-|""|'')(\s|$)""", rest) and not re.match(r"""\s*-[lLp](\s|$)""", rest):
-                    if p_trapcmd2.search(norm(rest)) or eval_payload_hit(rest):
-                        hit = True
-            if not hit:
-                act = trap_action(buf)
-                if act and backquote_hit(act):
-                    hit = True
-            if hit:
-                print("%d:%s" % (start, buf))
     buf = ""
-
 PYEOF
     sc=$?
-    rm -f "$masked2"
-    (( sb <= 1 )) || return 2
     return "$sc"
   }
   export -f var_call_forms
@@ -1535,6 +1859,16 @@ EOF
   # Empty quotes plus a space separate the command from its argument.
   var_clean_case "spaced empty-quote argument stays clean" \
     "$(printf '\"\" %cPC_CALL \"a\"' '$')"
+  # Quoted carrier-looking words are data, never command position: the
+  # word-blind prefilter flagged `echo 'eval $PC_CALL'` (the comment on
+  # the scan names this exact shape), and so did the old scan on the
+  # double-quoted and brace-prefixed variants. Each exits 1 pre-fix.
+  var_clean_case "single-quoted eval data stays clean" \
+    "$(printf "echo 'eval %cPC_CALL'" '$')"
+  var_clean_case "double-quoted eval data stays clean" \
+    "$(printf 'echo "eval %cPC_CALL"' '$')"
+  var_clean_case "quoted brace-eval data stays clean" \
+    "$(printf "echo '} eval %cPC_CALL'" '$')"
   : >"$PC_COUNT_FIX"
   if timeout 10 bash -c "set -o pipefail; probe_count \"\$1\" >/dev/null 2>&1" _ "$PC_COUNT_FIX"; then
     FAIL=$((FAIL + 1))
