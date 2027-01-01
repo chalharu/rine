@@ -898,12 +898,14 @@ EOF
   # and mechanism-wide: a repeated line, an unquoted value, a mid-line
   # or prefixed rebinding (semicolon-joined, evalled, or under
   # export/declare and friends anywhere on the line), a compound,
-  # subscript, or expansion-subscript store, a printf -v store (detached
-  # and attached), an option-aware read store, loop-variable stores
-  # (`for`/`select`), mapfile/readarray stores, arithmetic pre/post
-  # `++`/`--` (including C-style-for headers), `let` pre/post `++`/`--`
-  # (bare and quoted), `getopts`, coproc names, exec fd-allocation, and
-  # single-line namerefs each blind the scans built from the constant,
+  # subscript, or expansion-subscript store, an index-expression
+  # pre/post `++`/`--` inside any `name[...]`, a printf -v store
+  # (detached and attached), an option-aware read store, loop-variable
+  # stores (`for`/`select`), mapfile/readarray stores, arithmetic
+  # pre/post `++`/`--` (including C-style-for headers), `let` pre/post
+  # `++`/`--` (bare and quoted), `getopts`, coproc names, exec
+  # fd-allocation, single-line namerefs with a value, and bare
+  # `declare -n` namerefs each blind the scans built from the constant,
   # so each must fail loudly here; a second function definition blinds
   # the definition gate the same way. Spelling in this block is split
   # on purpose: the pin scans this very file, so its own source never
@@ -919,12 +921,16 @@ EOF
     local file="$1" pfx='_CM' n any synth
     n="$(grep -cE "^[[:space:]]*${pfx}P='${CMP_PRE}${CMP_POST}'$" "$file")"
     ((n == 1)) || return 1
-    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=|>>=|<<=|[-*/%&|^]=)|printf[[:space:]]+.*-v[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#]*[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[^A-Za-z0-9_])read([[:space:]]+-[A-Za-z]+)*[[:space:]]+-[A-Za-z]*a${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])\{${pfx}P\}(>>?|<<-?|<>|[>&])|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P[[:space:]]*=|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$)" "$file")"
+    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=|>>=|<<=|[-*/%&|^]=)|printf[[:space:]]+.*-v[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#]*[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[^A-Za-z0-9_])read([[:space:]]+-[A-Za-z]+)*[[:space:]]+-[A-Za-z]*a${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])\{${pfx}P\}(>>?|<<-?|<>|[>&])|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P[[:space:]]*=|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*(\+\+|--)[[:space:]]*${pfx}P[^]A-Za-z0-9_]*\]|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*${pfx}P(\+\+|--)[^]]*\]|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$)" "$file")"
     ((any == 1)) || return 1
         synth="$(grep -cE "(declare|typeset|local)[^#]*-[A-Za-z]*n[A-Za-z]*[^;#]*;[^#]*=[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)" "$file")"
     ((synth == 0)) || return 1
-    grep -qE "^([[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file"
-    d="$(grep -cE "^([[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file")"
+    # Definitions parse at every command position (verified: after
+    # separators and after then/else/do/if/while/until/!/time), so the
+    # gate matches the name after separators or up to two such
+    # keywords — not just at line start.
+    grep -qE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+){0,2}[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+){0,2}[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file"
+    d="$(grep -cE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+){0,2}[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+){0,2}[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file")"
     ((d == 1)) || return 1
   }
   export -f cmp_def_matches
@@ -1016,6 +1022,19 @@ EOF
   cmp_must_reject "probe unset is rejected" "unset ${CMP_PRE}${CMP_POST}"
   cmp_must_reject "function-keyword redefinition is rejected" "function ${CMP_PRE}${CMP_POST} { :; }"
   cmp_must_reject "two-step nameref synthesis is rejected" "declare -n R; R=${CMP_RB_PFX}"
+  # Round-12 rebinding mechanisms (hole-fixes: the pre-fix scan exits 0
+  # on each def-carrying fixture below and goes red; post-fix each
+  # exits 1).
+  cmp_must_reject "subscript postfix-increment rebinding is rejected" "a[${CMP_RB_PFX}++]=1"
+  cmp_must_reject "subscript prefix-increment rebinding is rejected" "a[++${CMP_RB_PFX}]=1"
+  cmp_must_reject "bare nameref rebinding is rejected" "declare -n ${CMP_RB_PFX}"
+  # Round-12 keyword-position redefinitions (hole-fixes: function
+  # definitions parse and define at every command position — after
+  # separators and after then/else/do/if/while/until/!/time — so the
+  # definition gate covers them, not just line-anchored shapes).
+  cmp_must_reject "then-position redefinition is rejected" "if true; then ${CMP_PRE}${CMP_POST}() { :; }; fi"
+  cmp_must_reject "do-position redefinition is rejected" "while false; do ${CMP_PRE}${CMP_POST}() { :; }; done"
+  cmp_must_reject "bang-position redefinition is rejected" "! ${CMP_PRE}${CMP_POST}() { :; }"
   # Accepted clean shapes (each must exit 0): an option-text prompt is
   # not a target, a bare arithmetic read assigns nothing, and a value
   # copy or two-step nameref never rebinds the name. The child runs the
@@ -1413,7 +1432,7 @@ def split_pieces(s):
                     else:
                         i += 1
             elif c in SEPS:
-                fm = re.match(r"^\{[A-Za-z_][A-Za-z0-9_]*\}(>>?|<<-?|<>|[>&])", s[i:]) if c == "{" else None
+                fm = re.match(r"^\{[A-Za-z_][A-Za-z0-9_]*\}(<<<|<<-?|<>|<(?!<)|>>?|[>&])", s[i:]) if c == "{" else None
                 if fm:
                     # An fd-allocation redirect (`{K}>f`) is one lexical
                     # unit: splitting its braces destroys the evidence a
@@ -1547,7 +1566,7 @@ def is_var_text(t):
             return rest.endswith("}")
     return False
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-REDIR = re.compile(r"^(?:[0-9]*<<<|[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*[>&]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}(?:>>?|<<-?|<>|[>&]))")
+REDIR = re.compile(r"^(?:[0-9]*<<<|[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*<(?![<])|[0-9]*[>&]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}(?:<<<|<<-?|<>|<(?!<)|>>?|[>&]))")
 STRIP_ALWAYS = ("builtin", "coproc")
 def strip_prefixes(seg, extra_segs):
     while True:
@@ -1666,7 +1685,7 @@ def strip_prefixes(seg, extra_segs):
             if rs:
                 w, _ = read_word_raw(rs, 0)
                 d, _ = analyze_word(w)
-                if d.rsplit("/", 1)[-1] in SHELLS or d in ("env", "timeout", "nice", "sudo"):
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
             return s
@@ -1700,12 +1719,16 @@ def strip_prefixes(seg, extra_segs):
                 if om:
                     rest = rest[om.end():]
                     continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
                 break
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
                 d, _ = analyze_word(w)
-                if d.rsplit("/", 1)[-1] in SHELLS or d in ("env", "timeout", "nice", "sudo"):
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
             return s
@@ -1740,11 +1763,29 @@ def strip_prefixes(seg, extra_segs):
                     rest = rest[dm.end():]
                     break
                 break
+            # sudo VAR=... assignments (sudo sets them, then runs the
+            # command): consume like env, so `sudo FOO=1 bash -c ...`
+            # strips to the shell instead of sailing through clean.
+            # Anything else ends the prefix run.
+            while True:
+                rs2 = rest.lstrip(" \t")
+                if not rs2 or rs2[0] in ";|&(){}":
+                    break
+                am = ASSIGN.match(rs2)
+                if not am:
+                    break
+                j = am.end()
+                if j < len(rs2) and rs2[j] in "\"'":
+                    _, j = read_word_raw(rs2, j)
+                else:
+                    while j < len(rs2) and rs2[j] not in " \t;&|(){}":
+                        j += 1
+                rest = rs2[j:]
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
                 d, _ = analyze_word(w)
-                if d.rsplit("/", 1)[-1] in SHELLS or d in ("env", "timeout", "nice"):
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
             return s
@@ -1772,10 +1813,377 @@ def strip_prefixes(seg, extra_segs):
             if rs:
                 w, _ = read_word_raw(rs, 0)
                 d, _ = analyze_word(w)
-                if d.rsplit("/", 1)[-1] in SHELLS or d in ("env", "timeout", "nice", "sudo"):
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
             return ""
+        m = re.match(r"^stdbuf(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # stdbuf buffers stdio and runs the command (verified: a
+            # shell operand executes, an external runs, a builtin
+            # fails): only a shell (or wrapper/env chain) continues;
+            # anything else ends the prefix run and is judged as-is.
+            while True:
+                om = re.match(r"^[ \t]+(-[oei])([0-9]+[KM]?|[LM])?(?=[ \t]|$)", rest)
+                if om:
+                    if om.group(2) is not None:
+                        rest = rest[om.end():]
+                        continue
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+[KM]?|[LM])(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+--(output|error|input)=([0-9]+[KM]?|[LM])(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+--(output|error|input)(?=[ \t]|$)", rest)
+                if om:
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+[KM]?|[LM])(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
+        m = re.match(r"^setsid(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # setsid forks the command into a new session (verified: a
+            # shell operand executes): only a shell (or wrapper/env
+            # chain) continues; anything else is judged as-is.
+            while True:
+                om = re.match(r"^[ \t]+(--wait|--force|--ctty)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
+        m = re.match(r"^nohup(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # nohup immunizes the command against hangup and runs it:
+            # only a shell (or wrapper/env chain) continues; anything
+            # else is judged as-is.
+            dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+            if dm:
+                rest = rest[dm.end():]
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
+        m = re.match(r"^ionice(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # ionice sets the IO class and runs the command (verified:
+            # a shell operand executes): only a shell (or wrapper/env
+            # chain) continues; anything else is judged as-is. A value
+            # that fails to parse fails ionice itself, so misconsuming
+            # one still ends clean.
+            while True:
+                om = re.match(r"^[ \t]+(-c)([0-3])?(?=[ \t]|$)", rest)
+                if om:
+                    if om.group(2) is not None:
+                        rest = rest[om.end():]
+                        continue
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-3])(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+(-n)([0-7])?(?=[ \t]|$)", rest)
+                if om:
+                    if om.group(2) is not None:
+                        rest = rest[om.end():]
+                        continue
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-7])(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+(-p)(?=[ \t]|$)", rest)
+                if om:
+                    # -p names a pid to operate on: no command slot
+                    # follows, so consume the pid and stop (clean).
+                    rv = rest[om.end():].lstrip(" \t")
+                    if rv and rv[0] not in ";|&(){}":
+                        _, kj = read_word_raw(rv, 0)
+                        rest = rv[kj:]
+                    return s
+                om = re.match(r"^[ \t]+(-t|--ignore)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+--(class|classdata)=([0-9]+)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+--(class|classdata)(?=[ \t]|$)", rest)
+                if om:
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+)(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+--pid=([0-9]+)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    return s
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
+        m = re.match(r"^taskset(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # taskset pins affinity and runs the command (verified: a
+            # shell operand executes): only a shell (or wrapper/env
+            # chain) continues; anything else is judged as-is. -p with
+            # a non-numeric word fails taskset itself (a pid lookup),
+            # so consuming it still ends clean.
+            while True:
+                om = re.match(r"^[ \t]+(-a)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+(-c)([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)?(?=[ \t]|$)", rest)
+                if om:
+                    if om.group(2) is not None:
+                        rest = rest[om.end():]
+                        continue
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+(-p)(?=[ \t]|$)", rest)
+                if om:
+                    # -p operates on a pid: no command slot follows, so
+                    # consume the pid and stop (clean).
+                    rv = rest[om.end():].lstrip(" \t")
+                    if rv and rv[0] not in ";|&(){}":
+                        _, kj = read_word_raw(rv, 0)
+                        rest = rv[kj:]
+                    return s
+                om = re.match(r"^[ \t]+--cpu-list=([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+--pid=([0-9]+)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    return s
+                om = re.match(r"^[ \t]+--(cpu-list)(?=[ \t]|$)", rest)
+                if om:
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+--(pid)(?=[ \t]|$)", rest)
+                if om:
+                    return s
+                om = re.match(r"^[ \t]+(--all-tasks)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
+        m = re.match(r"^flock(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # flock locks FILE then runs CMD (verified: a post-file -c
+            # string runs through the shell). Leading options are
+            # skipped (-c/--command captures its code string, which the
+            # caller judges as re-entered code); then one FILE word is
+            # skipped unless the remainder already starts with a shell
+            # (or wrapper/env chain); post-file options and a second
+            # -c are handled the same way. Anything else ends the
+            # prefix run and is judged as-is.
+            def _flock_opts(rv):
+                while True:
+                    om = re.match(r"^[ \t]+(-[sxuno]|--shared|--exclusive|--unlock|--nonblock|--close|--verbose|--fcntl|--no-fork)(?=[ \t]|$)", rv)
+                    if om:
+                        rv = rv[om.end():]
+                        continue
+                    om = re.match(r"^[ \t]+(-[wE])([0-9]+)(?=[ \t]|$)", rv)
+                    if om:
+                        rv = rv[om.end():]
+                        continue
+                    om = re.match(r"^[ \t]+(--timeout=|--conflict-exit-code=)([0-9]+)(?=[ \t]|$)", rv)
+                    if om:
+                        rv = rv[om.end():]
+                        continue
+                    om = re.match(r"^[ \t]+(-[wE]|--timeout|--conflict-exit-code)(?=[ \t]|$)", rv)
+                    if om:
+                        rv2 = rv[om.end():].lstrip(" \t")
+                        vm = re.match(r"^([0-9]+)(?=[ \t]|$)", rv2)
+                        if not vm:
+                            return None
+                        rv = rv2[vm.end():]
+                        continue
+                    om = re.match(r"^[ \t]+(--command)=([^ \t;&|(){}]+)(?=[ \t]|$)", rv)
+                    if om:
+                        extra_segs.append((om.group(2), True))
+                        rv = rv[om.end():]
+                        continue
+                    om = re.match(r"^[ \t]+(-c|--command)(?=[ \t]|$)", rv)
+                    if om:
+                        rv2 = rv[om.end():].lstrip(" \t")
+                        if not rv2 or rv2[0] in ";|&(){}":
+                            return None
+                        cw, kj = read_word_raw(rv2, 0)
+                        extra_segs.append((cw, True))
+                        rv = rv2[kj:]
+                        continue
+                    dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rv)
+                    if dm:
+                        rv = rv[dm.end():]
+                        break
+                    break
+                return rv
+            rest = _flock_opts(rest)
+            if rest is None:
+                return s
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            if rs and rs[0] not in ";|&(){}":
+                _, kj = read_word_raw(rs, 0)
+                rest = _flock_opts(rs[kj:])
+                if rest is None:
+                    return s
+                rs = rest.lstrip(" \t")
+                if rs:
+                    w, _ = read_word_raw(rs, 0)
+                    d, _ = analyze_word(w)
+                    if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                        seg = rs
+                        continue
+            return s
+        m = re.match(r"^xargs(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # xargs builds a command line and runs it (verified: a
+            # shell operand executes per input line): only a shell (or
+            # wrapper/env chain) continues; anything else ends the
+            # prefix run and is judged as-is.
+            while True:
+                om = re.match(r"^[ \t]+(-[0ortx]|--null|--open-tty|--verbose|--exit|--no-run-if-empty)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+(-[dnPLIsa])(?=[ \t]|$)", rest)
+                if om:
+                    if om.group(1) in ("-d", "-I", "-a"):
+                        rv = rest[om.end():].lstrip(" \t")
+                        if not rv or rv[0] in ";|&(){}":
+                            break
+                        _, kj = read_word_raw(rv, 0)
+                        rest = rv[kj:]
+                        continue
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+)(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                om = re.match(r"^[ \t]+(--delimiter|--replace|--arg-file)=[^ \t;&|(){}]+(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+(--max-args|--max-procs|--max-lines|--max-chars)=([0-9]+)(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                om = re.match(r"^[ \t]+(--delimiter|--replace|--arg-file)(?=[ \t]|$)", rest)
+                if om:
+                    rv = rest[om.end():].lstrip(" \t")
+                    if not rv or rv[0] in ";|&(){}":
+                        break
+                    _, kj = read_word_raw(rv, 0)
+                    rest = rv[kj:]
+                    continue
+                om = re.match(r"^[ \t]+(--max-args|--max-procs|--max-lines|--max-chars)(?=[ \t]|$)", rest)
+                if om:
+                    rv = rest[om.end():].lstrip(" \t")
+                    vm = re.match(r"^([0-9]+)(?=[ \t]|$)", rv)
+                    if not vm:
+                        break
+                    rest = rv[vm.end():]
+                    continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            rs = rest.lstrip(" \t")
+            if rs:
+                w, _ = read_word_raw(rs, 0)
+                d, _ = analyze_word(w)
+                if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
+                    seg = rs
+                    continue
+            return s
         m = re.match(r"^env(?=\s|$)", s)
         if m:
             rest = s[m.end():]
@@ -2083,6 +2491,8 @@ def alias_values(core):
             vals.append(val)
     return vals
 SHELLS = ("bash", "sh", "dash", "ksh", "zsh")
+WRAPPERS = ("env", "timeout", "nice", "sudo", "stdbuf", "setsid",
+            "nohup", "ionice", "taskset", "flock", "xargs", "find")
 def shellcode_arg(core):
     # Extract the `-c` code string of an explicit subshell re-entry
     # (`bash -c '...'`, `sh -lc '...'`, attached `-c'...'`, shell paths
@@ -2106,20 +2516,31 @@ def shellcode_arg(core):
         return None
     while True:
         w2, k = read_word_raw(rest, 0)
-        if not w2 or w2 == "--" or not w2.startswith("-"):
+        if not w2 or w2 == "--" or w2 == "++":
             break
+        if not w2.startswith("-") and not w2.startswith("+"):
+            break
+        if w2 == "+":
+            # A lone `+` is transparent (verified: `bash + -c ...`
+            # executes its operand).
+            rest = rest[k:].lstrip(" \t")
+            continue
         if w2 == "-s":
             return False
         if w2 == "-D":
             return None
-        if w2 == "-o" or w2 == "--rcfile" or w2 == "--init-file":
+        if w2 in ("-o", "--rcfile", "--init-file", "-O", "+O", "+o"):
+            # Shell option forms taking one word (`-o opt`, `-O name`,
+            # `+o name`, `+O name` — all verified): skip the argument.
+            # A missing argument ends the option run (the shell then
+            # lists options and runs nothing: clean).
             rest2 = rest[k:].lstrip(" \t")
             if not rest2 or rest2[0] in ";|&(){}":
                 break
             _, kj = read_word_raw(rest2, 0)
             rest = rest2[kj:].lstrip(" \t")
             continue
-        m = re.match(r"^(-[A-Za-z]+)(.*)$", w2, re.DOTALL)
+        m = re.match(r"^([+-][A-Za-z]+)(.*)$", w2, re.DOTALL)
         if not m:
             rest = rest[k:].lstrip(" \t")
             continue
@@ -2183,7 +2604,11 @@ def scan_text(top, depth, reparse, nested=False):
     while seen < len(queue):
         seg, sn = queue[seen]
         seen += 1
-        if seg_hits(seg, extra, depth, reparse, sn):
+        # A re-entered segment is judged as code even when the
+        # outer call does not re-parse: its outer quotes were
+        # consumed by the outer shell, so dequoting models
+        # runtime. Top-level segments keep the caller reparse.
+        if seg_hits(seg, extra, depth, reparse or sn, sn):
             return True
         for t, n in extra:
             queue.extend((p, n) for p in split_pieces(t))
@@ -2492,6 +2917,75 @@ EOF
     "$(printf 'run: alias p=\x27eval %cPC_CALL \"a\"\x27' '$')"
   var_probe_case "trap redirect-prefixed call is rejected" \
     "$(printf 'run: trap \x27>f %cPC_CALL \"a\"\x27 EXIT' '$')"
+  # Round-12 wrapper cells (hole-fixes: the pre-fix scan has no branch
+  # for these wrappers and exits 0; post-fix each strips to the shell
+  # and exits 1). Each shape below was executed locally to prove the
+  # operand really runs before pinning the scan verdict.
+  var_probe_case "stdbuf-wrapped shell call is rejected" \
+    "$(printf 'run: stdbuf -o0 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "stdbuf long-option shell call is rejected" \
+    "$(printf 'run: stdbuf --output=0 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "setsid-wrapped shell call is rejected" \
+    "$(printf 'run: setsid --wait bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "nohup-wrapped shell call is rejected" \
+    "$(printf 'run: nohup -- bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "ionice-wrapped shell call is rejected" \
+    "$(printf 'run: ionice -c2 -n7 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "taskset-wrapped shell call is rejected" \
+    "$(printf 'run: taskset -c 0 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "flock file-wrapped shell call is rejected" \
+    "$(printf 'run: flock /tmp/x bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "flock -c code call is rejected" \
+    "$(printf 'run: flock /tmp/x -c \x27eval %cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "xargs shell call is rejected" \
+    "$(printf 'run: printf \x27a\\\\n\x27 | xargs -r bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "sudo assignment-wrapped shell call is rejected" \
+    "$(printf 'run: sudo FOO=1 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "nice dashdash shell call is rejected" \
+    "$(printf 'run: nice -- bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  # Round-12 shell-option cells: -O/+O/+o take one word (verified
+  # against bash), lone + is transparent, +clusters run like -ones.
+  var_probe_case "shell -O option call is rejected" \
+    "$(printf 'run: bash -O extglob -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "shell +O option call is rejected" \
+    "$(printf 'run: bash +O extglob -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "shell +o option call is rejected" \
+    "$(printf 'run: bash +o posix -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "shell plus-cluster call is rejected" \
+    "$(printf 'run: bash +lc \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "shell lone-plus call is rejected" \
+    "$(printf 'run: bash + -c \x27%cPC_CALL \"a\"\x27' '$')"
+  # Round-12 position cells (all lock-ins except flock -c code:
+  # the pre-fix scan already reaches direct variable calls through
+  # the shared strip core, so these pin the positions against
+  # regressions; flock -c code is the hole-fix).
+  var_probe_case "fd-dup-prefixed call is rejected" \
+    "$(printf 'run: 2>&1 %cPC_CALL \"a\"' '$')"
+  var_probe_case "spaced-redirect-prefixed call is rejected" \
+    "$(printf 'run: > f %cPC_CALL \"a\"' '$')"
+  var_probe_case "herestring-prefixed call is rejected" \
+    "$(printf 'run: <<<x %cPC_CALL \"a\"' '$')"
+  var_probe_case "eval env-prefixed payload call is rejected" \
+    "$(printf 'run: eval \x27FOO=1 %cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "eval redirect-prefixed payload call is rejected" \
+    "$(printf 'run: eval \x27>f %cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "trap fd-dup-prefixed call is rejected" \
+    "$(printf 'run: trap \x272>&1 %cPC_CALL \"a\"\x27 EXIT' '$')"
+  # Round-12 query-mode residuals (exit 0 pre and post): -p names a
+  # pid to operate on, so no command slot follows and the scan stays
+  # clean. Each was executed locally: the tool queries (or errors on
+  # a bad pid) and never runs a trailing command.
+  var_clean_case "taskset -p query stays clean" \
+    "$(printf 'run: taskset -p 1 %cPC_CALL \"a\"' '$')"
+  var_clean_case "ionice -p query stays clean" \
+    "$(printf 'run: ionice -p 1 %cPC_CALL \"a\"' '$')"
+  # Round-12 invalid-option residuals (exit 0 pre and post): a value
+  # the tool rejects fails the tool itself, so nothing runs and the
+  # scan stays clean instead of flagging dead text.
+  var_clean_case "ionice invalid class stays clean" \
+    "$(printf 'run: ionice -c 9 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_clean_case "taskset invalid cpus stays clean" \
+    "$(printf 'run: taskset -c x bash -c \x27%cPC_CALL \"a\"\x27' '$')"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
@@ -2617,9 +3111,10 @@ EOF
   fi
   # Prefix-strip unification pin: the variable scan above and the
   # carrier scan in e2e/readiness-guard-test.sh share one
-  # prefix-stripping core. The shared functions and constants below
-  # must stay AST-identical: a fix applied to only one side re-opens
-  # the asymmetry by construction, so drift fails loudly here.
+  # prefix-stripping core. The full shared intersection (every
+  # function and constant present in both embedded programs) must
+  # stay AST-identical: a fix applied to only one side re-opens the
+  # asymmetry by construction, so drift fails loudly here.
   # Scan-specific dispatch (first_var_or_eval/is_var_text vs
   # carrier_hit_*/first_word_of and friends) is deliberately excluded:
   # different names, different jobs — the pin covers exactly the
@@ -2629,14 +3124,18 @@ EOF
   if shared_core_diff="$(timeout 30 python3 - "${BASH_SOURCE[0]:-$0}" "$(dirname "${BASH_SOURCE[0]:-$0}")/../e2e/readiness-guard-test.sh" <<'UNIFYEOF'
 import ast
 import sys
-SHARED_FNS = ["read_word_raw", "analyze_word", "strip_prefixes",
-              "outer_dequote", "seg_is_trap", "trap_action_word",
-              "shellcode_arg", "trap_action_hits", "scan_text",
-              "scan_segments"]
-SHARED_CONSTS = ["ASSIGN", "REDIR", "STRIP_ALWAYS", "SHELLS"]
+SHARED_FNS = ["alias_values", "analyze_word", "ansidecode",
+              "bq_spans", "commented", "deblank_bq", "ifs_ansi",
+              "outer_dequote", "read_word_raw", "resolved",
+              "scan_segments", "scan_text", "seg_is_trap",
+              "shellcode_arg", "split_pieces", "strip_prefixes",
+              "sudo_shell_mode", "trap_action_hits",
+              "trap_action_word"]
+SHARED_CONSTS = ["ASSIGN", "REDIR", "STRIP_ALWAYS", "SHELLS",
+                 "SEPS", "WRAPPERS"]
 def program(path):
     lines = open(path).read().splitlines()
-    i = next(n for n, l in enumerate(lines) if l.endswith("<<'PYEOF'"))
+    i = next(n for n, l in enumerate(lines) if "<<'PYEOF'" in l)
     j = next(n for n, l in enumerate(lines) if l == "PYEOF")
     return "\n".join(lines[i + 1:j])
 def table(path):
