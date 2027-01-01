@@ -885,29 +885,37 @@ EOF
   rm -f "$PC_WRAP_FIX" "$PC_WRAP_RUN"
   # Constant-definition pin: the file must bind the shared probe-name
   # constant to the literal probe name exactly once — the one plain
-  # canonical line — with no second binding in any spelling. The search
-  # is unanchored and mechanism-wide: a repeated line, an unquoted
-  # value, a mid-line or prefixed rebinding (semicolon-joined, evalled,
-  # or under export/declare and friends anywhere on the line), a
-  # compound or subscript store, a printf -v store, and a read store
-  # each blind the scans built from the constant while the old
-  # line-anchored count stays 1, so each must fail loudly here.
-  # Spelling in this block is split on purpose: the pin scans this very
-  # file, so its own source never carries a matchable binding literal —
-  # the runtime text is assembled from the short prefix plus P, and the
-  # probe-name literal is split the way the stray pins spell it.
-  # The expected name is hardcoded, not read from the file: reading the
-  # value and then comparing it to itself is tautological, and reading
-  # it and matching a same-named definition lets an attacker rename both
-  # sides together. The pin runs under `timeout` so a stuck read fails
-  # instead of hanging the job.
+  # canonical line — with no second binding in any spelling, and must
+  # define the probe function exactly once. The search is unanchored
+  # and mechanism-wide: a repeated line, an unquoted value, a mid-line
+  # or prefixed rebinding (semicolon-joined, evalled, or under
+  # export/declare and friends anywhere on the line), a compound,
+  # subscript, or expansion-subscript store, a printf -v store (detached
+  # and attached), an option-aware read store, loop-variable stores
+  # (`for`/`select`), mapfile/readarray stores, arithmetic pre/post
+  # `++`/`--` (including C-style-for headers), `let` pre/post `++`/`--`
+  # (bare and quoted), `getopts`, coproc names, exec fd-allocation, and
+  # single-line namerefs each blind the scans built from the constant,
+  # so each must fail loudly here; a second function definition blinds
+  # the definition gate the same way. Spelling in this block is split
+  # on purpose: the pin scans this very file, so its own source never
+  # carries a matchable binding literal — the runtime text is assembled
+  # from the short prefix plus P, and the probe-name literal is split
+  # the way the stray pins spell it. The expected name is hardcoded,
+  # not read from the file: reading the value and then comparing it to
+  # itself is tautological, and reading it and matching a same-named
+  # definition lets an attacker rename both sides together. The pin
+  # runs under `timeout` so a stuck read fails instead of hanging the
+  # job.
   cmp_def_matches() {
     local file="$1" pfx='_CM' n any
     n="$(grep -cE "^[[:space:]]*${pfx}P='"'compare_''probe'"'$" "$file")"
     ((n == 1)) || return 1
-    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\\[[^]]*\\])?[[:space:]]*(\\+?=)|printf[[:space:]]+.*-v[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read[[:space:]]+(-[A-Za-z]+[[:space:]]+)*${pfx}P([^A-Za-z0-9_]|$)" "$file")"
+    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=)|printf[[:space:]]+.*-v[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[A-Za-z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[A-Za-z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zabcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([^A-Za-z0-9_]|$)[^;&|#n]*[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--))[\"']?" "$file")"
     ((any == 1)) || return 1
     grep -qE "^[[:space:]]*"'compare_''probe'"\\(\\)([[:space:]]|\\{)" "$file"
+    d="$(grep -cE "^[[:space:]]*"'compare_''probe'"\\(\\)([[:space:]]|\\{)" "$file")"
+    ((d == 1)) || return 1
   }
   export -f cmp_def_matches
   if timeout 10 bash -c "cmp_def_matches \"\$1\"" _ "${BASH_SOURCE[0]:-$0}"; then
@@ -918,16 +926,22 @@ EOF
   fi
   # Rebinding-shape rejects (each must fail loudly here): the child
   # runs the real definition-match on a fixture carrying the canonical
-  # line plus one rebinding, and must exit 1. A scan crash exits 2 and
-  # fails the expectation; pre-fix (line-anchored count) the
-  # semicolon-joined, evalled, and suffixed shapes exit 0 and go red.
-  # Fixture text is assembled from the same split spelling the pin
-  # uses, so this file never carries a matchable binding literal.
+  # line, the one function definition, plus one rebinding, and must
+  # exit 1. The definition line is required so the pin proves the
+  # REBINDING is caught: without it a blind scan exits 1 on the missing
+  # definition and the pin would pass vacuously. The seven older shapes
+  # stay lock-ins (the pre-fix scan already rejects them on def-carrying
+  # fixtures, verified); the round-10 shapes are hole-fixes (the
+  # pre-fix scan exits 0 on them and goes red). A scan crash exits 2
+  # and fails the expectation. Fixture text is assembled from the same
+  # split spelling the pin uses, so this file never carries a matchable
+  # binding literal.
   cmp_must_reject() {
-    local desc="$1" rebind="$2" fci out st script canon
-    canon="P='compare_''probe'"
+    local desc="$1" rebind="$2" fci out st script canon defline
+    canon="P='compare_""probe'"
+    defline='compare_'"probe"'() { :; }'
     fci="$(mktemp)"
-    printf '%s%s\n%s\n' '_CM' "$canon" "$rebind" >"$fci"
+    printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$rebind" >"$fci"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
 if cmp_def_matches "$1"; then exit 0; fi
@@ -947,7 +961,10 @@ EOF
     fi
     return 0
   }
-  CMP_RB_PFX='_CM""P'
+  # Split in source, whole at runtime: the value is the literal `_CMP`
+  # (so fixtures carry a real rebinding for the scan to catch), while
+  # this file's text never spells it contiguously.
+  CMP_RB_PFX="_CM"P
   cmp_must_reject "semicolon-joined rebinding is rejected" ":; ${CMP_RB_PFX}=other"
   cmp_must_reject "printf-v rebinding is rejected" "printf -v ${CMP_RB_PFX} other"
   cmp_must_reject "evalled rebinding is rejected" "eval ${CMP_RB_PFX}=other"
@@ -955,6 +972,61 @@ EOF
   cmp_must_reject "read-target rebinding is rejected" "read ${CMP_RB_PFX} rest"
   cmp_must_reject "mid-line export rebinding is rejected" "true; export ${CMP_RB_PFX}=other"
   cmp_must_reject "subscript rebinding is rejected" "${CMP_RB_PFX}[0]=1"
+  # Round-10 rebinding mechanisms (hole-fixes: the pre-fix scan exits 0
+  # on each def-carrying fixture below and goes red; post-fix each
+  # exits 1).
+  cmp_must_reject "for-loop rebinding is rejected" "for ${CMP_RB_PFX} in 1; do :; done"
+  cmp_must_reject "select rebinding is rejected" "select ${CMP_RB_PFX} in a; do break; done"
+  cmp_must_reject "mapfile rebinding is rejected" "mapfile -t ${CMP_RB_PFX}"
+  cmp_must_reject "readarray rebinding is rejected" "readarray -t ${CMP_RB_PFX}"
+  cmp_must_reject "arithmetic prefix-increment rebinding is rejected" "(( ++${CMP_RB_PFX} ))"
+  cmp_must_reject "arithmetic suffix-increment rebinding is rejected" "(( ${CMP_RB_PFX}++ ))"
+  cmp_must_reject "c-style-for increment rebinding is rejected" "for (( ; ; ${CMP_RB_PFX}++ )); do break; done"
+  cmp_must_reject "attached printf-v rebinding is rejected" "printf -v${CMP_RB_PFX} other"
+  cmp_must_reject "getopts rebinding is rejected" "getopts ab ${CMP_RB_PFX}"
+  cmp_must_reject "coproc-name rebinding is rejected" "coproc ${CMP_RB_PFX} { :; }"
+  cmp_must_reject "exec-fd rebinding is rejected" "exec {${CMP_RB_PFX}}>f"
+  cmp_must_reject "nameref rebinding is rejected" "declare -n R=${CMP_RB_PFX}"
+  cmp_must_reject "function redefinition is rejected" 'compare_'"probe"'() { :; }'
+  cmp_must_reject "prompt-read rebinding is rejected" "read -p PROMPT ${CMP_RB_PFX}"
+  cmp_must_reject "dashdash-read rebinding is rejected" "read -- ${CMP_RB_PFX}"
+  cmp_must_reject "let increment rebinding is rejected" "let ${CMP_RB_PFX}++"
+  cmp_must_reject "let prefix-increment rebinding is rejected" "let ++${CMP_RB_PFX}"
+  cmp_must_reject "quoted let increment rebinding is rejected" 'let "'"${CMP_RB_PFX}++"'"'
+  # Accepted clean shapes (each must exit 0): an option-text prompt is
+  # not a target, a bare arithmetic read assigns nothing, and a value
+  # copy or two-step nameref never rebinds the name. The child runs the
+  # real definition-match on a def-carrying fixture and must exit 0; a
+  # crash exits 2 and fails the expectation.
+  cmp_clean_case() {
+    local desc="$1" clean="$2" fci out st script canon defline
+    canon="P='compare_""probe'"
+    defline='compare_'"probe"'() { :; }'
+    fci="$(mktemp)"
+    printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$clean" >"$fci"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+if cmp_def_matches "$1"; then exit 0; fi
+exit 1
+EOF
+    out="$(timeout 10 bash "$script" "$fci" 2>&1)"
+    st=$?
+    rm -f "$fci" "$script"
+    if ((st == 124)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: the clean shape must pass fast, never hang"
+    elif ((st != 0)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc must stay clean with exactly status 0, got $st (out: $out)"
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  cmp_clean_case "prompt-text read stays clean" "read -p ${CMP_RB_PFX}"
+  cmp_clean_case "arithmetic read stays clean" "(( ${CMP_RB_PFX} ))"
+  cmp_clean_case "value copy stays clean" "R=${CMP_RB_PFX}"
+  cmp_clean_case "two-step nameref stays clean" "declare -n R; R=${CMP_RB_PFX}"
 
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
@@ -1000,23 +1072,36 @@ EOF
   # stands alone and stays flaggable. `:` is a no-op builtin, never a
   # command position (and `:`-led prose like `echo "x: $VAR"` is
   # data): it is not a trigger. Redirect prefixes (`2>/dev/null
-  # $PC_CALL ...`), `time -p`, backquote spans (`` `$PC_CALL` `` —
-  # always executed unless single-quoted), `trap` actions
-  # (`trap '$PC_CALL ...' EXIT` runs at the signal; list modes
-  # `trap -l`/`-p` never execute and stay clean), empty-quote prefixes
-  # (`""$PC_CALL ...` joins into one executing word; `"" $PC_CALL`
-  # with a space is a plain argument and stays clean), and
+  # $PC_CALL ...`, `<<<x`, `{FD}>f`), `time -p`/`time --`,
+  # `command` with options (`command -p`, `command --`), `exec` with
+  # options (`exec -c`, `exec -a NAME`, `exec --`), the `env` command
+  # (options `-i`/`-u NAME`/`-C`/`-S`/`--argv0`/`--` plus assignments),
+  # backquote spans (`` `$PC_CALL` `` — always executed unless
+  # single-quoted), `trap` actions (`trap '$PC_CALL ...' EXIT` runs at
+  # the signal; list modes `trap -l`/`-p` never execute and stay
+  # clean), empty-quote prefixes (`""$PC_CALL ...` joins into one
+  # executing word; `"" $PC_CALL` with a space is a plain argument and
+  # stays clean), re-parsed positions (an `eval` payload, a `trap`
+  # action — including `eval` nested in `trap` and `trap` nested in
+  # `eval` — and `bash -c`/`sh -c` payloads), and
   # quote/backslash/`$IFS`-obfuscated eval (`e''val`, `eval --`,
   # `eval$IFS...`, `'eval'` — normalization strips the disguise, then
   # a plain `eval` + variable match applies; `eval "echo $PC_CALL"`
   # runs echo, not the probe, and stays clean) are command positions
   # and must fail loudly. `trap` flags only when the variable sits in
   # command position inside the action (bare/quoted/braced word,
-  # command-position `eval` whose first argument is the variable, or a
-  # backquote span carrying it): a mere argument (`trap 'echo $PC_CALL'`
-  # — `echo` runs, the probe never does) stays clean. Direct assignment (`Y=$PC_CALL`, no space)
+  # command-position `eval` whose first argument is the variable, a
+  # backquote span carrying it, or a nested `trap` action): a mere
+  # argument (`trap 'echo $PC_CALL'` — `echo` runs, the probe never
+  # does) stays clean. Direct assignment (`Y=$PC_CALL`, no space)
   # carries no invocation marker and stays in the visible-in-review
-  # residual class, pinned clean. The child runs the REAL scan and
+  # residual class, pinned clean; so do a coproc NAME before a simple
+  # command (the NAME is the command — `FOO: command not found`),
+  # external wrappers (`sudo`, `timeout`), `command -v` (describes),
+  # and bare `env` / `bash --help` / `bash file`. The scan's exit
+  # convention matches every other scan here: 0 = the scan ran (hits,
+  # if any, go to stdout; empty means clean), nonzero = the scan
+  # itself crashed (traceback). The child runs the REAL scan and
   # must exit exactly 1 naming the variable; a scan crash exits 2
   # (propagated, never masked), and pre-fix (no scan) the child exits
   # 127 and the expectation goes red. Shapes already caught by the
@@ -1100,17 +1185,32 @@ def resolved(s):
 #
 # Positions (where a command word executes): a top-level command segment;
 # an eval payload (re-parsed by eval); a trap action (runs at the signal);
-# a trap action that is itself an eval (two-stage re-parse); and the
-# interior of an execution context (backquote, $(...), <(...), >(...)),
-# which is queued as its own segment. eval-in-eval recurses once more;
-# deeper nesting is a documented residual.
+# a trap action that is itself an eval, and an eval payload that is
+# itself a trap (two-stage re-parse each way); a `bash`/`sh`/`dash`/
+# `ksh`/`zsh -c` payload; and the interior of an execution context
+# (backquote, $(...), <(...), >(...)), which is queued as its own
+# segment. eval-in-eval recurses through the same machinery again.
+# Backslash-escaped variables (`\$PC_CALL`, `\"\"$PC_CALL\"\"`) inside
+# a re-parsed payload or action are the documented residual: the
+# dequote model resolves quote-splitting, ANSI-C/`$IFS`, and
+# continuations, but treats `\`-escaped characters as dead on sight —
+# while the shell unescapes before re-parsing, so those shapes really
+# execute (verified). Resolving escapes needs `\$`-vs-`\\$` liveness
+# care (a wrong fix would certify data as code or silence live words),
+# so it stays follow-up work, pinned silent below.
 #
 # Prefixes stripped before the command word, in any order and repeated:
 # VAR=value assignments (quoted values consumed whole), redirections
-# (>f, >>f, > f, 2>f, 2>>f, 2>&1, 2>&-, >&2, &>f, <f, <>f, fd-dup forms),
-# command/builtin/time -p/coproc and the command-following reserved words
+# (>f, >>f, > f, 2>f, 2>>f, 2>&1, 2>&-, >&2, &>f, <f, <>f, <<<x, {FD}>f,
+# fd-dup forms), command and options (command -p/--, describe-only -v/-V
+# stays clean), builtin, exec and options (exec -c/-a NAME/--), the env
+# command (env options plus assignments), coproc, time/time -p/time --,
+# and the command-following reserved words
 # if/then/else/elif/while/until/do. Attached empty quotes ("", $'', ...)
 # joining the next word are transparent; spaced ones are arguments.
+# This stripping core is byte-identical in the variable and carrier
+# scans (pinned by the unification pin below): a one-sided fix
+# re-opens the asymmetry by construction.
 #
 # Liveness: the dequoted first word carries a live mask (was the character
 # expandable where it stood?). A $PC_CALL spelling counts only with a live
@@ -1120,23 +1220,43 @@ def resolved(s):
 # syntax ('FOO=1' is a literal command name, not an assignment).
 # Cell index (position x rule -> pinning fixture; neg = must flag
 # with the variable named, silent = must stay clean; hole-fix = the
-# previous scan exits 0 here, lock-in = flagged pre- and post-fix):
+# previous scan exits 0 here, lock-in = flagged pre- and post-fix;
+# residual = accepted with a pin below):
 # top-level, bare/quoted/braced/default spellings: bare, quoted,
 # braced, quoted-braced, default-expansion (neg);
 # top-level, keyword/command prefixes (then/if/!/time/eval/do/else/
 # while/until/elif/command/coproc/time -p): *-position (neg);
-# top-level, env/redirect prefixes: env-prefixed, redirect-prefixed (neg);
+# top-level, option-taking prefixes (command -p/--, time --): command-p,
+# command-dd, time-dd (neg, hole-fix);
+# top-level, env/redirect prefixes: env-prefixed, redirect-prefixed
+# (neg); env-command, env -i, exec, exec -a, herestring-direct,
+# fd-allocation (neg, hole-fix);
 # top-level, quote-split word: quote-split eval (neg);
-# eval payload (incl. prefixed/IFS/ANSI-C eval word, nested eval):
-# eval-*, redirect-prefixed eval-payload, IFS-subscript eval-payload,
-# env-prefixed eval(-payload), ANSI-C/IFS eval word (neg);
-# trap action (incl. prefixed/split/ANSI-C trap word, braced action):
-# trap-*, quote-split/ANSI-C trap word (neg);
+# eval payload (incl. prefixed/IFS/ANSI-C eval word, nested eval,
+# eval→trap synthesis): eval-*, redirect-prefixed eval-payload,
+# IFS-subscript eval-payload, env-prefixed eval(-payload), ANSI-C/IFS
+# eval word, eval-action trap, eval herestring-payload (neg; keyword
+# segments inside the payload are lock-ins);
+# trap action (incl. prefixed/split/ANSI-C trap word, braced action,
+# herestring action, eval nested inside): trap-*, quote-split/ANSI-C
+# trap word, trap herestring-action, trap braced-action, trap
+# eval-nested (neg; keyword segments are lock-ins);
+# trap→eval synthesis (eval nested in trap): trap eval-nested (neg,
+# lock-in — the old scan already recursed this way);
+# subshell/shellcode positions (bash -c payload, paren subshell, brace
+# group): subshell call (neg, lock-in); subshell re-entry and -lc
+# re-entry, subshell trap-action, eval-nested subshell re-entry (neg,
+# hole-fix);
+# backslash-escape residuals (escaped-dollar and empty-quote-pair
+# payloads): silent pins below with execution proofs;
 # substitution interior (backquote): backquoted variable call (neg);
 # command-position liveness: single/double-quoted and spaced
 # empty-quote spellings (neg when live, silent when quoted — the
 # silent pins below); quoted carrier-looking words and quoted
 # brace-eval data (silent, old scan flagged them);
+# accepted command-shape residuals (silent, each pinned with its
+# reason): coproc-name argument, sudo/timeout wrappers, command
+# describe, bare env, bash help/file;
 # comment/continuation joining: comment-continuation and
 # even-backslash standalone calls (neg);
 # count/stray scaffolding: probe-count, stray-shape, constant-
@@ -1384,8 +1504,8 @@ def is_var_text(t):
             return rest.endswith("}")
     return False
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-REDIR = re.compile(r"^(?:[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*[>&]|&>)")
-STRIP_ALWAYS = ("command", "builtin", "coproc")
+REDIR = re.compile(r"^(?:[0-9]*<<<|[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*[>&]|&>|\\{[A-Za-z_][A-Za-z0-9_]*\\}(?:>>?|<<-?|<>|[>&]))")
+STRIP_ALWAYS = ("builtin", "coproc")
 def strip_prefixes(seg, extra_segs):
     while True:
         s = seg.lstrip(" \t")
@@ -1410,7 +1530,11 @@ def strip_prefixes(seg, extra_segs):
             continue
         m = re.match(r"^time(?=\s|$)", s)
         if m:
-            seg = s[m.end():]
+            rest = s[m.end():]
+            dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+            if dm:
+                rest = rest[dm.end():]
+            seg = rest
             continue
         m = re.match(r"^!(?=\s*\S)|^!(?=\s*$)", s)
         if m:
@@ -1419,6 +1543,84 @@ def strip_prefixes(seg, extra_segs):
         m = re.match(r"^(?:if|then|else|elif|while|until|do)(?=\s|;|$)", s)
         if m:
             seg = s[m.end():]
+            continue
+        m = re.match(r"^command(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # Consume non-describe options (`-p`, `--`); a describe
+            # option (`-v`/`-V` in the cluster) means the rest is never
+            # executed, so leave the word for the clean path.
+            while True:
+                om = re.match(r"^[ \t]+(-[A-Za-z]+)(?=[ \t]|$)", rest)
+                if not om:
+                    break
+                if "v" in om.group(1) or "V" in om.group(1):
+                    return s
+                rest = rest[om.end():]
+            dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+            if dm:
+                rest = rest[dm.end():]
+            seg = rest
+            continue
+        m = re.match(r"^exec(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # exec options: -c/-l clusters, -a with an attached or
+            # separate argv0 name, and --. Anything else ends the
+            # prefix run; the main loop judges the command word.
+            while True:
+                om = re.match(r"^[ \t]+-(c|l)+(?=[ \t]|$)", rest)
+                if om:
+                    rest = rest[om.end():]
+                    continue
+                am = re.match(r"^[ \t]+-a([^ \t]*)(?=[ \t]|$)", rest)
+                if am:
+                    rest = rest[am.end():]
+                    if not am.group(1):
+                        stripped = rest.lstrip(" \t")
+                        if stripped and stripped[0] not in ";|&(){}":
+                            _, j = read_word_raw(stripped, 0)
+                            rest = stripped[j:]
+                    continue
+                dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+                if dm:
+                    rest = rest[dm.end():]
+                    break
+                break
+            seg = rest
+            continue
+        m = re.match(r"^env(?=\s|$)", s)
+        if m:
+            rest = s[m.end():]
+            # env options (-i, -u/-C/-S with attached or separate
+            # values, --opt=val, --argv0/--unset/--chdir/--split-string
+            # with separate values, --null/--ignore-environment without)
+            # then NAME=assignments, which the main loop consumes next.
+            while True:
+                om = re.match(r"^[ \t]+(-[A-Za-z]+|--[A-Za-z0-9-]+)(=[^ \t;&|(){}]+)?(?=[ \t]|$)", rest)
+                if not om:
+                    break
+                opt = om.group(1)
+                rest = rest[om.end():]
+                letters = opt.lstrip("-")
+                if om.group(2):
+                    continue
+                if len(letters) > 1 and letters[0] in "uCS":
+                    continue
+                if opt == "--argv0" or any(c in letters for c in "uCS"):
+                    if opt == "--null":
+                        continue
+                    stripped = rest.lstrip(" \t")
+                    if stripped and stripped[0] not in ";|&(){}":
+                        _, j = read_word_raw(stripped, 0)
+                        rest = stripped[j:]
+                    else:
+                        break
+                continue
+            dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
+            if dm:
+                rest = rest[dm.end():]
+            seg = rest
             continue
         for kw in STRIP_ALWAYS:
             if s == kw or s.startswith(kw + " ") or s.startswith(kw + "\t"):
@@ -1527,7 +1729,7 @@ def first_var_or_eval(core, extra_segs):
 def scan_segments(s, extra_segs, depth, reparse):
     flat, interiors = deblank_bq(s)
     for piece in split_pieces(flat) + interiors:
-        if seg_hits_var(piece, extra_segs, depth, reparse):
+        if seg_hits(piece, extra_segs, depth, reparse):
             return True
     return False
 def payload_hits_var(r, extra_segs, depth):
@@ -1536,6 +1738,8 @@ def payload_hits_var(r, extra_segs, depth):
         rr = rr[2:]
     cur = rr
     for _ in range(4):
+        if trap_action_hits(cur, extra_segs, depth):
+            return True
         if scan_segments(cur, extra_segs, depth, True):
             return True
         dq = outer_dequote(cur.strip(" \t"))
@@ -1553,6 +1757,10 @@ def seg_hits_var(seg, extra_segs, depth, reparse=False):
     if got is not None and depth < 3:
         if payload_hits_var(got[1], extra_segs, depth):
             return True
+    code = shellcode_arg(core)
+    if code is not None and depth < 3:
+        if scan_text(code, depth, True):
+            return True
     if not reparse:
         return False
     dq = outer_dequote(core.strip(" \t"))
@@ -1562,6 +1770,7 @@ def seg_hits_var(seg, extra_segs, depth, reparse=False):
         if seg_hits_var(piece, extra_segs, depth, True):
             return True
     return False
+seg_hits = seg_hits_var
 def seg_is_trap(seg, extra):
     core = strip_prefixes(seg, extra)
     if not core:
@@ -1583,16 +1792,79 @@ def trap_action_word(tseg):
     if not w:
         return None
     return w
+SHELLS = ("bash", "sh", "dash", "ksh", "zsh")
+def shellcode_arg(core):
+    # Extract the `-c` code string of an explicit subshell re-entry
+    # (`bash -c '...'`, `sh -lc '...'`, attached `-c'...'`). Option
+    # clusters without `c` are skipped; `--help`/`--version` describe
+    # and yield nothing; a script-file operand is file indirection the
+    # line scan cannot see (accepted residual, pinned per scan).
+    s = core.lstrip(" \t")
+    w, j = read_word_raw(s, 0)
+    d, _ = analyze_word(w)
+    if d not in SHELLS:
+        return None
+    rest = s[j:].lstrip(" \t")
+    if rest == "--help" or rest.startswith("--help ") or rest.startswith("--help\t"):
+        return None
+    if rest == "--version" or rest.startswith("--version ") or rest.startswith("--version\t"):
+        return None
+    while True:
+        w2, k = read_word_raw(rest, 0)
+        if not w2 or w2 == "--" or not w2.startswith("-"):
+            break
+        m = re.match(r"^(-[A-Za-z]+)(.*)$", w2, re.DOTALL)
+        if not m:
+            rest = rest[k:].lstrip(" \t")
+            continue
+        letters, attached = m.group(1)[1:], m.group(2)
+        if "c" in letters:
+            code = attached
+            if not code:
+                w3, _ = read_word_raw(rest[k:].lstrip(" \t"), 0)
+                code = w3 or None
+            if code is not None:
+                # The `-c` operand is shell syntax: strip one layer of
+                # outer quotes so a quoted trap command (or any quoted
+                # payload) is judged as code, not as a quoted word.
+                dq = outer_dequote(code)
+                if dq is not None:
+                    code = dq
+            return code
+        rest = rest[k:].lstrip(" \t")
+    return None
+def trap_action_hits(s, extra_segs, depth):
+    # Whole-string trap extraction: the action may span split pieces
+    # (`trap "$PC_CALL" EXIT` splits into words), so this runs on the
+    # unsplit segment; a leading `run:` YAML key is stripped first.
+    # Only first-command traps match here — later commands are covered
+    # per piece after separator splitting.
+    t = re.sub(r"^run:[ \t]+", "", s.lstrip(" \t"))
+    tseg = seg_is_trap(t, extra_segs)
+    if tseg is None:
+        return False
+    act = trap_action_word(tseg)
+    if not act:
+        return False
+    dq = outer_dequote(act)
+    if dq is not None:
+        act = dq
+    return scan_text(act, depth, True)
 def scan_text(top, depth, reparse):
     rl = resolved(top)
     flat, interiors = deblank_bq(rl)
     queue = split_pieces(flat) + interiors
     extra = []
+    if trap_action_hits(flat, extra, depth):
+        return True
+    for e in extra:
+        queue.extend(split_pieces(e))
+    extra = []
     seen = 0
     while seen < len(queue):
         seg = queue[seen]
         seen += 1
-        if seg_hits_var(seg, extra, depth, reparse):
+        if seg_hits(seg, extra, depth, reparse):
             return True
         for e in extra:
             queue.extend(split_pieces(e))
@@ -1805,6 +2077,69 @@ EOF
     "$(printf 'run: trap %ccommand %cPC_CALL "a"%c EXIT' "'" '$' "'")"
   var_probe_case "trap braced variable call is rejected" \
     "$(printf 'run: trap %c%c{PC_CALL}%c "a"%c EXIT' "'" '$' "'" "'")"
+  # Eval-to-trap synthesis, herestring prefixes, option-taking command
+  # prefixes, and shell-replacing/env-executing prefixes (hole-fixes:
+  # the pre-fix scan exits 0 on each and goes red).
+  var_probe_case "eval-action trap call is rejected" \
+    "$(printf 'run: eval \x27trap \"%cPC_CALL\" EXIT\x27' '$')"
+  var_probe_case "herestring-prefixed call is rejected" \
+    "$(printf 'run: <<<x %cPC_CALL \"a\"' '$')"
+  var_probe_case "eval herestring-payload call is rejected" \
+    "$(printf 'run: eval \x27<<<x %cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "trap herestring-action call is rejected" \
+    "$(printf 'run: trap \x27<<<x %cPC_CALL \"a\"\x27 EXIT' '$')"
+  var_probe_case "command -p call is rejected" \
+    "$(printf 'run: command -p %cPC_CALL \"a\"' '$')"
+  var_probe_case "command -- call is rejected" \
+    "$(printf 'run: command -- %cPC_CALL \"a\"' '$')"
+  var_probe_case "time -- call is rejected" \
+    "$(printf 'run: time -- %cPC_CALL \"a\"' '$')"
+  var_probe_case "exec call is rejected" \
+    "$(printf 'run: exec %cPC_CALL \"a\"' '$')"
+  var_probe_case "exec -a call is rejected" \
+    "$(printf 'run: exec -a NAME %cPC_CALL \"a\"' '$')"
+  var_probe_case "env-command call is rejected" \
+    "$(printf 'run: env FOO=1 %cPC_CALL \"a\"' '$')"
+  var_probe_case "env -i call is rejected" \
+    "$(printf 'run: env -i %cPC_CALL \"a\"' '$')"
+  # Lock-ins: the pre-fix scan already flags these (brace-split trap
+  # actions and brace/paren-split coproc bodies, redirect-stripped
+  # coproc commands, fd-allocation redirects, split subshells and
+  # brace groups, keyword-segmented eval payloads and trap actions,
+  # and eval nested in trap actions).
+  var_probe_case "trap braced-action call is rejected" \
+    "$(printf 'run: trap \x27{ %cPC_CALL \"a\"; }\x27 EXIT' '$')"
+  var_probe_case "coproc named compound call is rejected" \
+    "$(printf 'run: coproc FOO { %cPC_CALL \"a\"; }' '$')"
+  var_probe_case "coproc named subshell call is rejected" \
+    "$(printf 'run: coproc FOO ( %cPC_CALL \"a\" )' '$')"
+  var_probe_case "coproc redirect-prefixed call is rejected" \
+    "$(printf 'run: coproc >f %cPC_CALL \"a\"' '$')"
+  var_probe_case "fd-allocation redirect call is rejected" \
+    "$(printf 'run: {FD}>f %cPC_CALL \"a\"' '$')"
+  var_probe_case "subshell call is rejected" \
+    "$(printf 'run: ( %cPC_CALL \"a\" )' '$')"
+  var_probe_case "eval keyword-segment call is rejected" \
+    "$(printf 'run: eval \x27if x; then %cPC_CALL \"a\"; fi\x27' '$')"
+  var_probe_case "trap keyword-segment call is rejected" \
+    "$(printf 'run: trap \x27while %cPC_CALL \"a\"; do :; done\x27 EXIT' '$')"
+  var_probe_case "trap eval-nested call is rejected" \
+    "$(printf 'run: trap \x27eval \"%cPC_CALL\" \"a\"\x27 EXIT' '$')"
+  # Subshell trap action (hole-fix: the pre-fix scan keeps the `-c`
+  # operand quoted, so the trap inside never reads as a command and
+  # the pre-fix scan exits 0 and goes red).
+  var_probe_case "subshell trap-action call is rejected" \
+    "$(printf 'run: bash -c \x27trap \"%cPC_CALL\" EXIT\x27' '$')"
+  # Subshell re-entry (`bash -c` payloads are re-parsed code, like eval
+  # payloads; hole-fixes — the pre-fix scan has no shellcode walk).
+  var_probe_case "subshell re-entry call is rejected" \
+    "$(printf 'run: bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "subshell -lc re-entry call is rejected" \
+    "$(printf 'run: sh -lc \x27%cPC_CALL \"a\"\x27' '$')"
+  # Eval-nested subshell re-entry (hole-fix: composition of the two
+  # new walks; the pre-fix scan has neither and exits 0).
+  var_probe_case "eval-nested subshell re-entry call is rejected" \
+    "$(printf 'run: eval \"bash -c \x27eval %cPC_CALL\x27\"' '$')"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
@@ -1869,6 +2204,131 @@ EOF
     "$(printf 'echo "eval %cPC_CALL"' '$')"
   var_clean_case "quoted brace-eval data stays clean" \
     "$(printf "echo '} eval %cPC_CALL'" '$')"
+  # Accepted command-shape residuals (each expects exit 0, pre and
+  # post): a coproc NAME before a simple command is the command itself
+  # — `coproc FOO ...` fails with `FOO: command not found` (pinned
+  # below), so the variable is an argument there, never executed.
+  # External wrappers (`sudo`, `timeout`) are outside the
+  # shell-position contract: they never appear in ci.yml run steps,
+  # and any introduction is visible in PR review. `command -v` only
+  # describes (never executes); bare `env`, `bash --help`, and
+  # `bash file` run no variable.
+  var_clean_case "coproc-name argument stays clean" \
+    "$(printf 'run: coproc FOO %cPC_CALL \"a\"' '$')"
+  var_clean_case "sudo-wrapped call stays clean" \
+    "$(printf 'run: sudo %cPC_CALL \"a\"' '$')"
+  var_clean_case "timeout-wrapped call stays clean" \
+    "$(printf 'run: timeout 5 %cPC_CALL \"a\"' '$')"
+  var_clean_case "command describe stays clean" \
+    "$(printf 'run: command -v %cPC_CALL' '$')"
+  var_clean_case "bare env stays clean" \
+    "run: env"
+  var_clean_case "bash help stays clean" \
+    "run: bash --help"
+  var_clean_case "bash file stays clean" \
+    "run: bash script.sh"
+  # Backslash-escaped payload residuals (each expects exit 0, pre
+  # and post): `eval \$PC_CALL` and `eval \"\"$PC_CALL\"\"` really run
+  # the probe (verified: with `V='echo EXECUTED'`, both print
+  # EXECUTED — the shell unescapes before eval re-parses), but the
+  # scan's dead-on-sight escape model never sees a live variable.
+  # Escape-aware unquoting needs `\$`-vs-`\\$` liveness care (a wrong
+  # fix would certify data as code or silence live words), so it stays
+  # follow-up work with these pins as its boundary. (`eval \"$V\"`
+  # alone is correctly clean: it expands to one word, which the shell
+  # reports as command-not-found — no execution.)
+  var_clean_case "escaped-dollar payload stays clean" \
+    "$(printf 'run: eval \\%cPC_CALL' '$')"
+  var_clean_case "empty-quote-pair payload stays clean" \
+    "$(printf 'run: eval \\\"\\\"%cPC_CALL\\\"\\\"' '$')"
+  # Execution meaning for the residuals above: the scan stays clean by
+  # contract, not because the shapes are inert. `coproc FOO ...` fails
+  # with `FOO: command not found` (the NAME is the command for simple
+  # commands — the variable never runs), while `timeout` demonstrably
+  # runs its command. `sudo` has no execution proof without privilege;
+  # its acceptance rests on absence from ci.yml plus review visibility.
+  if timeout 10 bash -c 'coproc FOO echo hi; sleep 0.5; wait 2>/dev/null' 2>&1 | grep -q "command not found"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: coproc NAME with a simple command must fail as not-found (no execution)" >&2
+  fi
+  if [[ $(timeout 10 bash -c 'timeout 5 echo TIMEOUT-RUNS') == "TIMEOUT-RUNS" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: timeout must demonstrably run its command (residual is by contract)" >&2
+  fi
+  # Prefix-strip unification pin: the variable scan above and the
+  # carrier scan in e2e/readiness-guard-test.sh share one
+  # prefix-stripping core. The shared functions and constants below
+  # must stay AST-identical: a fix applied to only one side re-opens
+  # the asymmetry by construction, so drift fails loudly here.
+  # Scan-specific dispatch (first_var_or_eval/is_var_text vs
+  # carrier_hit_*/first_word_of and friends) is deliberately excluded:
+  # different names, different jobs — the pin covers exactly the
+  # machinery both scans execute. Comments are ignored by the
+  # comparison, so prose may differ; code may not. Timeout-pinned like
+  # every negative probe.
+  if shared_core_diff="$(timeout 30 python3 - "${BASH_SOURCE[0]:-$0}" "$(dirname "${BASH_SOURCE[0]:-$0}")/../e2e/readiness-guard-test.sh" <<'UNIFYEOF'
+import ast
+import sys
+SHARED_FNS = ["read_word_raw", "analyze_word", "strip_prefixes",
+              "outer_dequote", "seg_is_trap", "trap_action_word",
+              "shellcode_arg", "trap_action_hits", "scan_text",
+              "scan_segments"]
+SHARED_CONSTS = ["ASSIGN", "REDIR", "STRIP_ALWAYS", "SHELLS"]
+def program(path):
+    lines = open(path).read().splitlines()
+    i = next(n for n, l in enumerate(lines) if l.endswith("<<'PYEOF'"))
+    j = next(n for n, l in enumerate(lines) if l == "PYEOF")
+    return "\n".join(lines[i + 1:j])
+def table(path):
+    tree = ast.parse(program(path))
+    fns = {}
+    consts = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in SHARED_FNS:
+            if node.name in fns:
+                sys.stdout.write("duplicate definition: %s in %s\n" % (node.name, path))
+                sys.exit(1)
+            fns[node.name] = ast.dump(node)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in SHARED_CONSTS:
+                    consts[t.id] = ast.dump(node)
+    return fns, consts
+fa, ca = table(sys.argv[1])
+fb, cb = table(sys.argv[2])
+ok = True
+for name in SHARED_FNS:
+    if name not in fa:
+        sys.stdout.write("missing in %s: %s\n" % (sys.argv[1], name))
+        ok = False
+    elif name not in fb:
+        sys.stdout.write("missing in %s: %s\n" % (sys.argv[2], name))
+        ok = False
+    elif fa[name] != fb[name]:
+        sys.stdout.write("drift in shared function: %s\n" % name)
+        ok = False
+for name in SHARED_CONSTS:
+    if name not in ca:
+        sys.stdout.write("missing in %s: %s\n" % (sys.argv[1], name))
+        ok = False
+    elif name not in cb:
+        sys.stdout.write("missing in %s: %s\n" % (sys.argv[2], name))
+        ok = False
+    elif ca[name] != cb[name]:
+        sys.stdout.write("drift in shared constant: %s\n" % name)
+        ok = False
+sys.exit(0 if ok else 1)
+UNIFYEOF
+)"; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL: shared prefix core drifted between the scans: [$shared_core_diff]" >&2
+  fi
   : >"$PC_COUNT_FIX"
   if timeout 10 bash -c "set -o pipefail; probe_count \"\$1\" >/dev/null 2>&1" _ "$PC_COUNT_FIX"; then
     FAIL=$((FAIL + 1))
