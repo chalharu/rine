@@ -1201,7 +1201,7 @@ def resolved(s):
 # re-enter; bare/-s shells and sudo -s/-i fail closed; aliases binding
 # carrier vocabulary fail closed): TIMEOUTBASH/NICEBASH/SUDOBASH/
 # FINDBASH/TIMEPDEVAL/SHELLPATH/SHELLOPT/ENVSPLIT/HERESHELL/BAREBASH/
-# BASHDASHES/SUDOS/ALIASSRC (neg, round-11 hole-fixes);
+# BASHDASHES/SUDOS/SUDOI/ALIASSRC (neg, round-11 hole-fixes);
 # export quoted assignment: EXPSQ/EXPSQDD (neg), LITEXP/EXPVALQ (silent);
 # declare/readonly literal assignment: DECLX/TRAPREDIR-family (neg),
 # object-literal knob forms stay knob-owned (silent split pins);
@@ -2950,33 +2950,37 @@ neg_carrier_fixture "trap-action mapfile knob carrier is rejected" "trap 'mapfil
 # exits 0 on each and goes red). Wrappers strip to the judgable core;
 # builtins under wrappers stay silent (verified rc=127: exec-based
 # wrappers cannot run them), pinned as residuals below.
+# One shared eval payload for the wrapper fixtures below (Sonar S1192:
+# spelling the payload once keeps the seven fixtures byte-identical
+# while the literal appears a single time).
+WRAP_PAYLOAD='eval $PC_CALL "a"'
 TIMEOUTBASH_CI="$(mktemp "$STUBS/ci-timeoutbash.XXXXXX")"
 cp "$CI_YML" "$TIMEOUTBASH_CI"
-printf '          run: timeout 10 bash -c '\''eval $PC_CALL "a"'\''\n' >>"$TIMEOUTBASH_CI"
+printf '          run: timeout 10 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$TIMEOUTBASH_CI"
 neg_carrier_fixture "timeout-wrapped shell carrier is rejected" "timeout 10 bash" "$TIMEOUTBASH_CI"
 NICEBASH_CI="$(mktemp "$STUBS/ci-nicebash.XXXXXX")"
 cp "$CI_YML" "$NICEBASH_CI"
-printf '          run: nice -n 5 bash -c '\''eval $PC_CALL "a"'\''\n' >>"$NICEBASH_CI"
+printf '          run: nice -n 5 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$NICEBASH_CI"
 neg_carrier_fixture "nice-wrapped shell carrier is rejected" "nice -n 5 bash" "$NICEBASH_CI"
 SUDOBASH_CI="$(mktemp "$STUBS/ci-sudobash.XXXXXX")"
 cp "$CI_YML" "$SUDOBASH_CI"
-printf '          run: sudo bash -c '\''eval $PC_CALL "a"'\''\n' >>"$SUDOBASH_CI"
+printf '          run: sudo bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$SUDOBASH_CI"
 neg_carrier_fixture "sudo-wrapped shell carrier is rejected" "sudo bash" "$SUDOBASH_CI"
 FINDBASH_CI="$(mktemp "$STUBS/ci-findbash.XXXXXX")"
 cp "$CI_YML" "$FINDBASH_CI"
-printf '          run: find . -name x -exec bash -c '\''eval $PC_CALL "a"'\'' \\;\n' >>"$FINDBASH_CI"
+printf '          run: find . -name x -exec bash -c '\''%s'\'' \\;\n' "$WRAP_PAYLOAD" >>"$FINDBASH_CI"
 neg_carrier_fixture "find-exec shell carrier is rejected" "find . -name x -exec bash" "$FINDBASH_CI"
 TIMEPDEVAL_CI="$(mktemp "$STUBS/ci-timepdeval.XXXXXX")"
 cp "$CI_YML" "$TIMEPDEVAL_CI"
-printf '          run: time -p -- eval $PC_CALL "a"\n' >>"$TIMEPDEVAL_CI"
+printf '          run: time -p -- %s\n' "$WRAP_PAYLOAD" >>"$TIMEPDEVAL_CI"
 neg_carrier_fixture "time-combined eval carrier is rejected" "time -p -- eval" "$TIMEPDEVAL_CI"
 SHELLPATH_CI="$(mktemp "$STUBS/ci-shellpath.XXXXXX")"
 cp "$CI_YML" "$SHELLPATH_CI"
-printf '          run: /bin/bash -c '\''eval $PC_CALL "a"'\''\n' >>"$SHELLPATH_CI"
+printf '          run: /bin/bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$SHELLPATH_CI"
 neg_carrier_fixture "pathed-shell carrier is rejected" "/bin/bash -c" "$SHELLPATH_CI"
 SHELLOPT_CI="$(mktemp "$STUBS/ci-shellopt.XXXXXX")"
 cp "$CI_YML" "$SHELLOPT_CI"
-printf '          run: bash -o posix -c '\''eval $PC_CALL "a"'\''\n' >>"$SHELLOPT_CI"
+printf '          run: bash -o posix -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$SHELLOPT_CI"
 neg_carrier_fixture "option-shell carrier is rejected" "bash -o posix -c" "$SHELLOPT_CI"
 ENVSPLIT_CI="$(mktemp "$STUBS/ci-envsplit.XXXXXX")"
 cp "$CI_YML" "$ENVSPLIT_CI"
@@ -2998,6 +3002,10 @@ SUDOS_CI="$(mktemp "$STUBS/ci-sudos.XXXXXX")"
 cp "$CI_YML" "$SUDOS_CI"
 printf '          run: sudo -s\n' >>"$SUDOS_CI"
 neg_carrier_fixture "sudo shell-mode is rejected" "run: sudo -s" "$SUDOS_CI"
+SUDOI_CI="$(mktemp "$STUBS/ci-sudoi.XXXXXX")"
+cp "$CI_YML" "$SUDOI_CI"
+printf '          run: sudo -i\n' >>"$SUDOI_CI"
+neg_carrier_fixture "sudo login-shell mode is rejected" "run: sudo -i" "$SUDOI_CI"
 ALIASSRC_CI="$(mktemp "$STUBS/ci-aliassrc.XXXXXX")"
 cp "$CI_YML" "$ALIASSRC_CI"
 printf '          run: alias s=source\n' >>"$ALIASSRC_CI"
