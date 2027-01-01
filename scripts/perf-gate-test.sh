@@ -2255,7 +2255,7 @@ EOF
   # commands — the variable never runs), while `timeout` demonstrably
   # runs its command. `sudo` has no execution proof without privilege;
   # its acceptance rests on absence from ci.yml plus review visibility.
-  if timeout 10 bash -c 'coproc FOO echo hi; sleep 0.5; wait 2>/dev/null' 2>&1 | grep -q "command not found"; then
+  if [[ $(timeout 10 bash -c 'coproc FOO echo hi; sleep 0.5; wait 2>/dev/null' 2>&1) == *"command not found"* ]]; then
     PASS=$((PASS + 1))
   else
     FAIL=$((FAIL + 1))
