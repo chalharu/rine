@@ -2953,7 +2953,7 @@ neg_carrier_fixture "trap-action mapfile knob carrier is rejected" "trap 'mapfil
 # One shared eval payload for the wrapper fixtures below (Sonar S1192:
 # spelling the payload once keeps the seven fixtures byte-identical
 # while the literal appears a single time).
-WRAP_PAYLOAD='eval $PC_CALL "a"'
+WRAP_PAYLOAD="eval \$PC_CALL \"a\""
 TIMEOUTBASH_CI="$(mktemp "$STUBS/ci-timeoutbash.XXXXXX")"
 cp "$CI_YML" "$TIMEOUTBASH_CI"
 printf '          run: timeout 10 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$TIMEOUTBASH_CI"
