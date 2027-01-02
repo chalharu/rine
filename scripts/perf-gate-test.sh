@@ -583,7 +583,7 @@ if command -v python3 >/dev/null 2>&1; then
   # and the mapfile middle together, so the three cannot drift
   # apart the way the var/carrier prefix core once did.
   # shellcheck disable=SC2089 # literal ERE stored for quoted reuse below
-  CMP_REDIR='([0-9]*<>|[0-9]*>>?|[0-9]*<<<|[0-9]*<<-?|[0-9]*<<?|[0-9]*>|&>>?|\{[A-Za-z_][A-Za-z0-9_]*\}[0-9]*(<>|>>?|<<-?|<<<|<|>))([[:space:]]*(<\([^)]*\)|>\([^)]*\)|"[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:];&|(){}<>]+))?|>&[0-9-]*|<&[0-9-]*'
+  CMP_REDIR='([0-9]*<>|[0-9]*>>?|[0-9]*<<<|[0-9]*<<-?|[0-9]*<<?|[0-9]*>|&>>?|\{[A-Za-z_][A-Za-z0-9_]*\}[0-9]*(<>|>>?|<<-?|<<<|<|>|>&[0-9-]*|<&[0-9-]*))([[:space:]]*(<\([^)]*\)|>\([^)]*\)|"[^"]*"|'"'"'[^'"'"']*'"'"'|&[0-9-]+|[^[:space:];&|(){}<>]+))?|[0-9]+>&[0-9-]*|[0-9]+<&[0-9-]*|>&[0-9-]*|<&[0-9-]*'
   # shellcheck disable=SC2090 # export of a literal pattern is intended
   export CMP_REDIR
   # probe_count <file>: number of compare_probe invocations in <file>.
@@ -932,7 +932,9 @@ EOF
   # runs under `timeout` so a stuck read fails instead of hanging the
   # job.
   cmp_def_matches() {
-    local file="$1" pfx='_CM' n any synth
+    local file="$1" pfx='_CM' n any synth norm_content norm normdef
+    local n_st any_st synth_st d_st edef_st edefn_st norm_st
+    local d edef edefn
     n="$(grep -cE "^[[:space:]]*${pfx}P='${CMP_PRE}${CMP_POST}'$" "$file")"
     n_st=$?; ((n_st != 0 && n_st != 1)) && return 2
     ((n == 1)) || return 1
@@ -947,7 +949,6 @@ EOF
     # gate matches the name after separators or after any number of
     # such keywords (unbounded stack — three/four-keyword definitions
     # are pinned as lock-ins just below) — not just at line start.
-    grep -qE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file"
     d="$(grep -cE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file")"
     d_st=$?; ((d_st != 0 && d_st != 1)) && return 2
     ((d == 1)) || return 1
@@ -955,16 +956,76 @@ EOF
     # plus a quoted payload, invisible to the plain def gate:
     # plain/quoted/split words, ANSI-C words, trailing $IFS
     # separators (bare, braced, and lone-dashdash), command/builtin
-    # prefixes, any keyword stack. The nested count below catches the
-    # same words with a payload that nests the opposite quote
-    # (eval-into-trap and trap-into-eval, either nesting direction).
-    # A clean file carries none, so both counts must stay zero.
-    edef="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+[\\\"'][^\\\"']*${CMP_PRE}${CMP_POST}\\(\\)" "$file")"
+    # prefixes, redirect prefixes in any position (leading `2>&1`,
+    # fd-alloc `{fd}>f`, and between the word and its payload
+    # like `eval >f '...'`), any keyword stack. The nested count
+    # below catches the same words with a payload that nests the
+    # opposite quote (eval-into-trap and trap-into-eval, either
+    # nesting direction). A clean file carries none, so both
+    # counts must stay zero.
+    edef="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))((${CMP_REDIR})[[:space:]]+)*([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+[\\\"'][^\\\"']*${CMP_PRE}${CMP_POST}\\(\\)" "$file")"
     edef_st=$?; ((edef_st != 0 && edef_st != 1)) && return 2
-    edefn="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+('[^']*\\\"[^']*${CMP_PRE}${CMP_POST}\\(\\)|\\\"[^\\\"]*'[^\\\"]*${CMP_PRE}${CMP_POST}\\(\\))" "$file")"
+    edefn="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))((${CMP_REDIR})[[:space:]]+)*([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+('[^']*\\\"[^']*${CMP_PRE}${CMP_POST}\\(\\)|\\\"[^\\\"]*'[^\\\"]*${CMP_PRE}${CMP_POST}\\(\\))" "$file")"
     edefn_st=$?; ((edefn_st != 0 && edefn_st != 1)) && return 2
     ((edefn == 0)) || return 1
     ((edef == 0)) || return 1
+    # Dup/interior/nested-env redefinition gate (round-16 hole-fixes):
+    # a leading fd-dup (`2>&1 eval ...`), a redirect between the word
+    # and its payload (`eval >f '...'`), and an env-prefixed command
+    # nested in a payload (`eval 'FOO=1 trap ...'`) all really redefine
+    # (verified locally) yet sail through the gates above: the shared
+    # redirect unit mis-combines with a following space run, so these
+    # narrow patterns name the mechanisms directly instead of reusing
+    # it. Every keyword stack, command/builtin prefix, and eval/trap
+    # spelling above applies here too; a clean file carries none.
+    fdef="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*(((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?(([A-Za-z_][A-Za-z0-9_]*=(\"[^\"]*\"|'[^']*'|[^[:space:];|(){}<>]+)|([0-9]*>>?|[0-9]*<<-?|[0-9]*<<?|[0-9]*<>|[0-9]*>|&>>?|\\{[A-Za-z_][A-Za-z0-9_]*\\}[0-9]*(<>|>>?|<<-?|<<<|<|>|>&[0-9-]*|<&[0-9-]*)|>&[0-9-]*|<&[0-9-]*)([ \\t]*(\"[^\"]*\"|'[^']*'|[^[:space:];|(){}<>'\"]+))?|[0-9]*>&[0-9-]+|[0-9]*<&[0-9-]+|>&[0-9-]+|<&[0-9-]+)[ \\t]+)+((([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p')))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+([\\\"'][^\\\"']*${CMP_PRE}${CMP_POST}\\(\\)|'([A-Za-z_][A-Za-z0-9_]*=(\"[^\"]*\"|'[^']*'|[^[:space:]'\"<>]+)[ \\t]+)+[^']*\"[^']*${CMP_PRE}${CMP_POST}\\(\\)|\"([A-Za-z_][A-Za-z0-9_]*=(\"[^\"]*\"|'[^']*'|[^[:space:]'\"<>]+)[ \\t]+)+[^\"]*'[^']*${CMP_PRE}${CMP_POST}\\(\\)))" "$file")"
+    fdef_st=$?; ((fdef_st != 0 && fdef_st != 1)) && return 2
+    ((fdef == 0)) || return 1
+    # Interior-redirect and escaped-quote-nesting gate (round-16
+    # hole-fix): a redirect between the word and its payload
+    # (`eval >f '...'`, attached or spaced, any fd) and an
+    # escaped-quote-nested payload (`eval 'FOO=1 trap '\''...'\'''`)
+    # both really redefine yet sail through the grep gates above --
+    # the shared units mis-combine there, and grep cannot track
+    # quote-boundary confusion at all. A small python stage names
+    # both mechanisms directly instead (normdef precedent); a python
+    # traceback exits nonzero and fails loudly, never masked.
+    # A clean file carries none, so the count must stay zero.
+    fdef2="$(SCAN_TARGET="$file" python3 <<'PYFDEF'
+import os, re
+path = os.environ["SCAN_TARGET"]
+NAME = "compare_" + "probe"
+EVW = r"(?:[\"']?e[\"']*v[\"']*a[\"']*l[\"']?|\$'e[\"']*v[\"']*a[\"']*l')"
+TRAPW = r"(?:[\"']?t[\"']*r[\"']*a[\"']*p[\"']?|\$'t[\"']*r[\"']*a[\"']*p')"
+WORDS = r"(?:" + EVW + r"|" + TRAPW + r")"
+KW = r"(?:[ \t]*(?:if|then|elif|else|while|until|do|time(?:[ \t]+(?:-p|--))*|!)[ \t]+)*"
+CMD = r"(?:(?:command|builtin)(?:[ \t]+(?:-p|--))*[ \t]+)?"
+LEAD = r"(?:^|[;&|(){}])" + KW + r"[ \t]*" + CMD
+SEP = r"(?:[ \t]+|\$IFS|\$\{IFS\}|\$\{IFS[^}]*\}|--[ \t]+)+"
+FLAT = r"[\"'][^\"']*" + NAME + r"\(\)"
+OP = r"(?:[0-9]*>>?|[0-9]*<<-?|[0-9]*<<?|[0-9]*<>|[0-9]*>|&>>?"
+OP += r"|\{[A-Za-z_][A-Za-z0-9_]*\}[0-9]*(?:<>|>>?|<<-?|<<<|<|>|>&[0-9-]*|<&[0-9-]*)"
+OP += r"|>&[0-9-]*|<&[0-9-]*)"
+WD = r"(?:[ \t]*(?:\"[^\"]*\"|'[^']*'|[^ \t;|(){}<>]+))?"
+INRED = r"(?:" + OP + WD + r")"
+FDEF_IN = re.compile(LEAD + WORDS + r"(?:[ \t]+" + INRED + r")+" + SEP + FLAT)
+ASSIGN = r"[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|[^ \t'\"<>]+)[ \t]+"
+INNER = r"[ \t]*(?:if|then|elif|else|while|until|do|time|!|command|builtin|eval|trap)[ \t]+"
+PREFIX = r"(?:(?:" + ASSIGN + r")+" + INNER + r"|" + INNER + r")"
+BSQ = "'" + chr(92) + "''"
+BDQ = chr(92) + '"'
+NEST3 = "'" + PREFIX + r"(?:[^']|" + re.escape(BSQ) + r")*?" + NAME + r"\(\)"
+NEST4 = '"' + PREFIX + r'(?:[^"]|' + re.escape(BDQ) + r')*?' + NAME + r'\(\)'
+FDEF_NEST = re.compile(LEAD + WORDS + SEP + r"(?:" + NEST3 + r"|" + NEST4 + r")")
+n = 0
+for ln in open(path).read().split(chr(10)):
+    if FDEF_IN.search(ln) or FDEF_NEST.search(ln):
+        n += 1
+print(n)
+PYFDEF
+)"
+    fdef2_st=$?; ((fdef2_st != 0)) && return 2
+    ((fdef2 == 0)) || return 1
     # Normalized redefinition gate (round-14 hole-fixes): ANSI-C
     # command words decode to eval/trap, quote-split payloads join,
     # and ANSI-C payloads decode, so a redefinition hidden behind
@@ -1230,6 +1291,25 @@ EOF
   cmp_must_reject "four-keyword redefinition is rejected" "if true; then while true; do until true; do ! ${CMP_PRE}${CMP_POST}() { :; }; break; done; done; fi"
   cmp_must_reject "time-position redefinition is rejected" "time ${CMP_PRE}${CMP_POST}() { :; }"
   cmp_must_reject "until-position redefinition is rejected" "until true; do ${CMP_PRE}${CMP_POST}() { :; }; break; done"
+  # Round-16 dup/interior/nested-env cells (hole-fixes: the pre-fix
+  # gate is silent on a leading fd-dup (`2>&1 eval ...`), a redirect
+  # between the word and its payload (`eval >f '...'`), and an
+  # env-prefixed command nested in a payload
+  # (`eval 'FOO=1 trap '\''...'\'''`). Each shape below was executed
+  # locally to prove it really redefines; pre-fix replay shows the old
+  # scan exits 0 and the new one exits 1. The fd-alloc-dup shape is a
+  # lock-in (both scans reject it).
+  cmp_must_reject "fd-dup eval redefinition is rejected" "2>&1 eval '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "fd-dup trap redefinition is rejected" "2>&1 trap '${CMP_PRE}${CMP_POST}() { :; }' EXIT"
+  cmp_must_reject "fd-dup split-word redefinition is rejected" "2>&1 e''val '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "fd-alloc-dup eval redefinition is rejected" "{fd}>&1 eval '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "interior-redirect eval redefinition is rejected" "eval > /tmp/x '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "interior-redirect trap redefinition is rejected" "trap > /tmp/x '${CMP_PRE}${CMP_POST}() { :; }' EXIT"
+  cmp_must_reject "interior fd-dup redefinition is rejected" "eval 2>/tmp/x '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "interior fd-alloc redefinition is rejected" "eval {fd}>/tmp/x '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "nested env-prefixed trap redefinition is rejected" "eval 'FOO=1 trap '\''${CMP_PRE}${CMP_POST}() { :; }'\'' EXIT'"
+  cmp_must_reject "nested double-env trap redefinition is rejected" "eval 'FOO=1 BAR=2 trap '\''${CMP_PRE}${CMP_POST}() { :; }'\'' EXIT'"
+  cmp_must_reject "nested env-prefixed eval redefinition is rejected" "trap 'FOO=1 eval '\''${CMP_PRE}${CMP_POST}() { :; }'\'' EXIT'"
   # Accepted clean shapes (each must exit 0): an option-text prompt is
   # not a target, a bare arithmetic read assigns nothing, and a value
   # copy or two-step nameref never rebinds the name. The child runs the
@@ -1293,6 +1373,14 @@ EOF
   # PR-reviewed. If the gate ever learns deeper nesting that really
   # executes, this pin goes red and the note moves.
   cmp_clean_case "double-nested redefinition stays silent" "eval 'eval \"eval \\'${CMP_PRE}${CMP_POST}() { :; }\\'\"'"
+  # Round-16 invalid-form residuals (accepted clean with pins: each
+  # shape below is a shell syntax error when executed (verified: bash
+  # reports a syntax error and runs nothing), so the gate correctly
+  # stays silent instead of flagging dead text. If the gate ever
+  # flags one, the pin goes red and the note moves with it.
+  cmp_clean_case "fd-dup bare redefinition stays silent" "2>&1 ${CMP_PRE}${CMP_POST}() { :; }"
+  cmp_clean_case "redirect-prefixed bare redefinition stays silent" "> /tmp/x ${CMP_PRE}${CMP_POST}() { :; }"
+  cmp_clean_case "split-span eval redefinition stays silent" "eval 'FOO=1' '${CMP_PRE}${CMP_POST}() { :; }'"
 
   # Clean-file stray pin (accepted boundary): the real file's only
   # literals are comments, the function definition, the constant
@@ -1482,9 +1570,10 @@ def resolved(s):
 # command-following reserved words
 # if/then/else/elif/while/until/do. Attached empty quotes ("", $'', ...)
 # joining the next word are transparent; spaced ones are arguments.
-# This stripping core is byte-identical in the variable and carrier
-# scans (pinned by the unification pin below): a one-sided fix
-# re-opens the asymmetry by construction.
+# This stripping core is AST-identical in the variable and carrier
+# scans (pinned by the unification pin below, which compares parsed
+# syntax trees and ignores comments): a one-sided fix re-opens the
+# asymmetry by construction.
 #
 # Liveness: the dequoted first word carries a live mask (was the character
 # expandable where it stood?). A $PC_CALL spelling counts only with a live
@@ -1576,8 +1665,8 @@ def resolved(s):
 # clusters, taskset combined-flag/stride-list/post-dashdash-mask,
 # flock combined/combined-timeout clusters (each executed locally);
 # shared-core unification: the var/carrier strip core must stay
-# AST-identical here and in the guard file (all 20 shared functions
-# plus the 6 shared constants pinned loud below).
+# AST-identical here and in the guard file (all 27 shared functions
+# plus the 7 shared constants pinned loud below).
 # round-15 redirect-prefix redefinition cells (neg, hole-fixes with
 # execution proofs): redirect/fd-brace/fd-dup-prefixed eval and
 # redirect-prefixed mapfile (the pre-fix gates spell no leading
@@ -1598,6 +1687,23 @@ def resolved(s):
 # coproc-subshell redefinition (runs in a subshell, never rebinds the
 # parent), the double-nested escaped redefinition, and the option-text
 # /bare-arithmetic/value-copy/bare-nameref non-rebindings.
+# round-16 wrapper/option cells, variable-call side (neg, hole-fixes
+# with execution proofs): quoted/quoted-option/quote-split wrapper
+# words, wrapper-option redirects, xargs -e/-i/--eof/-0n1, sudo
+# long/classic/D forms, timeout abbreviations, quoted find-exec
+# (lock-in), quoted stdbuf, sudo shell-mode and eval-nested sudo
+# shell-mode (fail-closed); invalid timeout/taskset forms and the escaped
+# depth-2 eval-trap-eval shape stay silent with pins (residuals);
+# round-16 redefinition cells (neg, hole-fixes with execution
+# proofs): fd-dup-prefixed eval/trap/split words (fd-alloc-dup is a
+# lock-in), interior-redirect eval/trap/fd/fd-alloc words, and
+# env-prefixed commands nested in single-quoted payloads (single,
+# double, and trap-outer); bare-dup/bare-redirect/split-span shapes
+# stay silent with pins (shell syntax errors, never executable);
+# scan-crash propagation (neg): the var scan must exit 2 on an
+# unscannable target (must_reject and clean-case children already
+# fail loud on crashes; cmp_crash_case and stray_crash_case pin the
+# other judges).
 SEPS = set(";|&(){}:")
 def bq_spans(line):
     spans = []
@@ -1851,10 +1957,199 @@ def is_var_text(t):
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 REDIR = re.compile(r"^(?:[0-9]*<<<|[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*<(?![<])|[0-9]*[>&]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}(?:<<<|<<-?|<>|<(?!<)|>>?|[>&]))")
 STRIP_ALWAYS = ("builtin", "coproc")
+def _long_opt(word, table):
+    # GNU long-option resolution against {name: takes_value}: `--sig=KILL`
+    # resolves to --signal, `--user root` to --user with a separate
+    # value, `--eof=X` to --eof with an attached value. Returns
+    # (name, value, need_separate) or None when the word is not a long
+    # option, matches nothing, or is ambiguous (`--e` could be --eof or
+    # --exit): the shell would fail or misparse there, so the caller
+    # ends its prefix run clean. `=` with an empty value counts as no
+    # value (`--eof=` disables); a separate word is consumed only when
+    # the option takes a value and none was attached.
+    if not word.startswith("--") or word == "--":
+        return None
+    body = word[2:]
+    if "=" in body:
+        stem, eqval = body.split("=", 1)
+        attached = True
+    else:
+        stem, eqval, attached = body, None, False
+    cands = [n for n in table if n.startswith(stem)]
+    if len(cands) != 1:
+        return None
+    name = cands[0]
+    if not table[name]:
+        if attached:
+            return None
+        return name, None, False
+    if attached:
+        return name, eqval, False
+    return name, None, True
+def _skip_redirs(r2):
+    # Skip one shell redirect prefix unit the way the shell reads it:
+    # an op (`>`, `2>`, `>>`, `<<<`, `>&`, `2>&1`, `<>`, `&>`, ...),
+    # an fd-allocation target (`{fd}>file`, `{fd}<>file`), or a bare
+    # fd-dup target (`&1`), each with its optional single source word
+    # (quoted, split, or compound — read as one word exactly like the
+    # shell), or a process substitution (`<(...)`, `>(...)`) with
+    # balanced quotes and parens. Returns the remainder, or None when
+    # no complete redirect unit leads: the caller leaves its text
+    # alone then, so an incomplete redirect never hides a command.
+    s = r2.lstrip(" \t")
+    m = re.match(
+        r"^([0-9]*<>|[0-9]*>>?|[0-9]*<<<|[0-9]*<<-?|[0-9]*<<?|[0-9]*>|&>>?|>&[0-9-]*|<&[0-9-]*|[0-9]+>&[0-9-]*|[0-9]+<&[0-9-]*)",
+        s)
+    if m:
+        s = s[m.end():].lstrip(" \t")
+        op = m.group(1)
+        if op.startswith("&"):
+            w, kj = read_word_raw(s, 0)
+            if not w:
+                return None
+            return s[kj:].lstrip(" \t")
+        if re.match(r"^&[0-9-]*", s):
+            return re.sub(r"^&[0-9-]*", "", s).lstrip(" \t")
+        if s.startswith("<(") or s.startswith(">("):
+            depth = 1
+            k = 2
+            qq = ""
+            n2 = len(s)
+            while k < n2:
+                ch = s[k]
+                if qq:
+                    if ch == "\\" and k + 1 < n2:
+                        k += 2
+                    elif ch == qq:
+                        qq = ""
+                        k += 1
+                    else:
+                        k += 1
+                elif ch == "\\" and k + 1 < n2:
+                    k += 2
+                elif ch == "'" or ch == '"':
+                    qq = ch
+                    k += 1
+                elif ch == "(":
+                    depth += 1
+                    k += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                    k += 1
+                else:
+                    k += 1
+            else:
+                return None
+            return s[k + 1:].lstrip(" \t")
+        w, kj = read_word_raw(s, 0)
+        if not w:
+            return None
+        return s[kj:].lstrip(" \t")
+    m = re.match(r"^\{[A-Za-z_][A-Za-z0-9_]*\}[0-9]*(<>|>>?|<<-?|<<<|<|>|&>>?|>&[0-9-]*|<&[0-9-]*)", s)
+    if m:
+        rest = s[m.end():].lstrip(" \t")
+        if re.match(r"^(&>>?|>&[0-9-]*|<&[0-9-]*)$", m.group(1)):
+            return rest
+        w, kj = read_word_raw(rest, 0)
+        if not w:
+            return None
+        return rest[kj:].lstrip(" \t")
+    return None
+def _skip_all_redirs(r2):
+    # Every leading redirect prefix unit, in a row: wrappers accept
+    # redirects between their word, their options, and their operand
+    # (`timeout >f -k5`, `-k5 >f bash`), and each skips exactly like
+    # the shell. An incomplete trailing redirect stops the skip, so
+    # the caller judges the remainder instead of hiding the command.
+    while True:
+        nr = _skip_redirs(r2)
+        if nr is None or nr == r2:
+            return r2
+        r2 = nr
+def _norm_opt(rest):
+    # One in-place normalization for an option word: a quoted,
+    # split, or backslash-escaped spelling of a single `-`-led word
+    # (`"-k5"`, `-"v"`, `\-n`) rewrites to its dequoted form so the
+    # unchanged option regexes below match it. Only single words
+    # starting with `-` rewrite: quoted redirects (`">"`), values,
+    # and data never do, and a dequoted form holding whitespace
+    # (`"-k 5"`) is left alone for the value logic to consume.
+    lead = rest[:len(rest) - len(rest.lstrip(" \t"))]
+    rs = rest[len(lead):]
+    if not rs:
+        return rest
+    w, k = read_word_raw(rs, 0)
+    if not w or (w[0] != "'" and w[0] != '"' and w[0] != "\\"):
+        return rest
+    dw, _ = analyze_word(ansidecode(w))
+    if not dw or not dw.startswith("-") or any(c in dw for c in " \t"):
+        return rest
+    return lead + dw + rs[k:]
+def _split_words(text):
+    # Whitespace-split honoring quotes: the `env -S` string becomes
+    # argv words exactly like the shell splits them (quoted spans
+    # stay whole; separators stay inside words for the code judge).
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        w, k = read_word_raw(text, i)
+        if not w:
+            break
+        dw, _ = analyze_word(ansidecode(w))
+        out.append(dw if dw else w)
+        i = k
+    return out
+def _long_step(rest, table, vpat=None, optonly=()):
+    # One GNU long option at the head of rest: unambiguous-prefix
+    # resolution through _long_opt (`--sig=KILL` is --signal), with
+    # an attached `=value` or a separate value word consumed when
+    # the option takes one. Returns the new rest, or None when no
+    # long option leads or its value is missing/invalid: the shell
+    # fails there, so the caller ends its prefix run clean. A value
+    # pattern (vpat) validates numeric operands the way the old
+    # exact regexes did; callers without one stay as lenient as
+    # their spaced forms already are. Names in optonly (xargs
+    # `--eof`) take an attached `=value` only and never a separate
+    # word: a separate word after them is the command, exactly
+    # like the shell.
+    rs = rest.lstrip(" \t")
+    w, k = read_word_raw(rs, 0)
+    if not w:
+        return None
+    dw, _ = analyze_word(ansidecode(w))
+    r = _long_opt(dw or "", table)
+    if r is None:
+        return None
+    name, val, need = r
+    tail = rs[k:]
+    pat = (vpat or {}).get(name)
+    if val is not None:
+        if pat is not None and not re.fullmatch(pat, val):
+            return None
+        return tail
+    if name in optonly:
+        return tail
+    if need:
+        rv = tail.lstrip(" \t")
+        if not rv or rv[0] in ";|&(){}":
+            return None
+        vw, kj = read_word_raw(rv, 0)
+        if pat is not None and not re.fullmatch(pat, vw):
+            return None
+        return rv[kj:]
+    return tail
 def _short_cluster(r2, flags, args, allow_eq=False, vpat=None,
                    optargs=()):
     # One short-option cluster for the shared wrapper prefix core:
-    # r2 starts just after the leading `-`. Flag letters continue,
+    # r2 starts just after the leading `-`. Flag letters continue
+    # (digits included: xargs `-0` is a flag, so `-0n1` must parse),
     # an argument letter consumes the rest of its cluster word as
     # an attached value (validated against vpat when one is given
     # for that letter) or — when the cluster ends there — `=value`
@@ -1869,7 +2164,7 @@ def _short_cluster(r2, flags, args, allow_eq=False, vpat=None,
     # validation lives in vpat, so callers that never validated
     # (timeout durations, sudo names) stay exactly as lenient as
     # their spaced forms already are.
-    m = re.match(r"^([A-Za-z]+)", r2)
+    m = re.match(r"^([A-Za-z0-9]+)", r2)
     if not m:
         return None
     letters = m.group(1)
@@ -1923,15 +2218,29 @@ def strip_prefixes(seg, extra_segs):
         if m:
             seg = s[m.end():]
             continue
-        if s[0] == chr(39) or (s[0] == "\\" and len(s) > 1):
-            return s
-        if s[0] == "\"":
+        # Quoted, split, or backslash-escaped head words that name a
+        # command or a quoting-transparent builtin execute identically
+        # to bare ones, so they normalize to the bare form and the
+        # unchanged branches below judge them: `"timeout"`, `'sudo'`,
+        # `time"out"`, `\timeout` enter the same branches as bare
+        # words. Reserved words are excluded on purpose: a quoted
+        # keyword (`"if"`, `"for"`) is a command lookup, not syntax
+        # (`"time"` still strips: the keyword and /usr/bin/time both
+        # execute the operand). Anything else quoted (`"FOO=1"`,
+        # `">"`, `";"`)
+        # stays opaque exactly as before, since quotes change the
+        # meaning there. Bare words (raw spelling equal to the
+        # dequoted form) skip this block untouched.
+        hw, _ = read_word_raw(s, 0)
+        if hw and (hw[0] == "'" or hw[0] == '"' or hw[0] == "\\" or '"' in hw or "'" in hw):
             w, j = read_word_raw(s, 0)
-            d, lv = analyze_word(w)
-            if d in STRIP_ALWAYS or d == "time":
-                seg = s[j:]
-                continue
-            return s
+            if w:
+                d, _ = analyze_word(ansidecode(w))
+                if w != d and (d in STRIP_ALWAYS or d in WRAPPERS or d in ("time", "command", "exec", "builtin")):
+                    seg = d + s[j:]
+                    continue
+                if w[0] == "'" or w[0] == '"' or w[0] == "\\":
+                    return s
         m = re.match(r"^time(?=\s|$)", s)
         if m:
             rest = s[m.end():]
@@ -1958,6 +2267,7 @@ def strip_prefixes(seg, extra_segs):
             # option (`-v`/`-V` in the cluster) means the rest is never
             # executed, so leave the word for the clean path.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
                 om = re.match(r"^[ \t]+(-[A-Za-z]+)(?=[ \t]|$)", rest)
                 if not om:
                     break
@@ -1976,6 +2286,7 @@ def strip_prefixes(seg, extra_segs):
             # separate argv0 name, and --. Anything else ends the
             # prefix run; the main loop judges the command word.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
                 om = re.match(r"^[ \t]+-(c|l)+(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
@@ -2000,15 +2311,24 @@ def strip_prefixes(seg, extra_segs):
         if m:
             rest = s[m.end():]
             # timeout options (bare flags, -s/--signal and -k/
-            # --kill-after with separate or `=` values), then `--`,
-            # then the mandatory duration word; the remainder really
-            # runs and is judged normally.
+            # --kill-after with separate or `=` values, each long
+            # resolved through unambiguous prefixes so `--sig=KILL`
+            # behaves like --signal), then `--`, then the mandatory
+            # duration word; the remainder really runs and is judged
+            # normally.
             while True:
-                om = re.match(r"^[ \t]+(--preserve-status|--foreground|--verbose|-v)(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"preserve-status": False,
+                                       "foreground": False,
+                                       "verbose": False,
+                                       "signal": True,
+                                       "kill-after": True})
+                if lr is not None:
+                    rest = lr
                     continue
-                om = re.match(r"^[ \t]+(-s|--signal|-k|--kill-after)(=([^ \t;&|(){}]+))?(?=[ \t]|$)", rest)
+                # Short -s/-k only here (longs resolve above, including
+                # abbreviations); clusters follow below.
+                om = re.match(r"^[ \t]+(-s|-k)(=([^ \t;&|(){}]+))?(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     if not om.group(2):
@@ -2045,7 +2365,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rs[k:].lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2054,21 +2374,17 @@ def strip_prefixes(seg, extra_segs):
         if m:
             rest = s[m.end():]
             # -n with separate, `=` or glued value, --adjustment
-            # likewise, and compat `-N`; the remainder really runs.
+            # likewise (unambiguous prefixes resolve too), and compat
+            # `-N`; the remainder really runs.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"adjustment": True})
+                if lr is not None:
+                    rest = lr
+                    continue
                 # `-n-5` runs (verified): the adjustment may be
                 # negative, attached or separate.
                 om = re.match(r"^[ \t]+-n(-?[0-9]+)?(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
-                    if not om.group(1):
-                        rs = rest.lstrip(" \t")
-                        if not rs or rs[0] in ";|&(){}":
-                            break
-                        _, k = read_word_raw(rs, 0)
-                        rest = rs[k:]
-                    continue
-                om = re.match(r"^[ \t]+--adjustment(=[^ \t;&|(){}]+)?(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     if not om.group(1):
@@ -2090,7 +2406,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2103,12 +2419,32 @@ def strip_prefixes(seg, extra_segs):
             # unchanged. Only a shell (or a further wrapper/env chain)
             # continues: sudo cannot run builtins, so a builtin word
             # here provably fails instead of executing.
+            # The scan judges the text against sudo's documented
+            # option grammar (any implementation), not the CI
+            # runner's own sudo: a flag the runner rejects still
+            # strips when classic sudo runs it (`-D`/`--chdir`,
+            # `-R`/`--chroot`, `-r`, `-t`, `-T`, `-C` all execute
+            # elsewhere), and only options invalid everywhere stay
+            # clean (`-c`, `-a`, `-P` exist on no sudo). Describe,
+            # list, and edit options (`-V -K -v -l -h -U -e`,
+            # `--version`, `--help`, ...) end the run clean.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, _SUDO_LONGS)
+                if lr is not None:
+                    rest = lr
+                    continue
                 om = re.match(r"^[ \t]+(-E|-n|-H)(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     continue
-                om = re.match(r"^[ \t]+(-u|-g)(?=[ \t]|$)", rest)
+                # Value options with a separate word: -u/-g (user,
+                # group), -p (prompt), -D (chdir), -R (chroot), -r
+                # (role), -t (type), -T (command timeout), -C
+                # (close-from). Each runs the command on classic
+                # sudo, so each strips here even though this image's
+                # sudo-rs rejects several of them (pinned).
+                om = re.match(r"^[ \t]+(-u|-g|-p|-D|-R|-r|-t|-T|-C)(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     rs = rest.lstrip(" \t")
@@ -2117,27 +2453,24 @@ def strip_prefixes(seg, extra_segs):
                     _, k = read_word_raw(rs, 0)
                     rest = rs[k:]
                     continue
-                om = re.match(r"^[ \t]+--(user|group)=[^ \t;&|(){}]+(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
-                    continue
-                # Short-option clusters (verified on this image's
-                # sudo-rs: `-uroot`, `-A`, `-b`, `-S`, `-k`,
-                # `-nuroot` all run the command): `-E -n -H -A
-                # -b -S -k` are bare run-through flags; `-u -g
-                # -p` take the rest of the cluster as an attached
-                # value or the next word. Anything else ends the
-                # prefix run clean: `-V`/`-K` exit or refuse with a
-                # command, `-v`/`-l` refuse or only list, `-s`/`-i`
-                # are shell modes the dispatch judge owns, `-e`
-                # edits without executing, and the classic-sudo
-                # leftovers (`-h -U -R -r -t -T -C -D -a -P`)
-                # are invalid options here that run nothing.
+                # Short-option clusters: `-E -n -H -A -b -S -k`
+                # are bare run-through flags; `-u -g -p -D -R -r
+                # -t -T -C` take the rest of the cluster as an
+                # attached value or the next word. Anything else
+                # ends the prefix run clean: `-V`/`-K` exit or
+                # refuse with a command, `-v`/`-l` refuse or only
+                # list, `-s`/`-i` are shell modes the dispatch
+                # judge owns, `-e` edits without executing, `-h`
+                # helps, `-U` lists only, and `-c`/`-a`/`-P` are
+                # invalid everywhere and run nothing.
                 om = re.match(r"^[ \t]+-(?![-])", rest)
                 if om:
                     cr = _short_cluster(rest[om.end():], "EnHAbSk",
                                         {"u": True, "g": True,
-                                         "p": True})
+                                         "p": True, "D": True,
+                                         "R": True, "r": True,
+                                         "t": True, "T": True,
+                                         "C": True})
                     if cr is None:
                         break
                     rest = cr
@@ -2168,7 +2501,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2176,17 +2509,20 @@ def strip_prefixes(seg, extra_segs):
         m = re.match(r"^find(?=\s|$)", s)
         if m:
             rest = s[m.end():]
-            # Skip find predicates until a raw -exec/-execdir;
-            # quoted spellings are data, not the action. Only a shell
-            # (or wrapper/env chain) continues: find execs externals,
-            # so a builtin word here provably fails (verified rc=127).
+            # Skip find predicates until an -exec/-execdir word in any
+            # spelling: find matches the dequoted word, so quoted
+            # spellings (`'-exec'`, `-''exec`) are the action too.
+            # Only a shell (or wrapper/env chain) continues: find
+            # execs externals, so a builtin word here provably fails
+            # (verified rc=127).
             found = False
             while True:
                 rs = rest.lstrip(" \t")
                 if not rs or rs[0] in ";|&(){}":
                     break
                 w, k = read_word_raw(rs, 0)
-                if w == "-exec" or w == "-execdir":
+                dw, _ = analyze_word(ansidecode(w))
+                if dw == "-exec" or dw == "-execdir":
                     rest = rs[k:]
                     found = True
                     break
@@ -2196,7 +2532,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2209,23 +2545,20 @@ def strip_prefixes(seg, extra_segs):
             # fails): only a shell (or wrapper/env chain) continues;
             # anything else ends the prefix run and is judged as-is.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"output": True, "error": True,
+                                       "input": True},
+                                vpat={"output": r"[0-9]+[KM]?|[LM]",
+                                      "error": r"[0-9]+[KM]?|[LM]",
+                                      "input": r"[0-9]+[KM]?|[LM]"})
+                if lr is not None:
+                    rest = lr
+                    continue
                 om = re.match(r"^[ \t]+(-[oei])([0-9]+[KM]?|[LM])?(?=[ \t]|$)", rest)
                 if om:
                     if om.group(2) is not None:
                         rest = rest[om.end():]
                         continue
-                    rv = rest[om.end():].lstrip(" \t")
-                    vm = re.match(r"^([0-9]+[KM]?|[LM])(?=[ \t]|$)", rv)
-                    if not vm:
-                        break
-                    rest = rv[vm.end():]
-                    continue
-                om = re.match(r"^[ \t]+--(output|error|input)=([0-9]+[KM]?|[LM])(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
-                    continue
-                om = re.match(r"^[ \t]+--(output|error|input)(?=[ \t]|$)", rest)
-                if om:
                     rv = rest[om.end():].lstrip(" \t")
                     vm = re.match(r"^([0-9]+[KM]?|[LM])(?=[ \t]|$)", rv)
                     if not vm:
@@ -2240,7 +2573,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2259,9 +2592,10 @@ def strip_prefixes(seg, extra_segs):
             # nonexistent --force (verified: "unrecognized option",
             # rc 1) likewise never runs anything.
             while True:
-                om = re.match(r"^[ \t]+(--wait|--fork)(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"wait": False, "fork": False})
+                if lr is not None:
+                    rest = lr
                     continue
                 # Short-option clusters (verified: `setsid -wf cmd`
                 # and `setsid -fw cmd` both run the command): every
@@ -2280,7 +2614,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2290,14 +2624,17 @@ def strip_prefixes(seg, extra_segs):
             rest = s[m.end():]
             # nohup immunizes the command against hangup and runs it:
             # only a shell (or wrapper/env chain) continues; anything
-            # else is judged as-is.
+            # else is judged as-is. Redirects between nohup, `--`,
+            # and the operand strip through the loop-bottom REDIR
+            # rule, so only `--` is consumed here.
+            rest = _skip_all_redirs(rest)
             dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
             if dm:
                 rest = rest[dm.end():]
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2311,6 +2648,14 @@ def strip_prefixes(seg, extra_segs):
             # that fails to parse fails ionice itself, so misconsuming
             # one still ends clean.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"class": True,
+                                       "classdata": True},
+                                vpat={"class": r"[0-3]",
+                                      "classdata": r"[0-7]"})
+                if lr is not None:
+                    rest = lr
+                    continue
                 om = re.match(r"^[ \t]+(-c)([0-3])?(?=[ \t]|$)", rest)
                 if om:
                     if om.group(2) is not None:
@@ -2346,18 +2691,6 @@ def strip_prefixes(seg, extra_segs):
                 if om:
                     rest = rest[om.end():]
                     continue
-                om = re.match(r"^[ \t]+--(class|classdata)=([0-9]+)(?=[ \t]|$)", rest)
-                if om:
-                    rest = rest[om.end():]
-                    continue
-                om = re.match(r"^[ \t]+--(class|classdata)(?=[ \t]|$)", rest)
-                if om:
-                    rv = rest[om.end():].lstrip(" \t")
-                    vm = re.match(r"^([0-9]+)(?=[ \t]|$)", rv)
-                    if not vm:
-                        break
-                    rest = rv[vm.end():]
-                    continue
                 om = re.match(r"^[ \t]+--pid=([0-9]+)(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
@@ -2370,7 +2703,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2390,6 +2723,17 @@ def strip_prefixes(seg, extra_segs):
             # would hide a real execution failure).
             seen_list = False
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lw, _ = read_word_raw(rest.lstrip(" \t"), 0)
+                lw, _ = analyze_word(ansidecode(lw or ""))
+                lr = _long_step(rest, {"cpu-list": True,
+                                       "all-tasks": False},
+                                vpat={"cpu-list": r"[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*"})
+                if lr is not None:
+                    rest = lr
+                    if (lw or "").startswith("--c"):
+                        seen_list = True
+                    continue
                 # Short-option cluster ending in -c (`-ac`, verified:
                 # `taskset -ac 0 cmd` runs): identical to `-a -c`, so
                 # rewrite it to the separate form and re-enter the
@@ -2475,7 +2819,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2493,6 +2837,47 @@ def strip_prefixes(seg, extra_segs):
             # prefix run and is judged as-is.
             def _flock_opts(rv):
                 while True:
+                    rv = _norm_opt(" " + _skip_all_redirs(rv))
+                    # --command (and its unambiguous prefixes) captures
+                    # its code like the separate -c form, in `=` and
+                    # separate spellings; handled before the generic
+                    # long step so the code word is not lost.
+                    fw, fk = read_word_raw(rv.lstrip(" \t"), 0)
+                    fw, _ = analyze_word(ansidecode(fw or ""))
+                    if (fw or "").split("=", 1)[0] in ("--command",
+                                                       "--comman",
+                                                       "--comma",
+                                                       "--comm",
+                                                       "--com"):
+                        tail = rv.lstrip(" \t")[fk:]
+                        if "=" in (fw or ""):
+                            code = (fw or "").split("=", 1)[1]
+                            if not code:
+                                return None
+                        else:
+                            cw = tail.lstrip(" \t")
+                            if not cw or cw[0] in ";|&(){}":
+                                return None
+                            code, kj = read_word_raw(cw, 0)
+                            tail = cw[kj:]
+                        extra_segs.append((code, True))
+                        rv = tail
+                        continue
+                    lr = _long_step(rv, {"shared": False,
+                                         "exclusive": False,
+                                         "unlock": False,
+                                         "nonblock": False,
+                                         "close": False,
+                                         "verbose": False,
+                                         "fcntl": False,
+                                         "no-fork": False,
+                                         "timeout": True,
+                                         "conflict-exit-code": True},
+                                    vpat={"timeout": r"[0-9]+",
+                                          "conflict-exit-code": r"[0-9]+"})
+                    if lr is not None:
+                        rv = lr
+                        continue
                     # Short-option clusters (`-xn`, `-xw 5`, `-w5`):
                     # pure no-argument flags consume; a cluster with
                     # `-w`/`-E` consumes its attached digits or the
@@ -2578,7 +2963,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2590,7 +2975,7 @@ def strip_prefixes(seg, extra_segs):
                 rs = rest.lstrip(" \t")
                 if rs:
                     w, _ = read_word_raw(rs, 0)
-                    d, _ = analyze_word(w)
+                    d, _ = analyze_word(ansidecode(w))
                     if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                         seg = rs
                         continue
@@ -2603,6 +2988,28 @@ def strip_prefixes(seg, extra_segs):
             # wrapper/env chain) continues; anything else ends the
             # prefix run and is judged as-is.
             while True:
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                lr = _long_step(rest, {"null": False,
+                                       "open-tty": False,
+                                       "verbose": False,
+                                       "exit": False,
+                                       "no-run-if-empty": False,
+                                       "delimiter": True,
+                                       "replace": True,
+                                       "arg-file": True,
+                                       "max-args": True,
+                                       "max-procs": True,
+                                       "max-lines": True,
+                                       "max-chars": True,
+                                       "eof": True},
+                                vpat={"max-args": r"[0-9]+",
+                                      "max-procs": r"[0-9]+",
+                                      "max-lines": r"[0-9]+",
+                                      "max-chars": r"[0-9]+"},
+                                optonly=("eof",))
+                if lr is not None:
+                    rest = lr
+                    continue
                 om = re.match(r"^[ \t]+(-[0ortx]|--null|--open-tty|--verbose|--exit|--no-run-if-empty)(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
@@ -2650,11 +3057,16 @@ def strip_prefixes(seg, extra_segs):
                 # `-s100`, `-d,`, `-Ix`, `-Efoo`, `-efoo`,
                 # `-rn1` all run the payload): `0 o r t x` are
                 # bare flags; `n P L s` take a number (attached
-                # or separate, validated as before), `d I a E e`
-                # take a word, `-l` (deprecated) an optional
-                # attached number. Anything else ends the prefix
-                # run clean — an invalid xargs option (like a
-                # `-p` with no tty in CI) runs nothing.
+                # or separate, validated as before), `d I a E`
+                # take a word, `-e`/`-l` take an optional attached
+                # value only (a separate word after `-e` is the
+                # command, verified: `xargs -e bash` runs bash),
+                # `-i` is a bare flag with an optional attached
+                # replace-string (`-iSTR` belongs to -i, while a
+                # separate word after `-i` is the command).
+                # Anything else ends the prefix run clean — an
+                # invalid xargs option (like a `-p` with no tty
+                # in CI) runs nothing.
                 om = re.match(r"^[ \t]+-(?![-])", rest)
                 if om:
                     cr = _short_cluster(
@@ -2662,11 +3074,11 @@ def strip_prefixes(seg, extra_segs):
                         {"n": True, "P": True, "L": True,
                          "s": True, "d": True, "I": True,
                          "a": True, "E": True, "e": True,
-                         "l": True},
+                         "l": True, "i": True},
                         vpat={"n": r"[0-9]+", "P": r"[0-9]+",
                               "L": r"[0-9]+", "s": r"[0-9]+",
                               "l": r"[0-9]*"},
-                        optargs=("l",))
+                        optargs=("l", "e", "i"))
                     if cr is None:
                         break
                     rest = cr
@@ -2679,7 +3091,7 @@ def strip_prefixes(seg, extra_segs):
             rs = rest.lstrip(" \t")
             if rs:
                 w, _ = read_word_raw(rs, 0)
-                d, _ = analyze_word(w)
+                d, _ = analyze_word(ansidecode(w))
                 if d.rsplit("/", 1)[-1] in SHELLS or d in WRAPPERS:
                     seg = rs
                     continue
@@ -2692,12 +3104,19 @@ def strip_prefixes(seg, extra_segs):
             # with separate values, --null/--ignore-environment without)
             # then NAME=assignments, which the main loop consumes next.
             while True:
-                sm = re.match(r"^[ \t]+(-S|--split-string)", rest)
+                rest = _norm_opt(" " + _skip_all_redirs(rest))
+                sm = re.match(r"^[ \t]+(-S|--split-string|--split-strin|--split-stri|--split-str|--split-st|--split-s|--split|--spli|--spl|--sp)", rest)
                 if sm is not None:
                     # --split-string carries a whole command line: judge
-                    # it as code instead of dropping it silently. The
-                    # value is one shell word (quoted values may nest
-                    # the other quote kind, so read it; don't pre-split).
+                    # its words as code instead of dropping them
+                    # silently. The value is one shell word (quoted
+                    # values may nest the other quote kind, so read it;
+                    # don't pre-split). The words become argv: each is
+                    # judged, and when the first names a command (not
+                    # an option or assignment) the words after -S
+                    # belong to that command, so the value word is
+                    # requeued ahead and option parsing stops instead
+                    # of eating `-c`/operands as env options.
                     rv = rest[sm.end():]
                     if rv.startswith("="):
                         rv = rv[1:]
@@ -2719,7 +3138,10 @@ def strip_prefixes(seg, extra_segs):
                     dqv = outer_dequote(wv)
                     if dqv is not None:
                         wv = dqv
-                    extra_segs.append((wv, True))
+                    sw = _split_words(wv)
+                    if sw and not sw[0].startswith("-") and not sw[0].startswith("+") and not ASSIGN.match(sw[0]):
+                        rest = " " + wv + rest
+                        break
                     continue
 
                 om = re.match(r"^[ \t]+(-[A-Za-z]+|--[A-Za-z0-9-]+)(=[^ \t;&|(){}]+)?(?=[ \t]|$)", rest)
@@ -2923,6 +3345,10 @@ def trap_action_word(tseg):
     r = tseg[4:].lstrip(" \t")
     if r.startswith("--") and (len(r) == 2 or r[2] in " \t"):
         r = r[2:].lstrip(" \t")
+    # Redirect prefixes between the trap word and its action
+    # (`trap >f 'action'`) do not hide the action: skip them the
+    # way the shell does before reading the action word.
+    r = _skip_all_redirs(r)
     if not r or r[0] == "-" or r.startswith("''") or r.startswith('""'):
         return None
     w, _ = read_word_raw(r, 0)
@@ -2930,41 +3356,56 @@ def trap_action_word(tseg):
         return None
     return w
 def sudo_shell_mode(core):
-    # `sudo -s`/`-i` (anywhere among sudo options) starts a shell
-    # whose code comes from invisible stdin, or runs arguments
-    # through a shell. The line scan cannot judge it, so dispatch
-    # fails loud. Describe-only options run nothing and stay clean.
+    # `sudo -s`/`-i`/`--shell`/`--login` (anywhere among sudo
+    # options) starts a shell whose code comes from invisible stdin,
+    # or runs arguments through a shell. The line scan cannot judge
+    # it, so dispatch fails loud. Describe-only options run nothing
+    # and stay clean. The option vocabulary mirrors the strip
+    # branch through the shared _SUDO_* tables, so the two never
+    # skew: a value option one side consumes is invisible to the
+    # other side's shell-mode search in exactly the same way.
     s = core.lstrip(" \t")
     if s != "sudo" and not s.startswith("sudo ") and not s.startswith("sudo\t"):
         return False
     rest = s[4:]
     while True:
+        rest = _norm_opt(" " + _skip_all_redirs(rest))
         rs = rest.lstrip(" \t")
         if not rs or rs[0] in ";|&(){}":
             return False
         w, k = read_word_raw(rs, 0)
-        if w == "-s" or w == "-i":
+        dw, _ = analyze_word(ansidecode(w))
+        if dw in ("-s", "-i", "--shell", "--login", "--sh",
+                  "--she", "--shel"):
             return True
-        if w in ("-V", "-h", "-l", "--version", "--help") or w == "--":
+        if dw in ("-V", "-h", "-l", "--version", "--help") or dw == "--":
             return False
-        if w in ("-E", "-n", "-H"):
+        if dw in ("-E", "-n", "-H"):
             rest = rs[k:]
             continue
-        if w == "-u" or w == "-g":
+        if dw in ("-u", "-g", "-p", "-D", "-R", "-r", "-t", "-T", "-C"):
             rest2 = rs[k:].lstrip(" \t")
             if not rest2 or rest2[0] in ";|&(){}":
                 return False
             _, k2 = read_word_raw(rest2, 0)
             rest = rest2[k2:]
             continue
-        if w.startswith("--user=") or w.startswith("--group="):
+        # Attached values (`-D/tmp`, `-uroot`): the value belongs to
+        # the option, so a shell mode after it (`-s`) is still found.
+        # Without this, `sudo -D/tmp -s` would sail through silent
+        # while really starting a shell.
+        if re.match(r"^-(u|g|p|D|R|r|t|T|C)(.+)$", dw or ""):
             rest = rs[k:]
             continue
-        if re.match(r"^--[A-Za-z0-9-]+$", w):
+        lr = _long_step(rs, _SUDO_LONGS)
+        if lr is not None:
+            rest = lr
+            continue
+        if re.match(r"^--[A-Za-z0-9-]+$", dw or ""):
             rest = rs[k:]
             continue
-        if re.match(r"^-[A-Za-z]+$", w):
-            if "s" in w[1:] or "i" in w[1:]:
+        if re.match(r"^-[A-Za-z]+$", dw or ""):
+            if "s" in dw[1:] or "i" in dw[1:]:
                 return True
             rest = rs[k:]
             continue
@@ -2993,6 +3434,19 @@ def alias_values(core):
 SHELLS = ("bash", "sh", "dash", "ksh", "zsh")
 WRAPPERS = ("env", "timeout", "nice", "sudo", "stdbuf", "setsid",
             "nohup", "ionice", "taskset", "flock", "xargs", "find")
+# Shared sudo long-option table (name: takes_value), used by both
+# the strip branch and the shell-mode dispatch judge so the two
+# never skew. Shell modes (--shell/--login) are deliberately
+# absent: both sides refuse to strip through them, and the dispatch
+# judge fails loud on them instead.
+_SUDO_LONGS = {"user": True, "group": True, "prompt": True,
+               "chdir": True, "chroot": True, "role": True,
+               "type": True, "command-timeout": True,
+               "other-user": True, "setenv": True,
+               "login-class": True, "askpass": False,
+               "background": False, "preserve-env": False,
+               "set-home": False, "non-interactive": False,
+               "stdin": False}
 def shellcode_arg(core):
     # Extract the `-c` code string of an explicit subshell re-entry
     # (`bash -c '...'`, `sh -lc '...'`, attached `-c'...'`, shell paths
@@ -3006,7 +3460,7 @@ def shellcode_arg(core):
     # stdins have no visible code and fail closed instead of silence.
     s = core.lstrip(" \t")
     w, j = read_word_raw(s, 0)
-    d, _ = analyze_word(w)
+    d, _ = analyze_word(ansidecode(w))
     if d.rsplit("/", 1)[-1] not in SHELLS:
         return None
     rest = s[j:].lstrip(" \t")
@@ -3516,6 +3970,42 @@ EOF
     "$(printf 'run: eval \x27>f %cPC_CALL \"a\"\x27' '$')"
   var_probe_case "trap fd-dup-prefixed call is rejected" \
     "$(printf 'run: trap \x272>&1 %cPC_CALL \"a\"\x27 EXIT' '$')"
+  # Round-16 wrapper/option cells (hole-fixes: the pre-fix scan has no
+  # branch for these spellings and exits 0; post-fix each strips to
+  # the shell and exits 1; the quoted find-exec shape is a lock-in
+  # with both scans rejecting it). Each shape below was executed
+  # locally to prove the wrapped shell really runs (sudo shapes with
+  # a binary, since shell functions do not survive sudo).
+  var_probe_case "quoted wrapper word shell call is rejected" \
+    "$(printf 'run: "timeout" -k5 10 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "quoted wrapper option shell call is rejected" \
+    "$(printf 'run: timeout "-k5" 10 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "quote-split wrapper word shell call is rejected" \
+    "$(printf 'run: time"out" -k5 10 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "wrapper-option redirect shell call is rejected" \
+    "$(printf 'run: timeout >f -k5 10 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "xargs short-flag shell call is rejected" \
+    "$(printf 'run: echo x | xargs -e bash -c \x27%cPC_CALL \x22a\x22\x27 _' '$')"
+  var_probe_case "xargs insert-flag shell call is rejected" \
+    "$(printf 'run: echo x | xargs -i bash -c \x27%cPC_CALL \x22a\x22\x27 _' '$')"
+  var_probe_case "xargs long-eof shell call is rejected" \
+    "$(printf 'run: echo x | xargs --eof=e bash -c \x27%cPC_CALL \x22a\x22\x27 _' '$')"
+  var_probe_case "xargs attached-cluster shell call is rejected" \
+    "$(printf 'run: printf a | xargs -0n1 bash -c \x27%cPC_CALL \x22a\x22\x27 _' '$')"
+  var_probe_case "sudo long-user shell call is rejected" \
+    "$(printf 'run: sudo --user root bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "sudo classic-D shell call is rejected" \
+    "$(printf 'run: sudo -D/tmp bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "timeout abbreviated long shell call is rejected" \
+    "$(printf 'run: timeout --sig=KILL 5 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "quoted find-exec shell call is rejected" \
+    "$(printf 'run: find /tmp -maxdepth 0 -exec "bash" -c \x27%cPC_CALL \x22a\x22\x27 _ \\;' '$')"
+  var_probe_case "sudo shell-mode shell call is rejected" \
+    "$(printf 'run: sudo --shell \x27eval %cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "eval-nested sudo shell-mode call is rejected" \
+    "$(printf 'run: eval \x27sudo --shell %cPC_CALL \x22a\x22\x27' '$')"
+  var_probe_case "quoted stdbuf shell call is rejected" \
+    "$(printf 'run: "stdbuf" -o0 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
   # Boundary pin (expects exit 0, passes pre- and post-fix): a direct
   # assignment carries no invocation marker, so the residual stays
   # clean. If the scan ever learns `=VAR`, this pin goes red and the
@@ -3561,6 +4051,28 @@ EOF
     "$(printf 'run: ionice -c 9 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
   var_clean_case "taskset invalid cpus stays clean" \
     "$(printf 'run: taskset -c x bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  # Round-16 invalid-form residuals (exit 0 pre and post: the tool
+  # itself rejects the arguments and runs nothing, so the scan
+  # stays clean. Verified locally: timeout exits 125, taskset
+  # exits 1 with 'invalid option'. If the scan ever flags one,
+  # the pin goes red and the note moves with it.
+  var_clean_case "timeout missing-duration stays clean" \
+    "$(printf 'run: timeout -k 5 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_clean_case "timeout long missing-duration stays clean" \
+    "$(printf 'run: timeout --kill-after=5 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  var_clean_case "taskset short-cluster invalid stays clean" \
+    "$(printf 'run: taskset -ac0 bash -c \x27%cPC_CALL \x22a\x22\x27' '$')"
+  # Round-16 depth-2 residual (accepted clean with a pin: an
+  # escaped-quote payload nested twice (`eval 'trap "eval \..."'`
+  # runs the probe at shell exit -- verified locally -- yet the
+  # dequote model tracks one quote level and the escaped inner
+  # quotes defeat it, the same accepted boundary the redefinition
+  # judge pins for double nesting. The unescaped twin flags, so
+  # the residual is exactly the escaped-quote confusion, not the
+  # depth. If the dequote ever learns escaped quotes, this pin
+  # goes red and the note moves with it.
+  var_clean_case "escaped depth-2 eval-trap-eval stays silent" \
+    "$(printf 'run: eval \x27trap \x22eval \\\x22%cPC_CALL\\\x22\x22 EXIT\x27' '$')"
   # Re-entered data stays data: `env -S` judges the value as code,
   # but a bare marker argument invokes nothing, so both stay clean.
   var_clean_case "re-entered data argument stays clean" \
@@ -3636,6 +4148,31 @@ EOF
     "$(printf 'run: eval \\%cPC_CALL' '$')"
   var_clean_case "empty-quote-pair payload stays clean" \
     "$(printf 'run: eval \\\"\\\"%cPC_CALL\\\"\\\"' '$')"
+  # Scan-crash propagation pin (round-16 hole-fix: var_clean_case
+  # already fails loud when its scan crashes, but no pin proved a
+  # crash reaches status 2 instead of a silent pass. A directory
+  # is not a readable file, so the python stage errors on it; the
+  # child maps any scan failure to status 2 and must exit exactly
+  # 2. Pre-fix replay (a child masking the crash to 0/1) goes red.
+  fci="$(mktemp -d)"; script="$(mktemp)"
+  cat >"$script" <<'EOF'
+hits="$(var_call_forms "$1")"; st=$?
+if ((st != 0)); then echo "FAIL: indirect-invocation scan crashed (status $st): [$hits]" >&2; exit 2; fi
+if [[ -z $hits ]]; then exit 0; fi
+echo "FAIL: indirect probe invocation: [$hits]" >&2
+exit 1
+EOF
+  out="$(timeout 10 bash "$script" "$fci" 2>&1)"; st=$?
+  rm -rf "$fci" "$script"
+  if ((st == 124)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: var scan crash on an unscannable target timed out: the crash must fail fast, never hang"
+  elif ((st != 2)); then
+    FAIL=$((FAIL + 1))
+    echo "FAIL: var scan crash on an unscannable target must propagate with exactly status 2, got $st (out: $out)"
+  else
+    PASS=$((PASS + 1))
+  fi
   # Execution meaning for the residuals above: the scan stays clean by
   # contract, not because the shapes are inert. `coproc FOO ...` fails
   # with `FOO: command not found` (the NAME is the command for simple
@@ -3672,13 +4209,15 @@ import sys
 SHARED_FNS = ["_flock_opts", "_short_cluster", "alias_values",
               "analyze_word", "ansidecode",
               "bq_spans", "commented", "deblank_bq", "ifs_ansi",
+              "_long_opt", "_long_step", "_norm_opt",
               "outer_dequote", "read_word_raw", "resolved",
               "scan_segments", "scan_text", "seg_is_trap",
-              "shellcode_arg", "split_pieces", "strip_prefixes",
+              "shellcode_arg", "_skip_all_redirs", "_skip_redirs",
+              "_split_words", "split_pieces", "strip_prefixes",
               "sudo_shell_mode", "trap_action_hits",
               "trap_action_word"]
 SHARED_CONSTS = ["ASSIGN", "REDIR", "STRIP_ALWAYS", "SHELLS",
-                 "SEPS", "WRAPPERS"]
+                 "SEPS", "WRAPPERS", "_SUDO_LONGS"]
 def program(path):
     lines = open(path).read().splitlines()
     i = next(n for n, l in enumerate(lines) if "<<'PYEOF'" in l)
