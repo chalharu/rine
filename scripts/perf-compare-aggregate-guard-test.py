@@ -358,10 +358,11 @@ def main() -> int:
     # old handler and restores the remainder, instead of dropping the
     # caller's timer with a bare alarm(0) or giving back the full saved
     # delay after the run took its seconds. The survival pin (delay > 0)
-    # fails on the alarm(0) code; the deduction pin (delay lost ~2s
-    # over a 2s run, with 1s margins either side) fails on the
-    # no-deduction restore, which reads back ~30.0. POSIX-only like the
-    # harness timeout itself; the in-process timeout bounds the run.
+    # fails on the alarm(0) code; the deduction pin (delay back near
+    # ~28 inside 26.0..29.5 after the ~2s run — ~28.0 measured; wide on
+    # the low side for slow runners, tight on the high side) fails on
+    # the no-deduction restore, which reads back ~30.0. POSIX-only like
+    # the harness timeout itself; the in-process timeout bounds the run.
     if hasattr(signal, "SIGALRM"):
         outer = []
 
@@ -417,6 +418,37 @@ def main() -> int:
             "expired outer alarm refires",
             code == 0 and expired == [True],
             f"(exit={code} fired={expired})",
+        )
+        # An outer periodic timer that expires while the run owns the
+        # timer must refire immediately with its interval kept, never
+        # postpone the next tick by a full interval (the pre-fix shape
+        # rearmed `interval` here: the 1s/5s caller below came back
+        # with delay ~5.0 and the handler ran ~5s late). The 1s delay
+        # expires inside the ~2s SlowHelper run (inner timeout 10s, so
+        # the inner alarm never fires first); the 2s poll bound fails a
+        # regression instead of hanging, and the delay/interval readout
+        # pins the immediate refire against the postponed shape.
+        periodic = []
+
+        def _outer_periodic(signum, frame):
+            periodic.append(True)
+
+        signal.signal(signal.SIGALRM, _outer_periodic)
+        signal.setitimer(signal.ITIMER_REAL, 1.0, 5.0)
+        code, _, _ = run_main(SlowHelper(), "", {"RUNS": "1"}, ENV_KEYS, timeout=10)
+        delay, interval = signal.getitimer(signal.ITIMER_REAL)
+        deadline = time.monotonic() + 2.0
+        while not periodic and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        check(
+            "expired periodic outer alarm refires immediately",
+            code == 0
+            and periodic == [True]
+            and delay < 1.0
+            and 4.999 < interval < 5.001,
+            f"(exit={code} fired={periodic} delay={delay} interval={interval})",
         )
 
     if failures:

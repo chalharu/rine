@@ -73,9 +73,10 @@ func TestRetryReadyZeroAttemptsFailsFast(t *testing.T) {
 
 // The readyRound body itself (TASK-24.4): a server that is not there
 // must fail loudly, never report success and never hang the job. No
-// server is needed — the client dials a closed port, so Put fails
-// fast; the parent context plus `go test -timeout` bound the case
-// from the outside even if the dial ever blocks.
+// server is needed — the client dials a closed port, and the Put waits
+// out the 10s round timeout before failing (~10s measured locally and
+// in CI, not fast); the parent context plus `go test -timeout` bound
+// the case from the outside on top of that round timeout.
 func TestReadyRoundNoServerFailsLoud(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -94,6 +95,9 @@ func TestReadyRoundNoServerFailsLoud(t *testing.T) {
 
 // A parent that is already done must fail the round immediately: the
 // 10s round timeout must not turn a cancelled caller into a 10s wait.
+// The elapsed bound pins the fail-fast: a round that ignores the
+// cancelled parent burns the full 10s timeout (like the closed-port
+// round above), so anything near 10s is a regression, not a flake.
 func TestReadyRoundCancelledParentFailsFast(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -106,7 +110,11 @@ func TestReadyRoundCancelledParentFailsFast(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 	cancel()
+	start := time.Now()
 	if err := readyRound(ctx, client, "/rine-e2e/readiness-probe"); err == nil {
 		t.Fatal("readyRound with a cancelled parent should fail, never succeed")
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("readyRound with a cancelled parent took %v, want well under the 10s round timeout", elapsed)
 	}
 }
