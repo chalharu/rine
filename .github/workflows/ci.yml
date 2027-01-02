@@ -34,7 +34,7 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
       - &install-llvm-cov
         name: install cargo-llvm-cov
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: cargo-llvm-cov
       - name: unit tests with coverage
@@ -58,7 +58,7 @@ jobs:
       - name: readiness guard (stub etcdctl, no DB)
         run: bash e2e/readiness-guard-test.sh
       - name: install taplo
-        uses: taiki-e/install-action@v2.90.19
+        uses: taiki-e/install-action@v2.91.16
         with:
           tool: taplo@0.10.0
       - name: taplo fmt check
