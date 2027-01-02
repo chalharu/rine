@@ -464,7 +464,7 @@ neg_budget_fixture "zero attempts fail extraction" "found zero READINESS_ATTEMPT
 # Single pattern source for the knob line scan: the raw line
 # hits below and the normalized-synthetic hits both match this.
 # shellcheck disable=SC2089 # literal ERE stored for quoted reuse below
-KNOB_LINE_RE="(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|>>=|<<=|[+*/%&|^]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*[^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*let([[:space:]]+--)?[[:space:]]+([^;&|#]*[[:space:]]+)?[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[;&|(){}:])([ \t]*(if|then|elif|else|while|until|do|!|time([ \t]+(-p|--))*)[^A-Za-z0-9_])?([ \t]*(if|then|elif|else|while|until|do|!|time([ \t]+(-p|--))*)[^A-Za-z0-9_])?[ \t]*let([ \t]+--)?[ \t]+([^;&|#]*[ \t]+)?[\"']?[A-Za-z_][A-Za-z0-9_]*\[([^]]*((\+\+|--)[ \t]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[ \t]*(\+\+|--))[^]]*|[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[^A-Za-z0-9_][^]]*|[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT))\][\"']?|(mapfile|readarray)([ \t]+([^;&|#<>]*[ \t]+)?|[^A-Za-z0-9_ \t&|;(){}<>#][^;&|#<>]*[ \t]+)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?([^A-Za-z0-9_]|$)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\[[A-Za-z0-9_+$:{}.() *?-]*\][[:space:]]*([-+*/%&|^]?=|>>=|<<=|(\+\+|--))|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*(for|select)[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*exec[[:space:]]+\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*coproc[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*getopts[[:space:]]+[^;&|#]+[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*printf[[:space:]]+(-[A-Za-z]*v[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?|-v(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT))([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\[[^]]*(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[^]]*\]|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\+\+|--)[^]]*\]|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}(<<<|<<-?|<>|<|>>?|[>&])|[A-Za-z_][A-Za-z0-9_]*\+?=\([^()]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\+\+|--|>>=|<<=|[+*/%&|^]=)|((declare|typeset|local)([ \t]+-[A-Za-z]+)*[ \t]+[A-Za-z_][A-Za-z0-9_]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$))"
+KNOB_LINE_RE="(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*[\"']?[[:space:]]*([:=<]|>>=|<<=|[+*/%&|^]=)|export[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|\(\([[:space:]]*[^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*let([[:space:]]+--)?[[:space:]]+([^;&|#]*[[:space:]]+)?[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[;&|(){}:])([ \t]*(if|then|elif|else|while|until|do|!|time([ \t]+(-p|--))*)[^A-Za-z0-9_])?([ \t]*(if|then|elif|else|while|until|do|!|time([ \t]+(-p|--))*)[^A-Za-z0-9_])?[ \t]*let([ \t]+--)?[ \t]+([^;&|#]*[ \t]+)?[\"']?[A-Za-z_][A-Za-z0-9_]*\[([^]]*((\+\+|--)[ \t]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[ \t]*(\+\+|--))[^]]*|[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[^A-Za-z0-9_][^]]*|[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT))\][\"']?|(mapfile|readarray)([ \t]+([^;&|#<>]*[ \t]+)?|[^A-Za-z0-9_ \t&|;(){}<>#][^;&|#<>]*[ \t]+)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\[[A-Za-z0-9_+$:{}.() *?-]*\])?([^A-Za-z0-9_]|$)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\[[A-Za-z0-9_+$:{}.() *?-]*\][[:space:]]*([-+*/%&|^]?=|>>=|<<=|(\+\+|--))|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*(for|select)[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*exec[[:space:]]+\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*coproc[[:space:]]+(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*getopts[[:space:]]+[^;&|#]+[[:space:]](READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*printf[[:space:]]+(-[A-Za-z]*v[[:space:]]*((READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|\"(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\"|'(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)')(\[[A-Za-z0-9_+$:{}.() *?-]*\])?|-v((READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|\"(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\"|'(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)'))([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+((READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|\"(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\"|'(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)')([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+((READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|\"(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\"|'(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)')([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a((READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)|\"(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\"|'(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)')([^A-Za-z0-9_]|$)|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\[[^]]*(\+\+|--)(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)[^]]*\]|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\+\+|--)[^]]*\]|(^|[;&|(){}:])([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?([[:space:]]*(if|then|elif|else|while|until|do|!|time([[:space:]]+(-p|--))*)[^A-Za-z0-9_])?[[:space:]]*\{(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)\}(<<<|<<-?|<>|<|>>?|[>&])|[A-Za-z_][A-Za-z0-9_]*\+?=\([^()]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)(\+\+|--|>>=|<<=|[+*/%&|^]=)|((declare|typeset|local)([ \t]+-[A-Za-z]+)*[ \t]+[A-Za-z_][A-Za-z0-9_]*\[[^]]*(READINESS_ATTEMPTS|READINESS_INTERVAL|READINESS_TIMEOUT|WARMUP_ATTEMPTS|WARMUP_INTERVAL|WARMUP_CALL_TIMEOUT)([^A-Za-z0-9_]|$))"
 # shellcheck disable=SC2090 # export of a literal pattern is intended
 export KNOB_LINE_RE
 read -r -d '' SCAN_PROGRAM <<'PYEOF' || true
@@ -666,6 +666,31 @@ def resolved(s):
 # knob-clean with a sentinel noassign proof (the child assigns, never
 # the parent); wrappers are pinned loud on the variable-call side
 # (perf gate), where execution is the verdict.
+# round-15 target cells (neg, hole-fixes with execution proofs):
+# R15MAPDD (dashdash quoted mapfile), R15MAPRED (redirect quoted
+# mapfile), R15MAPREDLIT (redirect literal mapfile), R15MAPQOPT
+# (quoted-option mapfile, lock-in — the pre-fix pattern already
+# spells it), R15READQ/R15READDQ/R15READAQ (quoted, dashdash-quoted,
+# attached-quoted read), R15PRINTQ/R15PRINTAQ (quoted, attached-quoted
+# printf -v); invalid mapfile options stay a documented raw-pattern
+# over-match (no pin: pre-existing, separate cell) while the shared
+# target parser validates and stays silent; trap-position targets:
+# R15TRAPMAPDD/R15TRAPMAPRED (carrier neg, nested-parser hole-fixes),
+# R15TRAPMAPLIT (carrier neg, hole-fix — the pre-fix carrier scan is
+# silent here while the knob scan already flags the literal; post-fix
+# the unconditional trap-action canonical emit flags it carrier-loud
+# too. The direct `mapfile "-t"` shape stays carrier-silent by split
+# ownership: the knob scan owns quoted options at top level).
+# round-15 wrapper attached-option cells (carrier neg, hole-fixes with
+# execution proofs): R15TOUTK/R15TOUTS (timeout -k5/-sKILL),
+# R15NICEN (nice -n-5), R15SUDOU (sudo -uroot), R15XARGSN (xargs -n1);
+# COPEVAL (coproc-subshell eval lock-in); taskset attached lists stay
+# silent in R15TSKAC0/R15TSKC0 (invalid options, verified tool
+# failures with nothing executed). The variable-call side pins the
+# same attached shapes in the perf gate; call-order meta-pin
+# (structural, at the end of this file): every pin helper called here
+# must be defined at or before its call site, so a pin can never
+# silently skip again (one R15 pin escaped that way before the pin).
 def bq_spans(line):
     spans = []
     q = ""
@@ -1014,6 +1039,21 @@ def strip_prefixes(seg, extra_segs):
                         _, k = read_word_raw(rs, 0)
                         rest = rs[k:]
                     continue
+                # Short-option clusters (verified: `-k5`, `-sKILL`,
+                # `-vk5` all run the command): `-v` is a bare flag,
+                # `-s`/`-k` take the rest of the cluster as an
+                # attached value, `=value`, or the next word. Any
+                # other letter ends the prefix run clean — an
+                # invalid timeout option runs nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(rest[om.end():], "v",
+                                        {"s": True, "k": True},
+                                        allow_eq=True)
+                    if cr is None:
+                        break
+                    rest = cr
+                    continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
                     rest = rest[dm.end():]
@@ -1037,7 +1077,9 @@ def strip_prefixes(seg, extra_segs):
             # -n with separate, `=` or glued value, --adjustment
             # likewise, and compat `-N`; the remainder really runs.
             while True:
-                om = re.match(r"^[ \t]+-n([0-9]+)?(?=[ \t]|$)", rest)
+                # `-n-5` runs (verified): the adjustment may be
+                # negative, attached or separate.
+                om = re.match(r"^[ \t]+-n(-?[0-9]+)?(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     if not om.group(1):
@@ -1099,6 +1141,27 @@ def strip_prefixes(seg, extra_segs):
                 om = re.match(r"^[ \t]+--(user|group)=[^ \t;&|(){}]+(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
+                    continue
+                # Short-option clusters (verified on this image's
+                # sudo-rs: `-uroot`, `-A`, `-b`, `-S`, `-k`,
+                # `-nuroot` all run the command): `-E -n -H -A
+                # -b -S -k` are bare run-through flags; `-u -g
+                # -p` take the rest of the cluster as an attached
+                # value or the next word. Anything else ends the
+                # prefix run clean: `-V`/`-K` exit or refuse with a
+                # command, `-v`/`-l` refuse or only list, `-s`/`-i`
+                # are shell modes the dispatch judge owns, `-e`
+                # edits without executing, and the classic-sudo
+                # leftovers (`-h -U -R -r -t -T -C -D -a -P`)
+                # are invalid options here that run nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(rest[om.end():], "EnHAbSk",
+                                        {"u": True, "g": True,
+                                         "p": True})
+                    if cr is None:
+                        break
+                    rest = cr
                     continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
@@ -1368,12 +1431,12 @@ def strip_prefixes(seg, extra_segs):
                         rest = rest[mm.end():]
                         seen_list = "mask"
                         continue
-                om = re.match(r"^[ \t]+(-c)([0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*)?(?=[ \t]|$)", rest)
+                # Bare `-c` only: an attached list (`taskset -c0`) is
+                # an invalid option (verified: the tool errors and
+                # runs nothing), so it must end the prefix run clean
+                # instead of stripping through to the payload.
+                om = re.match(r"^[ \t]+(-c)(?=[ \t]|$)", rest)
                 if om:
-                    if om.group(2) is not None:
-                        rest = rest[om.end():]
-                        seen_list = True
-                        continue
                     rv = rest[om.end():].lstrip(" \t")
                     vm = re.match(r"^([0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*)(?=[ \t]|$)", rv)
                     if not vm:
@@ -1603,6 +1666,31 @@ def strip_prefixes(seg, extra_segs):
                     if not vm:
                         break
                     rest = rv[vm.end():]
+                    continue
+                # Short-option clusters (verified: `-n1`, `-P2`,
+                # `-s100`, `-d,`, `-Ix`, `-Efoo`, `-efoo`,
+                # `-rn1` all run the payload): `0 o r t x` are
+                # bare flags; `n P L s` take a number (attached
+                # or separate, validated as before), `d I a E e`
+                # take a word, `-l` (deprecated) an optional
+                # attached number. Anything else ends the prefix
+                # run clean — an invalid xargs option (like a
+                # `-p` with no tty in CI) runs nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(
+                        rest[om.end():], "0ortx",
+                        {"n": True, "P": True, "L": True,
+                         "s": True, "d": True, "I": True,
+                         "a": True, "E": True, "e": True,
+                         "l": True},
+                        vpat={"n": r"[0-9]+", "P": r"[0-9]+",
+                              "L": r"[0-9]+", "s": r"[0-9]+",
+                              "l": r"[0-9]*"},
+                        optargs=("l",))
+                    if cr is None:
+                        break
+                    rest = cr
                     continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
@@ -1959,6 +2047,69 @@ def _nested_arith_has_knob_assign(text):
         if re.search(r"(^|[^A-Za-z0-9_])" + k + r"\[[^\]]*\][ \t]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=])", text):
             return True
     return False
+def _short_cluster(r2, flags, args, allow_eq=False, vpat=None,
+                   optargs=()):
+    # One short-option cluster for the shared wrapper prefix core:
+    # r2 starts just after the leading `-`. Flag letters continue,
+    # an argument letter consumes the rest of its cluster word as
+    # an attached value (validated against vpat when one is given
+    # for that letter) or — when the cluster ends there — `=value`
+    # (only when allow_eq: timeout spells `-k=5`, sudo never does),
+    # else the next whitespace-separated word. Letters in optargs
+    # (xargs `-l`: deprecated, value optional) consume an attached
+    # value but never a spaced one. Returns the remainder after
+    # the consumed option run, or None when the cluster is invalid
+    # or a value is missing: the command itself fails there, so
+    # nothing runs and the caller ends its prefix run clean. args
+    # maps each value-taking letter to True (any value) —
+    # validation lives in vpat, so callers that never validated
+    # (timeout durations, sudo names) stay exactly as lenient as
+    # their spaced forms already are.
+    m = re.match(r"^([A-Za-z]+)", r2)
+    if not m:
+        return None
+    letters = m.group(1)
+    after = r2[m.end():]
+    for j, c in enumerate(letters):
+        if c in flags:
+            continue
+        if c in args:
+            restw = letters[j + 1:]
+            if restw:
+                m2 = re.match(r"^([^ \t;&|(){}]*)", after)
+                val = restw + m2.group(1)
+                tail = after[m2.end():]
+            elif allow_eq and after.startswith("="):
+                m2 = re.match(r"^=([^ \t;&|(){}]+)", after)
+                if not m2:
+                    return None
+                val = m2.group(1)
+                tail = after[m2.end():]
+            elif after == "" or after[0] in " \t":
+                if c in optargs:
+                    return after
+                rv = after.lstrip(" \t")
+                if not rv or rv[0] in ";|&(){}":
+                    return None
+                vw, kj = read_word_raw(rv, 0)
+                pat = (vpat or {}).get(c)
+                if pat is not None and not re.fullmatch(pat, vw):
+                    return None
+                return rv[kj:]
+            elif after[0] in ";|&(){}":
+                return None
+            else:
+                m2 = re.match(r"^([^ \t;&|(){}]+)", after)
+                val = m2.group(1)
+                tail = after[m2.end():]
+            pat = (vpat or {}).get(c)
+            if pat is not None and not re.fullmatch(pat, val):
+                return None
+            return tail
+        return None
+    return after
+
+
 def _mapfile_knob_target(rest):
     # Target word of a mapfile/readarray command, dequoted the way the
     # shell reads it: ANSI-C quoting resolves first, then quotes,
@@ -1967,19 +2118,100 @@ def _mapfile_knob_target(rest):
     # carrier branch, the top-level obfuscated-target rule, and the
     # knob synth canonicalizer — one parser for all three, so a fix
     # in one place reaches every judge.
+    # Skipped the way the shell skips them, in order: redirect
+    # prefixes (op plus one source word, or a self-contained dup
+    # with no word), a bare `--` end-of-options, and option clusters
+    # — each option word dequoted first, so quoted spellings
+    # (`"-t"`, `-''t`) behave exactly like bare ones, and an unknown
+    # option letter fails the whole command (returns silent: nothing
+    # is assigned). An option letter taking an argument consumes the
+    # rest of its cluster as an attached value, else the next word.
     r2 = rest.lstrip(" \t")
     while True:
-        if not r2.startswith("-"):
+        m = re.match(
+            r"^([0-9]*<>|[0-9]*>>?|[0-9]*<<<|[0-9]*<<-?|[0-9]*<<?|[0-9]*>|&>>?|>&|<&)",
+            r2)
+        if m:
+            r2 = r2[m.end():].lstrip(" \t")
+            op = m.group(1)
+            if op.startswith("&"):
+                w, kj = read_word_raw(r2, 0)
+                if not w:
+                    return "", ""
+                r2 = r2[kj:].lstrip(" \t")
+            elif re.match(r"^&[0-9-]*", r2):
+                r2 = re.sub(r"^&[0-9-]*", "", r2).lstrip(" \t")
+            elif r2.startswith("<(") or r2.startswith(">("):
+                depth = 1
+                k = 2
+                qq = ""
+                n2 = len(r2)
+                while k < n2:
+                    ch = r2[k]
+                    if qq:
+                        if ch == "\\" and k + 1 < n2:
+                            k += 2
+                        elif ch == qq:
+                            qq = ""
+                            k += 1
+                        else:
+                            k += 1
+                    elif ch == "\\" and k + 1 < n2:
+                        k += 2
+                    elif ch == "'" or ch == '"':
+                        qq = ch
+                        k += 1
+                    elif ch == "(":
+                        depth += 1
+                        k += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                        k += 1
+                    else:
+                        k += 1
+                else:
+                    return "", ""
+                r2 = r2[k + 1:].lstrip(" \t")
+            else:
+                w, kj = read_word_raw(r2, 0)
+                if not w:
+                    return "", ""
+                r2 = r2[kj:].lstrip(" \t")
+            continue
+        if r2 == "--" or r2.startswith("-- ") or r2.startswith("--\t"):
+            r2 = r2[2:].lstrip(" \t")
+            continue
+        w, kj = read_word_raw(r2, 0)
+        if not w:
             break
-        m = re.match(r"^-([A-Za-z]+)", r2)
+        dw, _ = analyze_word(ansidecode(w))
+        m = re.match(r"^-([A-Za-z]+)(.*)$", dw or "")
         if not m:
             break
-        r2 = r2[m.end():].lstrip(" \t")
-        if any(c in m.group(1) for c in "dnOscCu"):
-            if not r2 or r2[0] in ";|&(){}":
-                return "", ""
-            _, kj = read_word_raw(r2, 0)
-            r2 = r2[kj:].lstrip(" \t")
+        letters, attached = m.group(1), m.group(2)
+        r2 = r2[kj:].lstrip(" \t")
+        ok = True
+        arg_taken = False
+        for k, c in enumerate(letters):
+            if c == "t":
+                continue
+            if c in "dnOscCu":
+                if k + 1 < len(letters) or attached:
+                    pass
+                else:
+                    if not r2 or r2[0] in ";|&(){}":
+                        return "", ""
+                    _, aj = read_word_raw(r2, 0)
+                    r2 = r2[aj:].lstrip(" \t")
+                arg_taken = True
+                break
+            ok = False
+            break
+        if not ok or (attached and not arg_taken):
+            return "", ""
+        continue
     w2, _ = read_word_raw(r2, 0)
     if not w2:
         return "", ""
@@ -2510,12 +2742,17 @@ def _knob_nested_payloads(piece):
     return pay
 def _knob_canonical_target(piece):
     # Canonical doppelganger for a knob-naming mapfile/readarray
-    # target the shell does not spell literally: the shared target
-    # parser dequotes (quotes, quote-splits, backslash escapes,
-    # ANSI-C quoting) exactly like the shell, and only an
-    # obfuscated spelling emits its canonical form for the
-    # unchanged line pattern. Literally-spelled targets are the raw
-    # line scan's own (nothing emitted, so no double report).
+    # target: the shared target parser skips the shell's own
+    # non-target words (redirect prefixes, `--`, options with their
+    # arguments — each dequoted first, exactly like the shell), then
+    # dequotes the target (quotes, quote-splits, backslash escapes,
+    # ANSI-C quoting). Whenever it names a knob, the canonical
+    # `mapfile K` form is emitted for the unchanged line pattern —
+    # including literally-spelled targets behind prefixes (`-- K`,
+    # `< f K`), which the raw line pattern cannot see through the
+    # prefix. Literally-spelled bare targets (`mapfile K`) emit a
+    # duplicate of what the raw scan already flags: same boolean
+    # verdict, so no double report.
     s = re.sub(r"^run:[ \t]+", "", piece.lstrip(" \t"))
     core = strip_prefixes(s, [])
     if not core:
@@ -2524,7 +2761,7 @@ def _knob_canonical_target(piece):
     if d not in ("mapfile", "readarray"):
         return ""
     dd, w2 = _mapfile_knob_target(rest)
-    if dd in KNOBS and w2 != dd:
+    if dd in KNOBS:
         return "mapfile " + dd
     return ""
 def knob_synth_lines(buf, depth=0):
@@ -3292,6 +3529,83 @@ printf "          run: eval 'trap \"mapfile %s\" EXIT'\n" "$WARMUP_KNOB" >>"$R14
 neg_ci_fixture "eval-into-trap mapfile composition is detected" "$WARMUP_KNOB" "$R14EVALTRAPMAP_CI"
 knob_assign_case "eval-into-trap mapfile assigns on signal" \
   "unset WARMUP_ATTEMPTS; eval 'trap \"mapfile WARMUP_ATTEMPTS <<<\\\"hi\\\"\" USR1'; kill -USR1 \$\$ 2>/dev/null; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+# Round-15 mapfile/read/printf target cells (hole-fixes: the pre-fix
+# target parser spells neither `--`, nor quoted options, nor leading
+# redirects, and the line pattern spells quoted read/printf targets
+# bare only — so every shape below exits 0; post-fix the shared
+# parser skips the shell's own non-target words and the canonical
+# target fires, and the read/printf alternatives spell quoted
+# targets. Each shape below was executed locally to prove the knob
+# really assigns).
+R15MAPDD_CI="$(mktemp "$STUBS/ci-r15mapdd.XXXXXX")"
+cp "$CI_YML" "$R15MAPDD_CI"
+printf '          run: mapfile -- "%s"\n' "$WARMUP_KNOB" >>"$R15MAPDD_CI"
+neg_ci_fixture "dashdash quoted mapfile target override is detected" "$WARMUP_KNOB" "$R15MAPDD_CI"
+knob_assign_case "dashdash quoted mapfile target assigns" \
+  "unset WARMUP_ATTEMPTS; mapfile -- \"WARMUP_ATTEMPTS\" <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+R15MAPRED_CI="$(mktemp "$STUBS/ci-r15mapred.XXXXXX")"
+cp "$CI_YML" "$R15MAPRED_CI"
+printf '          run: mapfile < /dev/null "%s"\n' "$WARMUP_KNOB" >>"$R15MAPRED_CI"
+neg_ci_fixture "redirect-prefixed quoted mapfile target override is detected" "$WARMUP_KNOB" "$R15MAPRED_CI"
+knob_assign_case "redirect-prefixed quoted mapfile target assigns" \
+  "unset WARMUP_ATTEMPTS; mapfile < <(printf 'hi\n') \"WARMUP_ATTEMPTS\"; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+R15MAPREDLIT_CI="$(mktemp "$STUBS/ci-r15mapredlit.XXXXXX")"
+cp "$CI_YML" "$R15MAPREDLIT_CI"
+printf '          run: mapfile < /dev/null %s\n' "$WARMUP_KNOB" >>"$R15MAPREDLIT_CI"
+neg_ci_fixture "redirect-prefixed literal mapfile target override is detected" "$WARMUP_KNOB" "$R15MAPREDLIT_CI"
+knob_assign_case "redirect-prefixed literal mapfile target assigns" \
+  "unset WARMUP_ATTEMPTS; mapfile < <(printf 'hi\n') WARMUP_ATTEMPTS; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+# Lock-in: the pre-fix line pattern already spells a quoted option
+# word as junk, so it flags before and after; the pin guards the
+# spelling against regressions.
+R15MAPQOPT_CI="$(mktemp "$STUBS/ci-r15mapqopt.XXXXXX")"
+cp "$CI_YML" "$R15MAPQOPT_CI"
+printf '          run: mapfile "-t" %s\n' "$WARMUP_KNOB" >>"$R15MAPQOPT_CI"
+neg_ci_fixture "quoted-option mapfile target override is detected" "$WARMUP_KNOB" "$R15MAPQOPT_CI"
+knob_assign_case "quoted-option mapfile target assigns" \
+  "unset WARMUP_ATTEMPTS; mapfile \"-t\" WARMUP_ATTEMPTS <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+R15READQ_CI="$(mktemp "$STUBS/ci-r15readq.XXXXXX")"
+cp "$CI_YML" "$R15READQ_CI"
+printf '          run: read "%s"\n' "$WARMUP_KNOB" >>"$R15READQ_CI"
+neg_ci_fixture "quoted read target override is detected" "$WARMUP_KNOB" "$R15READQ_CI"
+knob_assign_case "quoted read target assigns" \
+  "unset WARMUP_ATTEMPTS; read \"WARMUP_ATTEMPTS\" <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
+R15READDQ_CI="$(mktemp "$STUBS/ci-r15readdd.XXXXXX")"
+cp "$CI_YML" "$R15READDQ_CI"
+printf '          run: read -- "%s"\n' "$WARMUP_KNOB" >>"$R15READDQ_CI"
+neg_ci_fixture "dashdash quoted read target override is detected" "$WARMUP_KNOB" "$R15READDQ_CI"
+knob_assign_case "dashdash quoted read target assigns" \
+  "unset WARMUP_ATTEMPTS; read -- \"WARMUP_ATTEMPTS\" <<<\"hi\"; [[ \$WARMUP_ATTEMPTS == hi ]]"
+R15READAQ_CI="$(mktemp "$STUBS/ci-r15readaq.XXXXXX")"
+cp "$CI_YML" "$R15READAQ_CI"
+printf '          run: read -a"%s" x\n' "$WARMUP_KNOB" >>"$R15READAQ_CI"
+neg_ci_fixture "attached quoted read-array target override is detected" "$WARMUP_KNOB" "$R15READAQ_CI"
+knob_assign_case "attached quoted read-array target assigns" \
+  "unset WARMUP_ATTEMPTS; read -a\"WARMUP_ATTEMPTS\" x <<<\"hi\"; [[ \${WARMUP_ATTEMPTS[0]} == hi ]]"
+R15PRINTQ_CI="$(mktemp "$STUBS/ci-r15printq.XXXXXX")"
+cp "$CI_YML" "$R15PRINTQ_CI"
+printf '          run: printf -v "%s" %%s hi\n' "$WARMUP_KNOB" >>"$R15PRINTQ_CI"
+neg_ci_fixture "quoted printf-v target override is detected" "$WARMUP_KNOB" "$R15PRINTQ_CI"
+knob_assign_case "quoted printf-v target assigns" \
+  "unset WARMUP_ATTEMPTS; printf -v \"WARMUP_ATTEMPTS\" %s hi; [[ \$WARMUP_ATTEMPTS == hi ]]"
+R15PRINTAQ_CI="$(mktemp "$STUBS/ci-r15printaq.XXXXXX")"
+cp "$CI_YML" "$R15PRINTAQ_CI"
+printf '          run: printf -v"%s" %%s hi\n' "$WARMUP_KNOB" >>"$R15PRINTAQ_CI"
+neg_ci_fixture "attached quoted printf-v target override is detected" "$WARMUP_KNOB" "$R15PRINTAQ_CI"
+knob_assign_case "attached quoted printf-v target assigns" \
+  "unset WARMUP_ATTEMPTS; printf -v\"WARMUP_ATTEMPTS\" %s hi; [[ \$WARMUP_ATTEMPTS == hi ]]"
+# Known residual (out of scope for this round): an unknown mapfile
+# option letter fails the command itself (verified: `mapfile: -Z:
+# invalid option`, rc 2, nothing assigns), but the raw knob line
+# pattern still flags the bare shape because it never validated
+# option letters — a pre-existing over-match on a non-assigning
+# shape, unchanged by this round. The shared target parser (which
+# feeds the canonical and nested judges) does validate and stays
+# silent there, so obfuscated invalid-option shapes cannot sneak a
+# canonical `mapfile K` doppelganger through: `mapfile -Z "K"`
+# stays silent on every judge. No pin: the raw over-match predates
+# this round and fixing it means reworking the raw option junk,
+# a separate cell.
 # Round-13 wrapper knob residuals (exit 0 pre and post): a fork/exec
 # wrapper child assigns, never the parent the budget pins track, so
 # the knob scan stays silent on both shapes. The noassign proof runs
@@ -4054,6 +4368,58 @@ SHELLOPT_CI="$(mktemp "$STUBS/ci-shellopt.XXXXXX")"
 cp "$CI_YML" "$SHELLOPT_CI"
 printf '          run: bash -o posix -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$SHELLOPT_CI"
 neg_carrier_fixture "option-shell carrier is rejected" "bash -o posix -c" "$SHELLOPT_CI"
+# Round-15 wrapper attached-option cells (hole-fixes: the pre-fix
+# prefix core spells attached option values for none of these
+# wrappers, so each shape below sails through and exits 0; post-fix
+# the shared short-cluster parser consumes attached values exactly
+# like the tools do, and the shell payload re-enters the scan. Each
+# shape was executed locally to prove the payload really runs
+# behind the attached form).
+R15TOUTK_CI="$(mktemp "$STUBS/ci-r15toutk.XXXXXX")"
+cp "$CI_YML" "$R15TOUTK_CI"
+printf '          run: timeout -k5 10 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15TOUTK_CI"
+neg_carrier_fixture "timeout attached kill-after carrier is rejected" "timeout -k5 10 bash" "$R15TOUTK_CI"
+R15TOUTS_CI="$(mktemp "$STUBS/ci-r15touts.XXXXXX")"
+cp "$CI_YML" "$R15TOUTS_CI"
+printf '          run: timeout -sKILL 10 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15TOUTS_CI"
+neg_carrier_fixture "timeout attached signal carrier is rejected" "timeout -sKILL 10 bash" "$R15TOUTS_CI"
+R15NICEN_CI="$(mktemp "$STUBS/ci-r15nicen.XXXXXX")"
+cp "$CI_YML" "$R15NICEN_CI"
+printf '          run: nice -n-5 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15NICEN_CI"
+neg_carrier_fixture "nice attached negative adjustment carrier is rejected" "nice -n-5 bash" "$R15NICEN_CI"
+R15SUDOU_CI="$(mktemp "$STUBS/ci-r15sudou.XXXXXX")"
+cp "$CI_YML" "$R15SUDOU_CI"
+printf '          run: sudo -uroot bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15SUDOU_CI"
+neg_carrier_fixture "sudo attached user carrier is rejected" "sudo -uroot bash" "$R15SUDOU_CI"
+R15XARGSN_CI="$(mktemp "$STUBS/ci-r15xargsn.XXXXXX")"
+cp "$CI_YML" "$R15XARGSN_CI"
+printf '          run: echo hi | xargs -n1 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15XARGSN_CI"
+neg_carrier_fixture "xargs attached max-args carrier is rejected" "xargs -n1 bash" "$R15XARGSN_CI"
+# Lock-in for the round-15 coproc split: a payload that executes in a
+# coproc subshell still fires the execution judge (it really runs —
+# verified: the subshell writes its marker file), while the binding
+# judge stays quiet (pinned clean on the perf side). The carrier
+# flagged this shape before this round; the pin guards it.
+COPEVAL_CI="$(mktemp "$STUBS/ci-copeval.XXXXXX")"
+cp "$CI_YML" "$COPEVAL_CI"
+printf '          run: coproc eval '\''%s'\''\\n' "$WRAP_PAYLOAD" >>"$COPEVAL_CI"
+neg_carrier_fixture "coproc-subshell eval payload carrier is rejected" "coproc eval" "$COPEVAL_CI"
+# Round-15 trap-position target cells (hole-fixes on the nested
+# carrier side: the pre-fix target parser cannot see through `--`,
+# quoted options, or leading redirects inside same-shell trap
+# actions, so each sails through and exits 0; post-fix the shared
+# parser skips them exactly like the shell. Literally-spelled
+# targets stay carrier-silent by construction — the knob scan owns
+# them (pinned loud on the knob side above) — so the split pin
+# below asserts carrier silence plus the knob fire on one fixture).
+R15TRAPMAPDD_CI="$(mktemp "$STUBS/ci-r15trapmapdd.XXXXXX")"
+cp "$CI_YML" "$R15TRAPMAPDD_CI"
+printf '          run: trap '\''mapfile -- "%s"'\'' EXIT\n' "$WARMUP_KNOB" >>"$R15TRAPMAPDD_CI"
+neg_carrier_fixture "trap dashdash mapfile carrier is rejected" "mapfile --" "$R15TRAPMAPDD_CI"
+R15TRAPMAPRED_CI="$(mktemp "$STUBS/ci-r15trapmapred.XXXXXX")"
+cp "$CI_YML" "$R15TRAPMAPRED_CI"
+printf '          run: trap '\''mapfile < /dev/null "%s"'\'' EXIT\n' "$WARMUP_KNOB" >>"$R15TRAPMAPRED_CI"
+neg_carrier_fixture "trap redirect mapfile carrier is rejected" "mapfile < /dev/null" "$R15TRAPMAPRED_CI"
 ENVSPLIT_CI="$(mktemp "$STUBS/ci-envsplit.XXXXXX")"
 cp "$CI_YML" "$ENVSPLIT_CI"
 printf '          run: env -S%sbash -c "source ./env.sh"%s\n' "'" "'" >>"$ENVSPLIT_CI"
@@ -4290,6 +4656,10 @@ EOF
   fi
   return 0
 }
+R15TRAPMAPLIT_CI="$(mktemp "$STUBS/ci-r15trapmaplit.XXXXXX")"
+cp "$CI_YML" "$R15TRAPMAPLIT_CI"
+printf '          run: trap '\''mapfile "-t" %s'\'' EXIT\n' "$WARMUP_KNOB" >>"$R15TRAPMAPLIT_CI"
+neg_carrier_fixture "trap quoted-option mapfile carrier is rejected" "mapfile \"-t\"" "$R15TRAPMAPLIT_CI"
 LITEXP_CI="$(mktemp "$STUBS/ci-litexp.XXXXXX")"
 cp "$CI_YML" "$LITEXP_CI"
 printf "          run: export WARMUP_ATTEMPTS='bar'\n" >>"$LITEXP_CI"
@@ -4434,6 +4804,20 @@ FINDBUILTIN_CI="$(mktemp "$STUBS/ci-findbuiltin.XXXXXX")"
 cp "$CI_YML" "$FINDBUILTIN_CI"
 printf '          run: find . -exec source ./env.sh \;\n' >>"$FINDBUILTIN_CI"
 carrier_silent_case "find-exec builtin stays silent" "$FINDBUILTIN_CI"
+# Round-15 invalid-wrapper residuals (accepted clean with a pin:
+# `taskset -ac0` and `taskset -c0` are invalid options — verified
+# locally: `taskset: invalid option -- '0'`, rc 1, the payload never
+# runs — so the carrier scan has nothing to strip to and rightfully
+# stays silent; the scan flags the same payload behind every valid
+# wrapper form, pinned loud with the round-15 attached cells above).
+R15TSKAC0_CI="$(mktemp "$STUBS/ci-r15tskac0.XXXXXX")"
+cp "$CI_YML" "$R15TSKAC0_CI"
+printf '          run: taskset -ac0 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15TSKAC0_CI"
+carrier_silent_case "invalid taskset cluster stays silent" "$R15TSKAC0_CI"
+R15TSKC0_CI="$(mktemp "$STUBS/ci-r15tskc0.XXXXXX")"
+cp "$CI_YML" "$R15TSKC0_CI"
+printf '          run: taskset -c0 bash -c '\''%s'\''\n' "$WRAP_PAYLOAD" >>"$R15TSKC0_CI"
+carrier_silent_case "invalid taskset attached list stays silent" "$R15TSKC0_CI"
 SCRIPTFILE_CI="$(mktemp "$STUBS/ci-scriptfile.XXXXXX")"
 cp "$CI_YML" "$SCRIPTFILE_CI"
 printf '          run: bash setup.sh\n' >>"$SCRIPTFILE_CI"
@@ -4683,8 +5067,16 @@ carrier_silent_case "env-prefixed non-carrier stays silent" "$FOOECHO_CI"
 # wrapper knob reads, targetless and option-only reads, dynamic
 # no-literal assignments, mid-command redirects, quote-split
 # non-vocabulary words, describe-only and never-executing wrapper
-# forms such as setsid -c/--ctty and invalid options) — plus the
-# carrier syntaxes above.
+# forms such as setsid -c/--ctty and the invalid taskset option forms,
+# coproc-subshell carrier residuals) — plus the
+# carrier syntaxes above. The round-15 target review re-closed the
+# contract on quoted and prefixed knob targets (dashdash, quoted
+# options, leading redirects, quoted read/printf spellings) and on
+# attached wrapper option values: each was a silent hole, each now
+# flags with a pin in the index above. One known over-match remains
+# outside the contract (documented, unpinned): the raw knob pattern
+# flags an invalid mapfile option letter on a command that assigns
+# nothing — pre-existing, safe-direction, separate cell.
 # This probe pins the boundary: the
 # residual shape stays clean under EACH scan (exit 0) — extending the
 # scan later must consciously update this probe. Each scan runs on its
@@ -5099,5 +5491,21 @@ else
   PASS=$((PASS + 1))
 fi
 
+# Meta-pin: every pin helper called in this file must be defined at or
+# before its call site. Without `set -e`, a call placed before its
+# definition fails with "command not found" yet the suite keeps going,
+# silently skipping the pin (one R15 pin escaped this way before this
+# pin existed). Only names that have a definition in this file are
+# checked, so builtins and external commands are ignored.
+SELF_SCRIPT="${BASH_SOURCE[0]:-$0}"
+helper_order_bad=0
+while IFS=: read -r callln callname; do
+  defln="$(grep -nE "^[[:space:]]*${callname}\(\)" "$SELF_SCRIPT" | head -1 | cut -d: -f1)"
+  if (( defln > callln )); then
+    helper_order_bad=1
+    echo "FAIL: helper $callname called at line $callln but defined at line $defln (pin would silently skip)"
+  fi
+done < <(grep -nE "^[[:space:]]*[a-z][a-z0-9_]+ " "$SELF_SCRIPT" | sed -E 's/^([0-9]+):[[:space:]]*([a-z][a-z0-9_]+) .*/\1:\2/' | while IFS=: read -r ln nm; do grep -qE "^[[:space:]]*${nm}\(\)" "$SELF_SCRIPT" && echo "$ln:$nm"; done | sort -t: -k1,1n -u)
+if (( helper_order_bad )); then FAIL=$((FAIL + 1)); else PASS=$((PASS + 1)); fi
 echo "readiness-guard tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

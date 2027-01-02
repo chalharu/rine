@@ -572,6 +572,20 @@ if command -v python3 >/dev/null 2>&1; then
   CMP_PRE='compare_'
   CMP_POST='probe'
   export CMP_PRE CMP_POST
+  # Shared redirect-prefix unit for the definition gate below: a
+  # redirection word (`>f`, `2>err`, `>>f`, `<>f`, `<f`, `<<eof`,
+  # `<<-eof`, `<<<str`, `&>f`, `>&2`, `<&-`, `{fd}>f`) plus its
+  # source word (quoted spans and simple process substitutions
+  # included). Dup operators (`>&N`, `<&N`) take no word: consuming
+  # the target word after one would eat the evidence. One ERE
+  # spelling shared by every gate that must see through a prefix —
+  # a fix in one place reaches the def gate, the eval/trap gates,
+  # and the mapfile middle together, so the three cannot drift
+  # apart the way the var/carrier prefix core once did.
+  # shellcheck disable=SC2089 # literal ERE stored for quoted reuse below
+  CMP_REDIR='([0-9]*<>|[0-9]*>>?|[0-9]*<<<|[0-9]*<<-?|[0-9]*<<?|[0-9]*>|&>>?|\{[A-Za-z_][A-Za-z0-9_]*\}[0-9]*(<>|>>?|<<-?|<<<|<|>))([[:space:]]*(<\([^)]*\)|>\([^)]*\)|"[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:];&|(){}<>]+))?|>&[0-9-]*|<&[0-9-]*'
+  # shellcheck disable=SC2090 # export of a literal pattern is intended
+  export CMP_REDIR
   # probe_count <file>: number of compare_probe invocations in <file>.
   # The listener pin below reads this count from the test itself
   # (never hand-copied): adding a compare_probe call without extending
@@ -920,10 +934,13 @@ EOF
   cmp_def_matches() {
     local file="$1" pfx='_CM' n any synth
     n="$(grep -cE "^[[:space:]]*${pfx}P='${CMP_PRE}${CMP_POST}'$" "$file")"
+    n_st=$?; ((n_st != 0 && n_st != 1)) && return 2
     ((n == 1)) || return 1
-    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=|>>=|<<=|[-*/%&|^]=)|printf[[:space:]]+.*-v[[:space:]]*[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([ \t]+([^;&|#<>]*[ \t]+)?|[^A-Za-z0-9_ \t&|;(){}<>#][^;&|#<>]*[ \t]+)[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[^A-Za-z0-9_])read([[:space:]]+-[A-Za-z]+)*[[:space:]]+-[A-Za-z]*a[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])\{${pfx}P\}(<<<|<<-?|<>|<|>>?|[>&])|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P[[:space:]]*=|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*(\+\+|--)[[:space:]]*${pfx}P[^]A-Za-z0-9_]*\]|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*${pfx}P(\+\+|--)[^]]*\]|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$)" "$file")"
+    any="$(grep -cE "(^|[^A-Za-z0-9_])${pfx}P(\[[^]]*\])?[[:space:]]*(\+?=|>>=|<<=|[-*/%&|^]=)|printf[[:space:]]+.*-v[[:space:]]*[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*([[:space:]]+--)?([[:space:]]+[^[:space:];|&()-][^[:space:];|&()]*)*[[:space:]]+[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[[:space:]]*read([[:space:]]+(-[b-zA-Z]*[dintNpu]([A-Za-z]+|[0-9]+|\"[^\"]*\"|'[^']*')|-[b-zA-Z]*[dintNpu][[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];|&()]+)|-[ABCE-MO-Zbcefghjklmoqrsvwxz]+))*[[:space:]]+-[A-Za-z]*a[A-Za-z]*[[:space:]]+[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(for|select)[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(mapfile|readarray)([ \t]+([^;&|#<>]*[ \t]+)?|[ \t]+((${CMP_REDIR})[ \t]+)+|[^A-Za-z0-9_ \t&|;(){}<>#][^;&|#<>]*[ \t]+)[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|\(\([[:space:]]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))|for[[:space:]]*\(\([^()]*((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[^()]*\)\)|(^|[^A-Za-z0-9_])getopts[[:space:]]+[^;&|#]+[[:space:]]${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])coproc[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])exec[[:space:]]+\{${pfx}P\}([^A-Za-z0-9_]|$)|(declare|typeset|local)[[:space:]]+[^;&|#=]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+[^;&|#=]*=${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])let[[:space:]]+[\"']?([A-Za-z_][A-Za-z0-9_]*=)?((\+\+|--)[[:space:]]*${pfx}P|${pfx}P[[:space:]]*(\+\+|--|>>=|<<=|[+*/%&|^]?=[^=]))[\"']?|(^|[^A-Za-z0-9_])read([[:space:]]+-[A-Za-z]+)*[[:space:]]+-[A-Za-z]*a[\"']?${pfx}P[\"']?([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])\{${pfx}P\}(<<<|<<-?|<>|<|>>?|[>&])|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P[[:space:]]*=|(declare|typeset|local)[^;&|#]*-[A-Za-z]*n[A-Za-z]*[[:space:]]+${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*(\+\+|--)[[:space:]]*${pfx}P[^]A-Za-z0-9_]*\]|(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[[^]]*${pfx}P(\+\+|--)[^]]*\]|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${pfx}P([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])unset([[:space:]]+-[A-Za-z]+)?[[:space:]]+([^;&|#]*[[:space:]])?${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$)" "$file")"
+    any_st=$?; ((any_st != 0 && any_st != 1)) && return 2
     ((any == 1)) || return 1
         synth="$(grep -cE "(declare|typeset|local)[^#]*-[A-Za-z]*n[A-Za-z]*[^;#]*;[^#]*=[[:space:]]*${pfx}P([^A-Za-z0-9_]|$)" "$file")"
+    synth_st=$?; ((synth_st != 0 && synth_st != 1)) && return 2
     ((synth == 0)) || return 1
     # Definitions parse at every command position (verified: after
     # separators and after then/else/do/if/while/until/!/time), so the
@@ -932,6 +949,7 @@ EOF
     # are pinned as lock-ins just below) — not just at line start.
     grep -qE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file"
     d="$(grep -cE "(^[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)([[:space:]]|\\{)|^([[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*${CMP_PRE}${CMP_POST}\\(\\)|(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([[:space:]]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*function[[:space:]]+${CMP_PRE}${CMP_POST}([^A-Za-z0-9_]|$))" "$file")"
+    d_st=$?; ((d_st != 0 && d_st != 1)) && return 2
     ((d == 1)) || return 1
     # Quoted eval/trap redefinitions hide behind a shell word
     # plus a quoted payload, invisible to the plain def gate:
@@ -941,8 +959,10 @@ EOF
     # same words with a payload that nests the opposite quote
     # (eval-into-trap and trap-into-eval, either nesting direction).
     # A clean file carries none, so both counts must stay zero.
-    edef="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+[\\\"'][^\\\"']*${CMP_PRE}${CMP_POST}\\(\\)" "$file")"
-    edefn="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+('[^']*\\\"[^']*${CMP_PRE}${CMP_POST}\\(\\)|\\\"[^\\\"]*'[^\\\"]*${CMP_PRE}${CMP_POST}\\(\\))" "$file")"
+    edef="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+[\\\"'][^\\\"']*${CMP_PRE}${CMP_POST}\\(\\)" "$file")"
+    edef_st=$?; ((edef_st != 0 && edef_st != 1)) && return 2
+    edefn="$(grep -cE "(^|[;&|(){}])([[:space:]]*(if|then|elif|else|while|until|do|time([ \\t]+(-p|--))*|!)[[:space:]]+)*[[:space:]]*((${CMP_REDIR})[[:space:]]+)*((command|builtin)([ \\t]+(-p|--))*[ \\t]+)?((${CMP_REDIR})[[:space:]]+)*(([\\\"']?e[\\\"']*v[\\\"']*a[\\\"']*l[\\\"']?|\\\$'e[\\\"']*v[\\\"']*a[\\\"']*l')|([\\\"']?t[\\\"']*r[\\\"']*a[\\\"']*p[\\\"']?|\\\$'t[\\\"']*r[\\\"']*a[\\\"']*p'))([ \\t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \\t]+)+('[^']*\\\"[^']*${CMP_PRE}${CMP_POST}\\(\\)|\\\"[^\\\"]*'[^\\\"]*${CMP_PRE}${CMP_POST}\\(\\))" "$file")"
+    edefn_st=$?; ((edefn_st != 0 && edefn_st != 1)) && return 2
     ((edefn == 0)) || return 1
     ((edef == 0)) || return 1
     # Normalized redefinition gate (round-14 hole-fixes): ANSI-C
@@ -999,7 +1019,7 @@ while i < n:
     else:
         out.append(s[i]); i += 1
 sys.stdout.write("".join(out))' <<<"$norm_content")" || return 2
-    normdef="$(grep -cE "(^|[;&|(){}])([ \t]*(if|then|elif|else|while|until|do|time([ \t]+(-p|--))*|!)[ \t]+)*[ \t]*((command|builtin)([ \t]+(-p|--))*[ \t]+)?([A-Za-z_][A-Za-z0-9_]*=[^;&|()]*[ \t]+)*(eval|trap)([ \t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \t]+)+${CMP_PRE}${CMP_POST}[ \t]*\(|${CMP_PRE}${CMP_POST}[ \t]+\(|[<>]\([^)]*${CMP_PRE}${CMP_POST}[ \t]*\()" <<<"$norm")"; norm_st=$?
+    normdef="$(grep -cE "(^|[;&|(){}])([ \t]*(if|then|elif|else|while|until|do|time([ \t]+(-p|--))*|!)[ \t]+)*[ \t]*((command|builtin)([ \t]+(-p|--))*[ \t]+)?(([A-Za-z_][A-Za-z0-9_]*=[^;&|()]*|${CMP_REDIR})[ \t]+)*(eval|trap)([ \t]+|\\\$IFS|\\\${IFS}|\\\${IFS[^}]*}|--[ \t]+)+${CMP_PRE}${CMP_POST}[ \t]*\(|${CMP_PRE}${CMP_POST}[ \t]+\(|[<>]\([^)]*${CMP_PRE}${CMP_POST}[ \t]*\()" <<<"$norm")"; norm_st=$?
     ((norm_st != 0 && norm_st != 1)) && return 2
     ((normdef == 0)) || return 1
   }
@@ -1030,8 +1050,9 @@ sys.stdout.write("".join(out))' <<<"$norm_content")" || return 2
     printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$rebind" >"$fci"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-if cmp_def_matches "$1"; then exit 0; fi
-exit 1
+cmp_def_matches "$1"; st=$?
+if ((st == 0)); then exit 0; fi
+exit "$st"
 EOF
     out="$(timeout 10 bash "$script" "$fci" 2>&1)"
     st=$?
@@ -1155,6 +1176,51 @@ EOF
   cmp_must_reject "quoted mapfile rebinding is rejected" "mapfile \"${CMP_RB_PFX}\""
   cmp_must_reject "quoted read rebinding is rejected" "read \"${CMP_RB_PFX}\" rest"
   cmp_must_reject "quoted printf-v rebinding is rejected" "printf -v \"${CMP_RB_PFX}\" x"
+  # Round-15 redirect-prefix cells (hole-fixes: the pre-fix def,
+  # edef, edefn, and normalized gates spell no leading redirect, so
+  # a redirect-prefixed redefinition sails through and exits 0;
+  # post-fix the shared redirect unit flags each). Each shape was
+  # executed locally to prove it really redefines the probe name
+  # (`>f eval ...`, `{fd}>f eval ...`, and `2>f eval ...` all print
+  # NEW after OLD; `mapfile < f ...` assigns; a bare `>f NAME()`
+  # is a syntax error as written and stays out of the def gate).
+  cmp_must_reject "redirect-prefixed eval redefinition is rejected" "> /tmp/x eval '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "fd-brace redirect eval redefinition is rejected" "{fd}>/tmp/x eval '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "fd-dup redirect eval redefinition is rejected" "2>/tmp/x eval '${CMP_PRE}${CMP_POST}() { :; }'"
+  cmp_must_reject "redirect-prefixed mapfile rebinding is rejected" "mapfile < /tmp/f ${CMP_RB_PFX}"
+  # Scan-crash propagation (round-15 hole-fix: the pre-fix child
+  # crushed every scan failure to exit 1, so a crashing scan passed
+  # a must_reject pin vacuously; post-fix every gate grep propagates
+  # its tool failure as status 2 and both children pass the status
+  # through, so a crash fails loud with its own status instead of
+  # masquerading as a reject). A directory is not a readable file:
+  # every gate grep errors on it and the match returns 2. The child
+  # runs under `timeout` and must exit exactly 2 (pre-fix replay:
+  # the old child exits 1 and goes red).
+  cmp_crash_case() {
+    local desc="$1" fci out st script
+    fci="$(mktemp -d)"
+    script="$(mktemp)"
+    cat >"$script" <<'EOF'
+cmp_def_matches "$1"; st=$?
+if ((st == 0)); then exit 0; fi
+exit "$st"
+EOF
+    out="$(timeout 10 bash "$script" "$fci" 2>&1)"
+    st=$?
+    rm -rf "$fci" "$script"
+    if ((st == 124)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc timed out: the crash must fail fast, never hang"
+    elif ((st != 2)); then
+      FAIL=$((FAIL + 1))
+      echo "FAIL: $desc must propagate the scan crash with exactly status 2, got $st (out: $out)"
+    else
+      PASS=$((PASS + 1))
+    fi
+    return 0
+  }
+  cmp_crash_case "scan crash on an unscannable target propagates status 2"
   # Lock-ins below (pre-fix replay: HEAD scan already exits 1 here).
   # The payload-prefix hides behind `;` (caught by the separator rule),
   # the keyword stacks by the older {0,2}-then-unbounded gate, and the
@@ -1177,8 +1243,9 @@ EOF
     printf '%s%s\n%s\n%s\n' '_CM' "$canon" "$defline" "$clean" >"$fci"
     script="$(mktemp)"
     cat >"$script" <<'EOF'
-if cmp_def_matches "$1"; then exit 0; fi
-exit 1
+cmp_def_matches "$1"; st=$?
+if ((st == 0)); then exit 0; fi
+exit "$st"
 EOF
     out="$(timeout 10 bash "$script" "$fci" 2>&1)"
     st=$?
@@ -1194,6 +1261,18 @@ EOF
     fi
     return 0
   }
+  # Round-15 subshell-definition residual (accepted clean with a pin:
+  # a braceless `coproc eval 'NAME() ...'` runs in a subshell, so the
+  # redefinition never reaches the parent shell's probe binding —
+  # verified locally: after `coproc eval 'SUBH() ...'`, the parent
+  # reports `type: SUBH: not found`. No gate boundary precedes the
+  # eval word there, so the shape stays silent on every judge. (The
+  # braced form `coproc CP { eval ...; }` is conservatively loud via
+  # the `{` boundary — a safe-direction over-match on a shape that
+  # cannot rebind the parent, left as is. The carrier/execution side
+  # still flags the braceless shape because it really executes,
+  # pinned loud on the guard side; only the binding judge is quiet.)
+  cmp_clean_case "coproc-subshell redefinition stays clean" "coproc eval '${CMP_PRE}${CMP_POST}() { :; }'"
   cmp_clean_case "prompt-text read stays clean" "read -p ${CMP_RB_PFX}"
   cmp_clean_case "arithmetic read stays clean" "(( ${CMP_RB_PFX} ))"
   cmp_clean_case "value copy stays clean" "R=${CMP_RB_PFX}"
@@ -1499,6 +1578,26 @@ def resolved(s):
 # shared-core unification: the var/carrier strip core must stay
 # AST-identical here and in the guard file (all 20 shared functions
 # plus the 6 shared constants pinned loud below).
+# round-15 redirect-prefix redefinition cells (neg, hole-fixes with
+# execution proofs): redirect/fd-brace/fd-dup-prefixed eval and
+# redirect-prefixed mapfile (the pre-fix gates spell no leading
+# redirect and exit 0; post-fix the shared redirect unit flags each);
+# round-15 attached-option wrapper cells, variable-call side (neg,
+# hole-fixes with execution proofs): timeout -k5/-sKILL, nice -n-5,
+# sudo -uroot, xargs -n1 (the pre-fix short-cluster parser has no
+# attached-value form and exits 0; post-fix each strips to the shell
+# and flags). The carrier side pins the same shapes in the guard
+# file; the shared strip core stays unified by the pin below.
+# scan-crash propagation (neg, hole-fix): a crashing scan must exit
+# the judge with status 2, never crushed to 1 (the pre-fix child
+# maps every failure to 1); call-order meta-pin (structural): every
+# pin helper called in this file must be defined at or before its
+# call site, so a pin can never silently skip again.
+# round-15 accepted residuals (silent, each executed with a pin):
+# invalid taskset/ionice option forms (the tool fails, nothing runs),
+# coproc-subshell redefinition (runs in a subshell, never rebinds the
+# parent), the double-nested escaped redefinition, and the option-text
+# /bare-arithmetic/value-copy/bare-nameref non-rebindings.
 SEPS = set(";|&(){}:")
 def bq_spans(line):
     spans = []
@@ -1752,6 +1851,69 @@ def is_var_text(t):
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 REDIR = re.compile(r"^(?:[0-9]*<<<|[0-9]*>>?|[0-9]*<<-?|[0-9]*<>|[0-9]*<(?![<])|[0-9]*[>&]|&>|\{[A-Za-z_][A-Za-z0-9_]*\}(?:<<<|<<-?|<>|<(?!<)|>>?|[>&]))")
 STRIP_ALWAYS = ("builtin", "coproc")
+def _short_cluster(r2, flags, args, allow_eq=False, vpat=None,
+                   optargs=()):
+    # One short-option cluster for the shared wrapper prefix core:
+    # r2 starts just after the leading `-`. Flag letters continue,
+    # an argument letter consumes the rest of its cluster word as
+    # an attached value (validated against vpat when one is given
+    # for that letter) or — when the cluster ends there — `=value`
+    # (only when allow_eq: timeout spells `-k=5`, sudo never does),
+    # else the next whitespace-separated word. Letters in optargs
+    # (xargs `-l`: deprecated, value optional) consume an attached
+    # value but never a spaced one. Returns the remainder after
+    # the consumed option run, or None when the cluster is invalid
+    # or a value is missing: the command itself fails there, so
+    # nothing runs and the caller ends its prefix run clean. args
+    # maps each value-taking letter to True (any value) —
+    # validation lives in vpat, so callers that never validated
+    # (timeout durations, sudo names) stay exactly as lenient as
+    # their spaced forms already are.
+    m = re.match(r"^([A-Za-z]+)", r2)
+    if not m:
+        return None
+    letters = m.group(1)
+    after = r2[m.end():]
+    for j, c in enumerate(letters):
+        if c in flags:
+            continue
+        if c in args:
+            restw = letters[j + 1:]
+            if restw:
+                m2 = re.match(r"^([^ \t;&|(){}]*)", after)
+                val = restw + m2.group(1)
+                tail = after[m2.end():]
+            elif allow_eq and after.startswith("="):
+                m2 = re.match(r"^=([^ \t;&|(){}]+)", after)
+                if not m2:
+                    return None
+                val = m2.group(1)
+                tail = after[m2.end():]
+            elif after == "" or after[0] in " \t":
+                if c in optargs:
+                    return after
+                rv = after.lstrip(" \t")
+                if not rv or rv[0] in ";|&(){}":
+                    return None
+                vw, kj = read_word_raw(rv, 0)
+                pat = (vpat or {}).get(c)
+                if pat is not None and not re.fullmatch(pat, vw):
+                    return None
+                return rv[kj:]
+            elif after[0] in ";|&(){}":
+                return None
+            else:
+                m2 = re.match(r"^([^ \t;&|(){}]+)", after)
+                val = m2.group(1)
+                tail = after[m2.end():]
+            pat = (vpat or {}).get(c)
+            if pat is not None and not re.fullmatch(pat, val):
+                return None
+            return tail
+        return None
+    return after
+
+
 def strip_prefixes(seg, extra_segs):
     while True:
         s = seg.lstrip(" \t")
@@ -1856,6 +2018,21 @@ def strip_prefixes(seg, extra_segs):
                         _, k = read_word_raw(rs, 0)
                         rest = rs[k:]
                     continue
+                # Short-option clusters (verified: `-k5`, `-sKILL`,
+                # `-vk5` all run the command): `-v` is a bare flag,
+                # `-s`/`-k` take the rest of the cluster as an
+                # attached value, `=value`, or the next word. Any
+                # other letter ends the prefix run clean — an
+                # invalid timeout option runs nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(rest[om.end():], "v",
+                                        {"s": True, "k": True},
+                                        allow_eq=True)
+                    if cr is None:
+                        break
+                    rest = cr
+                    continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
                     rest = rest[dm.end():]
@@ -1879,7 +2056,9 @@ def strip_prefixes(seg, extra_segs):
             # -n with separate, `=` or glued value, --adjustment
             # likewise, and compat `-N`; the remainder really runs.
             while True:
-                om = re.match(r"^[ \t]+-n([0-9]+)?(?=[ \t]|$)", rest)
+                # `-n-5` runs (verified): the adjustment may be
+                # negative, attached or separate.
+                om = re.match(r"^[ \t]+-n(-?[0-9]+)?(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
                     if not om.group(1):
@@ -1941,6 +2120,27 @@ def strip_prefixes(seg, extra_segs):
                 om = re.match(r"^[ \t]+--(user|group)=[^ \t;&|(){}]+(?=[ \t]|$)", rest)
                 if om:
                     rest = rest[om.end():]
+                    continue
+                # Short-option clusters (verified on this image's
+                # sudo-rs: `-uroot`, `-A`, `-b`, `-S`, `-k`,
+                # `-nuroot` all run the command): `-E -n -H -A
+                # -b -S -k` are bare run-through flags; `-u -g
+                # -p` take the rest of the cluster as an attached
+                # value or the next word. Anything else ends the
+                # prefix run clean: `-V`/`-K` exit or refuse with a
+                # command, `-v`/`-l` refuse or only list, `-s`/`-i`
+                # are shell modes the dispatch judge owns, `-e`
+                # edits without executing, and the classic-sudo
+                # leftovers (`-h -U -R -r -t -T -C -D -a -P`)
+                # are invalid options here that run nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(rest[om.end():], "EnHAbSk",
+                                        {"u": True, "g": True,
+                                         "p": True})
+                    if cr is None:
+                        break
+                    rest = cr
                     continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
@@ -2210,12 +2410,12 @@ def strip_prefixes(seg, extra_segs):
                         rest = rest[mm.end():]
                         seen_list = "mask"
                         continue
-                om = re.match(r"^[ \t]+(-c)([0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*)?(?=[ \t]|$)", rest)
+                # Bare `-c` only: an attached list (`taskset -c0`) is
+                # an invalid option (verified: the tool errors and
+                # runs nothing), so it must end the prefix run clean
+                # instead of stripping through to the payload.
+                om = re.match(r"^[ \t]+(-c)(?=[ \t]|$)", rest)
                 if om:
-                    if om.group(2) is not None:
-                        rest = rest[om.end():]
-                        seen_list = True
-                        continue
                     rv = rest[om.end():].lstrip(" \t")
                     vm = re.match(r"^([0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*)(?=[ \t]|$)", rv)
                     if not vm:
@@ -2445,6 +2645,31 @@ def strip_prefixes(seg, extra_segs):
                     if not vm:
                         break
                     rest = rv[vm.end():]
+                    continue
+                # Short-option clusters (verified: `-n1`, `-P2`,
+                # `-s100`, `-d,`, `-Ix`, `-Efoo`, `-efoo`,
+                # `-rn1` all run the payload): `0 o r t x` are
+                # bare flags; `n P L s` take a number (attached
+                # or separate, validated as before), `d I a E e`
+                # take a word, `-l` (deprecated) an optional
+                # attached number. Anything else ends the prefix
+                # run clean — an invalid xargs option (like a
+                # `-p` with no tty in CI) runs nothing.
+                om = re.match(r"^[ \t]+-(?![-])", rest)
+                if om:
+                    cr = _short_cluster(
+                        rest[om.end():], "0ortx",
+                        {"n": True, "P": True, "L": True,
+                         "s": True, "d": True, "I": True,
+                         "a": True, "E": True, "e": True,
+                         "l": True},
+                        vpat={"n": r"[0-9]+", "P": r"[0-9]+",
+                              "L": r"[0-9]+", "s": r"[0-9]+",
+                              "l": r"[0-9]*"},
+                        optargs=("l",))
+                    if cr is None:
+                        break
+                    rest = cr
                     continue
                 dm = re.match(r"^[ \t]+--(?=[ \t]|$)", rest)
                 if dm:
@@ -3248,6 +3473,21 @@ EOF
     "$(printf 'run: flock -xn /tmp/x bash -c \x27%cPC_CALL \"a\"\x27' '$')"
   var_probe_case "flock combined timeout-flag shell call is rejected" \
     "$(printf 'run: flock -xw 5 /tmp/x bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  # Round-15 attached-option wrapper cells (hole-fixes: the pre-fix
+  # short-cluster parser has no attached-value form, so each shape
+  # below strips to the bare wrapper word and exits 0; post-fix each
+  # strips to the shell and exits 1). Each shape was executed locally
+  # to prove the wrapped shell really runs.
+  var_probe_case "timeout attached kill-after shell call is rejected" \
+    "$(printf 'run: timeout -k5 10 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "timeout attached signal shell call is rejected" \
+    "$(printf 'run: timeout -sKILL 10 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "nice attached negative-adjustment shell call is rejected" \
+    "$(printf 'run: nice -n-5 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "sudo attached user shell call is rejected" \
+    "$(printf 'run: sudo -uroot bash -c \x27%cPC_CALL \"a\"\x27' '$')"
+  var_probe_case "xargs attached max-args shell call is rejected" \
+    "$(printf 'run: printf \x27a\x27 | xargs -n1 bash -c \x27%cPC_CALL \"a\"\x27' '$')"
   # Round-12 shell-option cells: -O/+O/+o take one word (verified
   # against bash), lone + is transparent, +clusters run like -ones.
   var_probe_case "shell -O option call is rejected" \
@@ -3429,7 +3669,8 @@ EOF
   if shared_core_diff="$(timeout 30 python3 - "${BASH_SOURCE[0]:-$0}" "$(dirname "${BASH_SOURCE[0]:-$0}")/../e2e/readiness-guard-test.sh" <<'UNIFYEOF'
 import ast
 import sys
-SHARED_FNS = ["_flock_opts", "alias_values", "analyze_word", "ansidecode",
+SHARED_FNS = ["_flock_opts", "_short_cluster", "alias_values",
+              "analyze_word", "ansidecode",
               "bq_spans", "commented", "deblank_bq", "ifs_ansi",
               "outer_dequote", "read_word_raw", "resolved",
               "scan_segments", "scan_text", "seg_is_trap",
@@ -3594,5 +3835,20 @@ else
 fi
 rm -f "$AGG_TSV" "$AGG_TSV.out" "$AGG_TSV.part"
 
+# Meta-pin: every pin helper called in this file must be defined at or
+# before its call site. Without `set -e`, a call placed before its
+# definition fails with "command not found" yet the suite keeps going,
+# silently skipping the pin. Only names that have a definition in this
+# file are checked, so builtins and external commands are ignored.
+SELF_SCRIPT="${BASH_SOURCE[0]:-$0}"
+helper_order_bad=0
+while IFS=: read -r callln callname; do
+  defln="$(grep -nE "^[[:space:]]*${callname}\(\)" "$SELF_SCRIPT" | head -1 | cut -d: -f1)"
+  if (( defln > callln )); then
+    helper_order_bad=1
+    echo "FAIL: helper $callname called at line $callln but defined at line $defln (pin would silently skip)"
+  fi
+done < <(grep -nE "^[[:space:]]*[a-z][a-z0-9_]+ " "$SELF_SCRIPT" | sed -E 's/^([0-9]+):[[:space:]]*([a-z][a-z0-9_]+) .*/\1:\2/' | while IFS=: read -r ln nm; do grep -qE "^[[:space:]]*${nm}\(\)" "$SELF_SCRIPT" && echo "$ln:$nm"; done | sort -t: -k1,1n -u)
+if (( helper_order_bad )); then FAIL=$((FAIL + 1)); else PASS=$((PASS + 1)); fi
 echo "perf-gate tests: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
