@@ -3231,9 +3231,11 @@ knob_assign_case "array-literal subscript assigns" \
   "WARMUP_ATTEMPTS=0; a=(); a=([WARMUP_ATTEMPTS++]=1); [[ \$WARMUP_ATTEMPTS == 1 ]]"
 R14DECLSUB_CI="$(mktemp "$STUBS/ci-r14declsub.XXXXXX")"
 cp "$CI_YML" "$R14DECLSUB_CI"
-printf '          run: declare a[%s]=1\n' "$WARMUP_KNOB" >>"$R14DECLSUB_CI"
-printf '          run: typeset a[%s]+=1\n' "$WARMUP_KNOB" >>"$R14DECLSUB_CI"
-printf '          run: local a[%s]=1\n' "$WARMUP_KNOB" >>"$R14DECLSUB_CI"
+{
+printf '          run: declare a[%s]=1\n' "$WARMUP_KNOB"
+printf '          run: typeset a[%s]+=1\n' "$WARMUP_KNOB"
+printf '          run: local a[%s]=1\n' "$WARMUP_KNOB"
+} >>"$R14DECLSUB_CI"
 neg_ci_fixture "declaration subscript override is detected" "$WARMUP_KNOB" "$R14DECLSUB_CI"
 knob_assign_case "declaration subscript really assigns the element" \
   "unset a; declare a[WARMUP_ATTEMPTS]=1 2>/dev/null; [[ \${a[0]} == 1 ]]"
