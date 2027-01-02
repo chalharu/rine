@@ -5639,8 +5639,8 @@ neg_carrier_fixture "quoted find -exec carrier is rejected" "'-exec' bash" "$R16
 # the action word. Executed locally: the trap really fires).
 R16TRAPPRED_CI="$(mktemp "$STUBS/ci-r16trappred.XXXXXX")"
 cp "$CI_YML" "$R16TRAPPRED_CI"
-printf '          run: trap >f '\''source ./env.sh'\'' EXIT\n' >>"$R16TRAPPRED_CI"
-neg_carrier_fixture "trap-action redirect prefix carrier is rejected" "trap >f 'source" "$R16TRAPPRED_CI"
+printf '          run: trap >f '\''. ./env.sh'\'' USR1\n' >>"$R16TRAPPRED_CI"
+neg_carrier_fixture "trap-action redirect prefix carrier is rejected" "trap >f '." "$R16TRAPPRED_CI"
 # Round-16 sudo shell modes (carrier neg, hole-fixes with execution
 # proofs: `sudo -s`/`--shell` start a shell the scan cannot see, so
 # each must fail closed; an attached `-D` value must not hide a later
