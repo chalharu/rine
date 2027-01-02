@@ -606,6 +606,7 @@ def resolved(s):
 # re-entered knob mechanisms, knob-blind here (quoted) so the carrier
 # judges (TRAPFORKNOB/TRAPSELECTKNOB/TRAPEXECFDKNOB/TRAPCOPROCKNOB/
 # TRAPGETOPTSKNOB/TRAPLETKNOB/TRAPMAPFILEKNOB neg, round-11 hole-fixes;
+# R14TRAPEVALMAPC/R14EVALTRAPMAPC synthesis lock-ins, round-14;
 # trap-for/exec-fd knob-clean split pins stay silent by construction);
 # subshell re-entry (`bash -c` payloads): SUBSHCODE/SUBLCSHCODE/
 # SUBTRAPSRC (neg, round-10 hole-fixes);
@@ -631,7 +632,8 @@ def resolved(s):
 # let-subscript), R14LETDD (dashdash let-subscript), R14ARRLIT
 # (array-literal subscript), R14DECLSUB (declaration subscripts),
 # R14TRAPFD (trap-action prefixed fd-alloc), R14EVALMAP/R14TRAPMAP
-# (quoted mapfile targets in eval payloads and trap actions);
+# (quoted mapfile targets in eval payloads and trap actions),
+# R14TRAPEVALMAP/R14EVALTRAPMAP (same-shell synthesis lock-ins);
 # env-prefixed eval position: R14EVALENV (carrier neg);
 # round-14 wrapper cells (carrier neg, hole-fixes with execution
 # proofs): R14SETWF/R14SETFW (setsid clusters), R14TASKAC (taskset
@@ -3268,6 +3270,26 @@ printf "          run: trap 'FOO=1 exec {%s}>/dev/null' USR1\n" "$WARMUP_KNOB" >
 neg_ci_fixture "trap-action prefixed fd-alloc override is detected" "$WARMUP_KNOB" "$R14TRAPFD_CI"
 knob_assign_case "trap-action prefixed fd-alloc assigns" \
   "unset WARMUP_ATTEMPTS; trap 'FOO=1 exec {WARMUP_ATTEMPTS}>/dev/null' USR1; kill -USR1 \$\$ 2>/dev/null; [[ \$WARMUP_ATTEMPTS =~ ^[0-9]+\$ ]]"
+# Round-14 same-shell synthesis lock-ins: a literally-spelled knob
+# target stays the raw line scan's own at any nesting depth (the
+# mapfile alternative needs no left boundary), and the nested
+# carrier re-parses the composition as code — so trap-into-eval and
+# eval-into-trap mapfile compositions flag on both scans pre and
+# post (verified by replay against the committed scans). The knob
+# synth's nested token-only restriction changes nothing here: no
+# doppelganger is needed where the raw pattern already matches.
+R14TRAPEVALMAP_CI="$(mktemp "$STUBS/ci-r14trapevalmap.XXXXXX")"
+cp "$CI_YML" "$R14TRAPEVALMAP_CI"
+printf "          run: trap 'eval \"mapfile %s\"' EXIT\n" "$WARMUP_KNOB" >>"$R14TRAPEVALMAP_CI"
+neg_ci_fixture "trap-into-eval mapfile composition is detected" "$WARMUP_KNOB" "$R14TRAPEVALMAP_CI"
+knob_assign_case "trap-into-eval mapfile assigns on signal" \
+  "unset WARMUP_ATTEMPTS; trap 'eval \"mapfile WARMUP_ATTEMPTS <<<\\\"hi\\\"\"' USR1; kill -USR1 \$\$ 2>/dev/null; [[ \$WARMUP_ATTEMPTS == hi* ]]"
+R14EVALTRAPMAP_CI="$(mktemp "$STUBS/ci-r14evaltrapmap.XXXXXX")"
+cp "$CI_YML" "$R14EVALTRAPMAP_CI"
+printf "          run: eval 'trap \"mapfile %s\" EXIT'\n" "$WARMUP_KNOB" >>"$R14EVALTRAPMAP_CI"
+neg_ci_fixture "eval-into-trap mapfile composition is detected" "$WARMUP_KNOB" "$R14EVALTRAPMAP_CI"
+knob_assign_case "eval-into-trap mapfile assigns on signal" \
+  "unset WARMUP_ATTEMPTS; eval 'trap \"mapfile WARMUP_ATTEMPTS <<<\\\"hi\\\"\" USR1'; kill -USR1 \$\$ 2>/dev/null; [[ \$WARMUP_ATTEMPTS == hi* ]]"
 # Round-13 wrapper knob residuals (exit 0 pre and post): a fork/exec
 # wrapper child assigns, never the parent the budget pins track, so
 # the knob scan stays silent on both shapes. The noassign proof runs
@@ -3979,6 +4001,21 @@ TRAPMAPFILEKNOB_CI="$(mktemp "$STUBS/ci-trapmapfileknob.XXXXXX")"
 cp "$CI_YML" "$TRAPMAPFILEKNOB_CI"
 printf "          run: trap 'mapfile -t %s' EXIT\n" "$WARMUP_KNOB" >>"$TRAPMAPFILEKNOB_CI"
 neg_carrier_fixture "trap-action mapfile knob carrier is rejected" "trap 'mapfile -t $WARMUP_KNOB" "$TRAPMAPFILEKNOB_CI"
+# Round-14 same-shell synthesis lock-ins (carrier side): trap-into-eval
+# and eval-into-trap mapfile compositions re-parse as code at depth 2,
+# so the nested carrier flags the literal target pre and post (verified
+# by replay against the committed scans); the knob scan flags the same
+# lines through the raw pattern (pinned lock-in on the knob side just
+# above). No new hole here — these pins guard the synthesis cells
+# against regressions of the nested re-entry.
+R14TRAPEVALMAPC_CI="$(mktemp "$STUBS/ci-r14trapevalmapc.XXXXXX")"
+cp "$CI_YML" "$R14TRAPEVALMAPC_CI"
+printf "          run: trap 'eval \"mapfile %s\"' EXIT\n" "$WARMUP_KNOB" >>"$R14TRAPEVALMAPC_CI"
+neg_carrier_fixture "trap-into-eval mapfile carrier is rejected" "trap 'eval \"mapfile $WARMUP_KNOB" "$R14TRAPEVALMAPC_CI"
+R14EVALTRAPMAPC_CI="$(mktemp "$STUBS/ci-r14evaltrapmapc.XXXXXX")"
+cp "$CI_YML" "$R14EVALTRAPMAPC_CI"
+printf "          run: eval 'trap \"mapfile %s\" EXIT'\n" "$WARMUP_KNOB" >>"$R14EVALTRAPMAPC_CI"
+neg_carrier_fixture "eval-into-trap mapfile carrier is rejected" "eval 'trap \"mapfile $WARMUP_KNOB" "$R14EVALTRAPMAPC_CI"
 # Round-11 wrapper and shell re-entry (hole-fixes: the pre-fix carrier
 # exits 0 on each and goes red). Wrappers strip to the judgable core;
 # builtins under wrappers stay silent (verified rc=127: exec-based
